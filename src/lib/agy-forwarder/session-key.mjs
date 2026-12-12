@@ -91,12 +91,12 @@ export function resolveSessionKey({ config, body, headers, model, effort = null,
 
   if (mode === 'fixed') {
     const scope = shortHash(`${model}\u0000${effort || ''}\u0000${identityScope}`)
-    return result(`fixed:${model}:${scope}`, `fixed-${scope}`, mode, caller, sticky)
+    return result(`fixed:${model}:${scope}`, `fixed-${scope}`, mode, caller, sticky, 'fixed')
   }
 
   if (mode === 'passthrough') {
     const sessionId = gatewaySession || caller || randomSession()
-    return result(sessionKeyFor(model, identityScope, sessionId, effort), sessionId, mode, caller, sticky)
+    return result(sessionKeyFor(model, identityScope, sessionId, effort), sessionId, mode, caller, sticky, 'passthrough')
   }
 
   // A caller that echoes our response header is already using a rebuilt
@@ -109,18 +109,106 @@ export function resolveSessionKey({ config, body, headers, model, effort = null,
       'rebuild',
       caller,
       sticky,
+      'gateway',
     )
   }
 
   let identity = ''
-  if (sticky.enabled) identity = caller || statelessIdentity(body, identityScope, config.sessionIdentity)
-  else if (caller) identity = caller
+  let source = 'random'
+  if (sticky.enabled) {
+    if (caller) {
+      identity = caller
+      source = 'caller'
+    } else {
+      identity = statelessIdentity(body, identityScope, config.sessionIdentity)
+      source = identity ? 'stateless' : 'random'
+    }
+  } else if (caller) {
+    identity = caller
+    source = 'caller'
+  }
   const sessionId = identity ? rebuildSession(identity) : randomSession()
-  return result(sessionKeyFor(model, identityScope, sessionId, effort), sessionId, 'rebuild', caller, sticky)
+  return result(sessionKeyFor(model, identityScope, sessionId, effort), sessionId, 'rebuild', caller, sticky, source)
 }
 
-function result(key, sessionId, mode, caller, sticky) {
-  return { key, sessionId, mode, caller, ttlMs: sticky.ttlMs }
+function result(key, sessionId, mode, caller, sticky, source = 'caller') {
+  return { key, sessionId, mode, caller, ttlMs: sticky.ttlMs, source }
+}
+
+/**
+ * Digests that prove a resident agy conversation still matches the transcript
+ * the client just sent. `full` covers this whole request; `prefix` covers
+ * everything before the newest user turn. The next request for the same
+ * conversation must therefore carry `prefix` equal to the prior `full`.
+ * A mismatch means the client edited, rewound, compacted or forked history, so
+ * replaying into the old process would silently mix two conversations.
+ */
+export function conversationDigests(body) {
+  const conversation = conversationPayload(body)
+  if (!conversation) return { full: '', prefix: '', userChain: [] }
+  return {
+    full: digestOf(conversation),
+    prefix: digestOf(conversationPrefix(conversation)),
+    userChain: userChainOf(conversation),
+  }
+}
+
+/**
+ * Per-user-turn digests of a transcript. Resident reuse requires the previous
+ * chain to be a prefix of the new one, which is true when a conversation grows
+ * normally and false when the client rewinds, edits or compacts history.
+ * Assistant turns are intentionally excluded: their text comes from the
+ * upstream model and the gateway never sees it as input.
+ */
+function userChainOf(conversation) {
+  const items = conversation.messages || conversation.contents || conversation.input
+  if (!Array.isArray(items)) return []
+  const out = []
+  for (const item of items) {
+    const role = item?.role
+    const isUser = conversation.input ? role === undefined || role === 'user' : role === 'user'
+    if (!isUser) continue
+    out.push(crypto.createHash('sha256').update(stableStringify(item)).digest('hex').slice(0, 16))
+    if (out.length >= 128) break
+  }
+  return out
+}
+
+export function userChainExtends(previous, next) {
+  if (!Array.isArray(previous) || previous.length === 0) return true
+  if (!Array.isArray(next) || next.length < previous.length) return false
+  for (let index = 0; index < previous.length; index += 1) {
+    if (previous[index] !== next[index]) return false
+  }
+  return true
+}
+
+function digestOf(value) {
+  if (value == null) return ''
+  return crypto.createHash('sha256').update(stableStringify(value)).digest('hex').slice(0, 32)
+}
+
+function conversationPrefix(conversation) {
+  if (Array.isArray(conversation.messages)) {
+    const index = lastUserIndex(conversation.messages, (message) => message?.role === 'user')
+    return index < 0 ? conversation : { ...conversation, messages: conversation.messages.slice(0, index) }
+  }
+  if (Array.isArray(conversation.contents)) {
+    const index = lastUserIndex(conversation.contents, (item) => item?.role === 'user')
+    return index < 0 ? conversation : { ...conversation, contents: conversation.contents.slice(0, index) }
+  }
+  if (Array.isArray(conversation.input)) {
+    const index = lastUserIndex(conversation.input, (item) => item?.role === undefined || item?.role === 'user')
+    return index < 0 ? conversation : { ...conversation, input: conversation.input.slice(0, index) }
+  }
+  return conversation
+}
+
+function lastUserIndex(items, isUser) {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    if (isUser(items[index])) return index
+  }
+  return -1
 }
 
 function sessionKeyFor(model, tokenId, sessionId, effort = null) {

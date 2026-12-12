@@ -160,6 +160,7 @@ import { readCatalogSync, syncClaudeCatalog, syncGptCatalog, syncGeminiCatalog }
 import { setPriceOverride, listPriceOverrides, syncModelsDev } from './price-catalog.mjs'
 import { buildPricing } from './pricing-view.mjs'
 import { normalizeGeminiChannel, publicKeyView } from './api-keys.mjs'
+import { cragEnabled, defaultGeminiChannel } from './crag-feature.mjs'
 import {
   assertKeyResourceOwnership,
   assertVmScope,
@@ -2891,13 +2892,15 @@ export function createPanelHandler(ctx) {
       const secure = panelCookieSecure(req)
       res.setHeader('Set-Cookie', panelSessionCookie(token, { secure }))
       const me = { user: authed.username, role: authed.role }
+      const meView = mePayload({ panelUser: me.user, panelRole: me.role })
       return json(res, 200, {
         ok: true,
         token,
         user: me.user,
         role: me.role,
-        views: mePayload({ panelUser: me.user, panelRole: me.role }).views,
-        capabilities: mePayload({ panelUser: me.user, panelRole: me.role }).capabilities,
+        views: meView.views,
+        capabilities: meView.capabilities,
+        crag_enabled: meView.crag_enabled,
         expires_in: 7 * 24 * 3600,
       })
     }
@@ -3048,6 +3051,15 @@ export function createPanelHandler(ctx) {
             error: { code: 'forbidden', message: 'AGY account management requires an administrator' },
           })
         }
+        // Cookie sessions need an origin check on every mutation: SameSite=Lax
+        // alone still permits same-site sibling subdomains.
+        const cookieSession = !req.apiKeyKind && !!panelIdentity(req).user
+        if (req.method !== 'GET' && cookieSession && !sameOriginPost(req, cfg.base_url)) {
+          return json(res, 403, {
+            ok: false,
+            error: { code: 'cross_origin_forbidden', message: 'Cross-origin request rejected' },
+          })
+        }
         const manager = ctx.agyAccountManager || null
         const installer = ctx.agyInstaller || null
         try {
@@ -3076,6 +3088,13 @@ export function createPanelHandler(ctx) {
             try {
               models = status.signedIn ? await manager.listModels() : []
             } catch {}
+            const runtime = ctx.agyForwarder?.stats?.() || null
+            let usage = null
+            if (status.signedIn && url.searchParams.get('usage') === '1') {
+              // `agy usage` is a CLI probe; only run it when the panel asks so
+              // status polling never turns into background upstream traffic.
+              usage = await manager.usage().catch(() => null)
+            }
             return json(res, 200, {
               ok: true,
               data: {
@@ -3086,6 +3105,8 @@ export function createPanelHandler(ctx) {
                 models,
                 login: manager.loginState(),
                 install,
+                runtime,
+                usage,
               },
             })
           }
@@ -3162,13 +3183,18 @@ export function createPanelHandler(ctx) {
             })
           }
           if (req.method === 'POST' && p === '/api/panel/agy/login/start') {
-            const login = await manager.startLogin()
+            const body = await readBody(req, 16 * 1024).catch(() => ({}))
+            const login = await manager.startLogin({ switchAccount: body?.switch === true })
             return json(res, 200, { ok: true, data: { login } })
           }
           if (req.method === 'POST' && p === '/api/panel/agy/login/complete') {
             const body = await readBody(req, 32 * 1024)
             const code = body.code || body.authorization_code || body.callback_url || body.url || ''
             const status = await manager.completeLogin(code)
+            // The new account owns no previous agy conversation, and the old
+            // model directory is stale.
+            manager.clearCaches?.()
+            await ctx.agyForwarder?.dropAllSessions?.().catch(() => {})
             return json(res, 200, {
               ok: true,
               data: { signedIn: status.signedIn === true, email: status.email || null },
@@ -3320,7 +3346,18 @@ export function createPanelHandler(ctx) {
         if (handled !== false) return
       }
       const subscriptionRoute = cragSubscriptionRoute(req.method, p)
-      if (subscriptionRoute) return handleCragSubscription(req, res, subscriptionRoute)
+      if (subscriptionRoute) {
+        if (!cragEnabled()) {
+          return json(res, 410, {
+            ok: false,
+            error: {
+              code: 'crag_disabled',
+              message: 'Legacy CRAG has been disabled. Use the Gemini AGY channel instead.',
+            },
+          })
+        }
+        return handleCragSubscription(req, res, subscriptionRoute)
+      }
 
       if (
         denyIfUserMissesVm(req, res, {
@@ -3854,6 +3891,15 @@ export function createPanelHandler(ctx) {
             error: { code: 'key_category_forbidden', message: '只有管理员可以创建 API 直连密钥' },
           })
         }
+        if (!cragEnabled() && String(body?.gemini_channel || '').trim().toLowerCase() === 'crag') {
+          return json(res, 400, {
+            ok: false,
+            error: {
+              code: 'crag_disabled',
+              message: 'Legacy CRAG has been disabled. Use the Gemini AGY channel instead.',
+            },
+          })
+        }
         const input = normalizePanelApiKeyInput(body, req)
         if (!input.user_id && req.apiKeyKind !== 'master') {
           return json(res, 403, {
@@ -3987,7 +4033,8 @@ export function createPanelHandler(ctx) {
             user_id: input.user_id,
             group_id: input.group_id,
             group_type: scope.group_type,
-            gemini_channel: scope.group_type === 'gemini' ? input.gemini_channel || 'crag' : 'crag',
+            gemini_channel:
+              scope.group_type === 'gemini' ? input.gemini_channel || defaultGeminiChannel() : defaultGeminiChannel(),
             allowed_vms: scope.allowed_vms,
             vm_pool_id: scope.vm_pool_id,
             has_pool_binding: hasPoolBinding,
@@ -4143,7 +4190,7 @@ export function createPanelHandler(ctx) {
             isApi,
             hasPoolBinding: effectiveHasPoolBinding,
           })
-          const effectiveChannel = input.gemini_channel ?? currentRec?.gemini_channel ?? 'crag'
+          const effectiveChannel = input.gemini_channel ?? currentRec?.gemini_channel ?? defaultGeminiChannel()
           const effectiveGroupType = scope?.group_type ?? input.group_type ?? currentRec?.group_type
           if (effectiveChannel === 'agy' && effectiveGroupType !== 'gemini') {
             return json(res, 400, {

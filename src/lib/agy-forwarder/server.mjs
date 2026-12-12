@@ -18,7 +18,7 @@ import {
   usageFromAgy,
 } from './codecs.mjs'
 import { SessionPool } from './session.mjs'
-import { resolveSessionKey } from './session-key.mjs'
+import { conversationDigests, resolveSessionKey } from './session-key.mjs'
 import { ForwarderError, errorBody, fail, randomId } from './util.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -401,11 +401,14 @@ export function createAgyForwarder({
   }
 
   async function runTurn({ turn, body, requestHeaders, tokenId, model, sessionKey, onDelta, onConversation, signal }) {
+    const digests = conversationDigests(body)
     const session = await pool.acquire({
       key: sessionKey.key,
       model,
       effort: turn.effort ?? null,
       ttlMs: sessionKey.ttlMs,
+      tenant: tokenId,
+      userChain: digests.userChain,
     })
     let released = false
     const release = () => {
@@ -464,6 +467,9 @@ export function createAgyForwarder({
         throw fail('agy_output_too_large', 'agy response exceeded the configured text limit', { status: 502 })
       }
       if (result.type === 'tool_calls') {
+        session.historyDigest = digests.full
+        session.userChain = digests.userChain
+        pool.counters.lastTurnAt = Date.now()
         return {
           type: 'tool_calls',
           calls: result.calls,
@@ -472,6 +478,9 @@ export function createAgyForwarder({
         }
       }
       ensureTurnSucceeded(result.result)
+      session.historyDigest = digests.full
+      session.userChain = digests.userChain
+      pool.counters.lastTurnAt = Date.now()
       return {
         type: 'result',
         text: text.join(''),
@@ -856,6 +865,9 @@ export function createAgyForwarder({
     },
     async dropAllSessions() {
       await pool.dropAll()
+    },
+    stats() {
+      return pool.stats()
     },
     async replaceConfig(nextConfig, { dropSessions = true } = {}) {
       if (!nextConfig) return

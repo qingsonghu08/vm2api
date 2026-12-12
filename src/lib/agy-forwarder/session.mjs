@@ -4,6 +4,7 @@ import path from 'node:path'
 import { AgyProcess, bridgeToolDirectory } from './agy.mjs'
 import { McpBridge } from './mcp.mjs'
 import { fail, deferred, randomId, sleep, isPlainObject } from './util.mjs'
+import { userChainExtends } from './session-key.mjs'
 
 const TOOL_CALL_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/
 const TOOL_SERVER_KEYS = new Set([
@@ -71,6 +72,13 @@ export class Session {
     this.closed = false
     this.dead = false
     this.turnCount = 0
+    // Digest of the transcript this process has consumed so far. A later turn
+    // must arrive with a matching prefix, otherwise the client rewound or
+    // edited history and this process holds the wrong conversation state.
+    this.historyDigest = ''
+    this.userChain = []
+    // API key that owns the conversation, for per-key admission fairness.
+    this.tenant = ''
     this.stickyTtlMs = null
     this.closePromise = null
     this.bridge = null
@@ -513,7 +521,25 @@ export class SessionPool {
     this.sessions = new Map()
     this.creating = new Map()
     this.closed = false
-    this.reaper = setInterval(() => this.reap(), Math.min(60_000, Math.max(5_000, config.sessionTtlMs / 4)))
+    this.counters = {
+      created: 0,
+      reused: 0,
+      evicted: 0,
+      expired: 0,
+      historyMismatch: 0,
+      spawnFailed: 0,
+      lastError: null,
+      lastSpawnAt: null,
+      lastTurnAt: null,
+    }
+    this.reaper = null
+    this.scheduleReaper()
+  }
+
+  scheduleReaper() {
+    if (this.reaper) clearInterval(this.reaper)
+    const period = Math.min(60_000, Math.max(5_000, this.config.sessionTtlMs / 4))
+    this.reaper = setInterval(() => this.reap(), period)
     this.reaper.unref?.()
   }
 
@@ -521,12 +547,37 @@ export class SessionPool {
     return this.sessions.size
   }
 
-  replaceConfig(config) {
+  replaceConfig(config, { dropSessions = false } = {}) {
     if (!config || config === this.config) return
     this.config = config
+    this.scheduleReaper()
+    if (dropSessions) {
+      this.dropAll().catch((error) => this.logger('agy dropAll failed', error?.message))
+      return
+    }
+    // Long-lived child processes read limits from this object, so a panel
+    // change to TTL/tool timeouts must reach them without a restart.
+    for (const session of this.sessions.values()) session.config = config
+    this.trim()
   }
 
-  async acquire({ key, model, effort = null, ttlMs = null, waitMs = this.config.queueWaitMs }) {
+  /** Evicts idle sessions until the pool fits the current max_sessions. */
+  trim() {
+    if (this.closed) return
+    while (this.sessions.size + this.creating.size > this.config.maxSessions) {
+      if (!this.evictOldest()) break
+    }
+  }
+
+  async acquire({
+    key,
+    model,
+    effort = null,
+    ttlMs = null,
+    tenant = '',
+    userChain = null,
+    waitMs = this.config.queueWaitMs,
+  }) {
     if (this.closed) throw fail('pool_closed', 'session pool is closed', { status: 503 })
     const deadline = Date.now() + Math.max(0, waitMs)
     for (;;) {
@@ -537,8 +588,20 @@ export class SessionPool {
         session.close().catch(() => {})
         session = undefined
       }
+      // A client that rewinds, edits, compacts or forks history still sends a
+      // valid conversation id. Reusing the old child would blend two
+      // transcripts, so retire it and replay the full history into a fresh
+      // process under the same logical session id.
+      if (session && Array.isArray(userChain) && !userChainExtends(session.userChain, userChain)) {
+        this.counters.historyMismatch += 1
+        this.sessions.delete(key)
+        session.close().catch(() => {})
+        session = undefined
+      }
       if (!session) {
-        session = await this.create(key, model, effort, ttlMs)
+        session = await this.create(key, model, effort, ttlMs, tenant)
+      } else {
+        this.counters.reused += 1
       }
       session.setStickyTtl(ttlMs)
       if (session.tryLease()) return session
@@ -549,9 +612,29 @@ export class SessionPool {
     }
   }
 
-  async create(key, model, effort = null, ttlMs = null) {
+  async create(key, model, effort = null, ttlMs = null, tenant = '') {
     const pending = this.creating.get(key)
     if (pending) return pending
+    // Admission fairness: one API key cannot consume every resident slot and
+    // push another key's warm conversation out of the pool.
+    const perKey = Math.max(1, Number(this.config.maxSessionsPerKey) || this.config.maxSessions)
+    if (tenant) {
+      const mine = this.countSessions(tenant)
+      if (mine >= perKey && !this.evictOldest({ tenant })) {
+        throw fail(
+          'session_limit_per_key',
+          'this API key already holds the maximum number of resident conversations',
+          { status: 429, retryable: true },
+        )
+      }
+      if (this.countSessions(tenant) >= perKey) {
+        throw fail(
+          'session_limit_per_key',
+          'this API key already holds the maximum number of resident conversations',
+          { status: 429, retryable: true },
+        )
+      }
+    }
     if (this.sessions.size + this.creating.size >= this.config.maxSessions) {
       this.evictOldest()
       if (this.sessions.size + this.creating.size >= this.config.maxSessions) {
@@ -567,8 +650,11 @@ export class SessionPool {
         shimPath: this.shimPath,
         logger: this.logger,
       })
+      session.tenant = tenant
       session.setStickyTtl(ttlMs)
       await session.start().catch((error) => {
+        this.counters.spawnFailed += 1
+        this.counters.lastError = error?.code || error?.message || 'spawn_failed'
         session.close().catch(() => {})
         throw error
       })
@@ -577,6 +663,8 @@ export class SessionPool {
         throw fail('pool_closed', 'session pool is closed', { status: 503 })
       }
       this.sessions.set(key, session)
+      this.counters.created += 1
+      this.counters.lastSpawnAt = Date.now()
       return session
     })()
     this.creating.set(key, task)
@@ -587,21 +675,42 @@ export class SessionPool {
     }
   }
 
-  evictOldest() {
-    let oldest = null
+  countSessions(tenant) {
+    let count = 0
     for (const session of this.sessions.values()) {
-      if (session.leased) continue
+      if (session.closed || session.dead) continue
+      if (session.tenant === tenant) count += 1
+    }
+    return count
+  }
+
+  evictOldest({ tenant = '' } = {}) {
+    const byTenant = new Map()
+    const candidates = []
+    for (const session of this.sessions.values()) {
       if (session.closed || session.dead || !session.agy?.alive) {
         this.sessions.delete(session.key)
         session.close().catch(() => {})
         return true
       }
-      if (session.state !== 'idle') continue
-      if (!oldest || session.lastUsed < oldest.lastUsed) oldest = session
+      if (session.leased || session.state !== 'idle') continue
+      byTenant.set(session.tenant, (byTenant.get(session.tenant) || 0) + 1)
+      candidates.push(session)
     }
-    if (!oldest) return false
-    this.sessions.delete(oldest.key)
-    oldest.close().catch(() => {})
+    const pool = tenant ? candidates.filter((session) => session.tenant === tenant) : candidates
+    if (pool.length === 0) return false
+    // Prefer evicting a slot held by whichever key holds the most sessions,
+    // then the least recently used conversation within that key.
+    pool.sort((left, right) => {
+      const leftCount = byTenant.get(left.tenant) || 0
+      const rightCount = byTenant.get(right.tenant) || 0
+      if (leftCount !== rightCount) return rightCount - leftCount
+      return left.lastUsed - right.lastUsed
+    })
+    const victim = pool[0]
+    this.sessions.delete(victim.key)
+    this.counters.evicted += 1
+    victim.close().catch(() => {})
     return true
   }
 
@@ -619,7 +728,39 @@ export class SessionPool {
       if (session.lastUsed > cutoff) continue
       if (session.state !== 'idle') continue
       this.sessions.delete(key)
+      this.counters.expired += 1
       session.close().catch(() => {})
+    }
+  }
+
+  /** Redacted snapshot for the panel: no session keys, callers or prompts. */
+  stats() {
+    const now = Date.now()
+    const sessions = []
+    for (const session of this.sessions.values()) {
+      sessions.push({
+        id: session.id,
+        model: session.model,
+        effort: session.effort || null,
+        state: session.closed || session.dead ? 'closed' : session.state,
+        leased: session.leased === true,
+        turns: session.turnCount,
+        idle_ms: Math.max(0, now - session.lastUsed),
+        age_ms: Math.max(0, now - session.createdAt),
+        tenant: session.tenant ? crypto.createHash('sha256').update(session.tenant).digest('hex').slice(0, 8) : null,
+      })
+    }
+    sessions.sort((left, right) => right.age_ms - left.age_ms)
+    return {
+      max_sessions: this.config.maxSessions,
+      max_sessions_per_key: this.config.maxSessionsPerKey ?? this.config.maxSessions,
+      session_ttl_seconds: Math.round(this.config.sessionTtlMs / 1000),
+      process_mode: this.config.processMode,
+      live: sessions.filter((session) => session.state !== 'closed').length,
+      leased: sessions.filter((session) => session.leased).length,
+      awaiting_tools: sessions.filter((session) => session.state === 'awaiting_tools').length,
+      counters: { ...this.counters },
+      sessions,
     }
   }
 

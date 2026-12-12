@@ -925,9 +925,16 @@ async function applyAgyRuntimeSettings(settings) {
   if (!agyForwarderConfig) throw new Error('AGY forwarder configuration is unavailable')
   const previous = agyForwarderConfig
   const next = applyAgyRuntime(previous, settings)
-  await new SettingsRepo().setAsync(AGY_RUNTIME_SETTINGS_KEY, settings)
   const modeChanged = next.processMode !== previous.processMode || next.historyMode !== previous.historyMode
-  await agyForwarder?.replaceConfig?.(next, { dropSessions: modeChanged })
+  // Apply first so a failed handoff never leaves the database describing a
+  // configuration the running pool is not using.
+  try {
+    await agyForwarder?.replaceConfig?.(next, { dropSessions: modeChanged })
+  } catch (error) {
+    agyForwarder?.replaceConfig?.(previous, { dropSessions: false }).catch(() => {})
+    throw error
+  }
+  await new SettingsRepo().setAsync(AGY_RUNTIME_SETTINGS_KEY, settings)
   agyAccountManager?.setConfig?.(next)
   agyForwarderConfig = next
   return next
@@ -2827,9 +2834,10 @@ function agyRequestOptions(req) {
       apiKeyStore.recordUsage(
         record,
         {
-          input_tokens: Number(usage.input) || 0,
+          input_tokens: Number(usage.uncachedInput ?? usage.input) || 0,
           output_tokens: Number(usage.output) || 0,
           cache_read_input_tokens: Number(usage.cacheRead) || 0,
+          cache_creation_input_tokens: Number(usage.cacheWrite) || 0,
         },
         { model, rateMultiplier, via: 'agy' },
       )

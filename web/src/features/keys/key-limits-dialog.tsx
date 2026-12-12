@@ -133,6 +133,7 @@ export function KeyLimitsDialog({
   channelsError,
   users,
   geminiEnvs,
+  cragEnabled = false,
 }: {
   mode: 'create' | 'edit'
   open: boolean
@@ -151,8 +152,9 @@ export function KeyLimitsDialog({
   channelsError?: boolean
   users?: PanelUser[]
   geminiEnvs?: GeminiEnvironment[]
+  cragEnabled?: boolean
 }) {
-  const [draft, setDraft] = useState<KeyLimitsDraft>(blankDraft())
+  const [draft, setDraft] = useState<KeyLimitsDraft>(blankDraft(false, cragEnabled))
   const isAdmin = pools !== undefined
 
   useEffect(() => {
@@ -198,14 +200,15 @@ export function KeyLimitsDialog({
         rpm: Number(initial.rpm ?? 0),
         expires_in_days: 0,
         group_type: group,
-        gemini_channel: initial.gemini_channel === 'agy' ? 'agy' : 'crag',
+        gemini_channel:
+          cragEnabled && initial.gemini_channel === 'crag' ? 'crag' : 'agy',
         allowed_vms: group === 'all' ? [] : initial.allowed_vms || [],
         allowed_models: (initial.allowed_models || []).join(', '),
       })
       return
     }
-    setDraft(blankDraft(isAdmin))
-  }, [open, mode, initial, isAdmin])
+    setDraft(blankDraft(isAdmin, cragEnabled))
+  }, [open, mode, initial, isAdmin, cragEnabled])
 
   const quotaOpts = mode === 'edit' ? QUOTA_EDIT : QUOTA_CREATE
   const rpmOpts = mode === 'edit' ? RPM_EDIT : RPM_CREATE
@@ -791,8 +794,10 @@ export function KeyLimitsDialog({
                         group_type: group,
                         gemini_channel:
                           group === 'gemini'
-                            ? d.gemini_channel || 'crag'
-                            : 'crag',
+                            ? d.gemini_channel || (cragEnabled ? 'crag' : 'agy')
+                            : cragEnabled
+                              ? 'crag'
+                              : 'agy',
                         allowed_vms:
                           isApi || group === 'all' || group === 'gemini'
                             ? []
@@ -815,7 +820,7 @@ export function KeyLimitsDialog({
                       </SelectItem>
                       {!isApi && isAdmin ? (
                         <SelectItem value='gemini'>
-                          Gemini · CRAGGemini
+                          {cragEnabled ? 'Gemini · CRAGGemini' : 'Gemini · AGY'}
                         </SelectItem>
                       ) : null}
                     </SelectContent>
@@ -826,11 +831,11 @@ export function KeyLimitsDialog({
               {!isApi && draft.group_type === 'gemini' ? (
                 <Field label='Gemini 推理通道'>
                   <Select
-                    value={draft.gemini_channel || 'crag'}
+                    value={draft.gemini_channel || (cragEnabled ? 'crag' : 'agy')}
                     onValueChange={(v) =>
                       setDraft((d) => ({
                         ...d,
-                        gemini_channel: v === 'agy' ? 'agy' : 'crag',
+                        gemini_channel: v === 'crag' ? 'crag' : 'agy',
                       }))
                     }
                   >
@@ -838,7 +843,9 @@ export function KeyLimitsDialog({
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value='crag'>CRAGGemini</SelectItem>
+                      {cragEnabled ? (
+                        <SelectItem value='crag'>CRAGGemini</SelectItem>
+                      ) : null}
                       <SelectItem value='agy'>AGY 官方客户端</SelectItem>
                     </SelectContent>
                   </Select>
@@ -982,7 +989,7 @@ export function KeyLimitsDialog({
   )
 }
 
-function blankDraft(isAdmin = false): KeyLimitsDraft {
+function blankDraft(isAdmin = false, cragEnabled = false): KeyLimitsDraft {
   return {
     name: '',
     category: 'oauth',
@@ -1004,7 +1011,7 @@ function blankDraft(isAdmin = false): KeyLimitsDraft {
     rpm: 0,
     expires_in_days: 30,
     group_type: 'all',
-    gemini_channel: 'crag',
+    gemini_channel: cragEnabled ? 'crag' : 'agy',
     allowed_vms: [],
     allowed_models: '',
   }

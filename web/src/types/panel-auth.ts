@@ -7,6 +7,7 @@ export type MeResponse = {
   role: PanelRole
   views?: string[]
   capabilities?: string[]
+  crag_enabled?: boolean
   vm_create_quota?: number
   version?: string
   backend_mode?: AfoBackendMode

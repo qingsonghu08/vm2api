@@ -1,4 +1,5 @@
 import { cragShopRoute, geminiCragShopRoute } from './crag-shop.mjs'
+import { cragEnabled } from './crag-feature.mjs'
 
 /**
  * Panel RBAC.
@@ -52,8 +53,9 @@ export function normalizePanelRole(role) {
   return 'user'
 }
 
-export function viewsForRole(role) {
-  return (ROLE_VIEWS[normalizePanelRole(role)] || ROLE_VIEWS.user).slice()
+export function viewsForRole(role, env = process.env) {
+  const views = (ROLE_VIEWS[normalizePanelRole(role)] || ROLE_VIEWS.user).slice()
+  return cragEnabled(env) ? views : views.filter((view) => view !== 'crag-subscription')
 }
 
 export function capabilitiesForRole(role) {
@@ -65,8 +67,8 @@ export function hasCapability(role, cap) {
   return caps.includes('*') || caps.includes(cap)
 }
 
-export function canViewPage(role, view) {
-  return viewsForRole(role).includes(view)
+export function canViewPage(role, view, env = process.env) {
+  return viewsForRole(role, env).includes(view)
 }
 
 export function panelIdentity(req) {
@@ -294,6 +296,7 @@ export function mePayload(req) {
     role: ident.role,
     views: viewsForRole(ident.role),
     capabilities: capabilitiesForRole(ident.role),
+    crag_enabled: cragEnabled(),
     vm_create_quota: Number(req?.panelVmCreateQuota) || 0,
   }
 }

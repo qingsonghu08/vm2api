@@ -23,6 +23,25 @@ function nowIso() {
   return new Date().toISOString()
 }
 
+/**
+ * Diagnostic tail for a failed CLI run. Drops query strings (an OAuth callback
+ * URL carries its authorization code there) and keeps only a short suffix.
+ */
+function safeOutputTail(text, max = 400) {
+  const cleaned = String(text || '')
+    .replace(/https?:\/\/[^\s"'<>]+/gi, (url) => {
+      try {
+        const parsed = new URL(url)
+        return `${parsed.origin}${parsed.pathname}`
+      } catch {
+        return '[url]'
+      }
+    })
+    .replace(/\s+/g, ' ')
+    .trim()
+  return cleaned.length > max ? `...${cleaned.slice(-max)}` : cleaned
+}
+
 function runCapture(config, args, { timeoutMs, allowExitCodes = [0] } = {}) {
   return new Promise((resolve, reject) => {
     fs.mkdirSync(config.home, { recursive: true, mode: 0o700 })
@@ -182,8 +201,16 @@ export class AgyAccountManager {
     return { active: true, url: this.login.url, started_at: this.login.startedAt }
   }
 
-  async startLogin() {
+  async startLogin({ switchAccount = false } = {}) {
     if (this.login) return { ...this.loginState(), message: 'Login is already in progress' }
+    const current = await this.status({}).catch(() => null)
+    if (current?.signedIn && !switchAccount) {
+      throw fail(
+        'agy_login_already_signed_in',
+        'an agy account is already signed in; request an account switch explicitly',
+        { status: 409 },
+      )
+    }
     fs.mkdirSync(this.config.home, { recursive: true, mode: 0o700 })
     const child = spawn(this.config.agyBin, ['login', '--no-browser'], {
       cwd: this.config.workdir,
@@ -221,7 +248,9 @@ export class AgyAccountManager {
     if (!state.url) {
       if (state.exit) {
         this.login = null
-        throw fail('agy_login_failed', state.output || 'agy login exited before printing a URL', { status: 502 })
+        throw fail('agy_login_failed', safeOutputTail(state.output) || 'agy login exited before printing a URL', {
+          status: 502,
+        })
       }
       return { ...this.loginState(), message: 'agy is still starting; poll status for the authorization URL' }
     }
@@ -249,6 +278,7 @@ export class AgyAccountManager {
         })
       }
       this.statusCache = null
+      this.modelCache = null
       return await this.status({ force: true })
     } catch (error) {
       if (this.login === state) this.login = null
@@ -275,6 +305,12 @@ export class AgyAccountManager {
     this.statusCache = null
     this.modelCache = null
     return this.status({ force: true })
+  }
+
+  /** Drop cached status and models, e.g. after an account switch. */
+  clearCaches() {
+    this.statusCache = null
+    this.modelCache = null
   }
 
   close() {

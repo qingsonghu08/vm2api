@@ -6,12 +6,19 @@ export const AGY_RUNTIME_SETTINGS_KEY = 'agy_runtime_settings'
 export const AGY_RUNTIME_BOUNDS = Object.freeze({
   session_ttl_seconds: Object.freeze({ min: 60, max: 24 * 60 * 60 }),
   max_sessions: Object.freeze({ min: 1, max: 32 }),
+  max_sessions_per_key: Object.freeze({ min: 1, max: 32 }),
 })
 
 /** Approximate resident RSS of one idle agy 1.5.29 child, measured on Linux x64. */
 export const AGY_SESSION_MEMORY_HINT_MB = 240
 
-const PATCH_KEYS = new Set(['process_mode', 'history_mode', 'session_ttl_seconds', 'max_sessions'])
+const PATCH_KEYS = new Set([
+  'process_mode',
+  'history_mode',
+  'session_ttl_seconds',
+  'max_sessions',
+  'max_sessions_per_key',
+])
 
 export function effectiveAgyRuntime(config) {
   return {
@@ -19,6 +26,7 @@ export function effectiveAgyRuntime(config) {
     history_mode: config.historyMode,
     session_ttl_seconds: Math.round(config.sessionTtlMs / 1000),
     max_sessions: config.maxSessions,
+    max_sessions_per_key: config.maxSessionsPerKey ?? config.maxSessions,
   }
 }
 
@@ -71,6 +79,22 @@ export function normalizeAgyRuntimePatch(patch, config) {
       next.max_sessions = value
     }
   }
+  if (patch.max_sessions_per_key !== undefined) {
+    const value = Number(patch.max_sessions_per_key)
+    const { min, max } = AGY_RUNTIME_BOUNDS.max_sessions_per_key
+    if (!Number.isSafeInteger(value) || value < min || value > max) {
+      problems.push(`max_sessions_per_key 必须是 ${min}..${max} 的整数`)
+    } else {
+      next.max_sessions_per_key = value
+    }
+  }
+  if (next.max_sessions_per_key > next.max_sessions) {
+    if (patch.max_sessions_per_key !== undefined) {
+      problems.push('max_sessions_per_key 不能大于 max_sessions')
+    } else {
+      next.max_sessions_per_key = next.max_sessions
+    }
+  }
   if (next.process_mode === 'one-shot' && next.history_mode === 'delta') {
     problems.push('one-shot 模式只能搭配 replay 或 auto 历史模式')
   }
@@ -98,5 +122,6 @@ export function applyAgyRuntime(config, settings) {
     historyMode: settings.history_mode,
     sessionTtlMs: Math.round(settings.session_ttl_seconds * 1000),
     maxSessions: settings.max_sessions,
+    maxSessionsPerKey: settings.max_sessions_per_key,
   })
 }

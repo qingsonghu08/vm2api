@@ -59,6 +59,7 @@ export function KeysPage() {
   const q = useQuery(apiKeysQueryOptions())
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin'
+  const cragEnabled = me.data?.crag_enabled === true
   const pools = useQuery({ ...schedulerPoolsQueryOptions(), enabled: isAdmin })
   const vms = useQuery(vmsListQueryOptions())
   const vmItems = vms.data?.items || []
@@ -95,7 +96,7 @@ export function KeysPage() {
 
   const create = useMutation({
     mutationFn: (draft: KeyLimitsDraft) => {
-      const body = keyLimitsPayload(draft, 'create', { isAdmin })
+      const body = keyLimitsPayload(draft, 'create', { isAdmin, cragEnabled })
       return api<unknown>('/api/panel/api-keys', {
         method: 'POST',
         body: JSON.stringify(body),
@@ -118,7 +119,9 @@ export function KeysPage() {
     mutationFn: ({ id, draft }: { id: string; draft: KeyLimitsDraft }) =>
       api(`/api/panel/api-keys/${encodeURIComponent(id)}`, {
         method: 'PATCH',
-        body: JSON.stringify(keyLimitsPayload(draft, 'edit', { isAdmin })),
+        body: JSON.stringify(
+          keyLimitsPayload(draft, 'edit', { isAdmin, cragEnabled })
+        ),
       }),
     onSuccess: async () => {
       toast.success('密钥已更新')
@@ -329,6 +332,7 @@ export function KeysPage() {
         channelsError={channels.isError}
         users={isAdmin ? users.data?.items || [] : undefined}
         geminiEnvs={isAdmin ? gemini.data?.environments || [] : undefined}
+        cragEnabled={cragEnabled}
         onSubmit={(draft) => create.mutate(draft)}
       />
       <KeyLimitsDialog
@@ -349,6 +353,7 @@ export function KeysPage() {
         channelsError={channels.isError}
         users={isAdmin ? users.data?.items || [] : undefined}
         geminiEnvs={isAdmin ? gemini.data?.environments || [] : undefined}
+        cragEnabled={cragEnabled}
         pending={edit.isPending}
         onSubmit={(draft) => {
           if (!editId) return

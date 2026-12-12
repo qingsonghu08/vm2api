@@ -30,6 +30,7 @@ import { calculateCost, normalizeUsage } from './pricing.mjs'
 import { UsersRepo } from '../db/repos/users-repo.mjs'
 import { getCacheRuntime, notifyDbTablesMutated } from '../cache/index.mjs'
 import { ErrorType, makeError } from '../core/errors.mjs'
+import { cragDisabledError, cragEnabled, defaultGeminiChannel } from './crag-feature.mjs'
 
 const KEY_PREFIX = 'sk-vm-'
 const HASH_MARKER = 'hmac:'
@@ -142,10 +143,18 @@ export function plainApiKey(rec) {
   return null
 }
 
-export function normalizeGeminiChannel(value, { fallback = 'crag' } = {}) {
-  if (value == null || value === '') return fallback
+export function normalizeGeminiChannel(value, { fallback, env = process.env } = {}) {
+  const effectiveFallback = fallback ?? defaultGeminiChannel(env)
+  if (value == null || value === '') {
+    if (effectiveFallback === 'crag' && !cragEnabled(env)) throw cragDisabledError()
+    return effectiveFallback
+  }
   const channel = String(value).trim().toLowerCase()
-  if (channel === 'crag' || channel === 'agy') return channel
+  if (channel === 'crag') {
+    if (!cragEnabled(env)) throw cragDisabledError()
+    return channel
+  }
+  if (channel === 'agy') return channel
   throw Object.assign(new Error('gemini_channel must be crag or agy'), {
     code: 'invalid_gemini_channel',
   })
@@ -728,7 +737,8 @@ export class ApiKeyStore {
       tokens_in: 0,
       tokens_out: 0,
       category,
-      gemini_channel: input.group_type === 'gemini' ? normalizeGeminiChannel(input.gemini_channel) : 'crag',
+      gemini_channel:
+        input.group_type === 'gemini' ? normalizeGeminiChannel(input.gemini_channel) : defaultGeminiChannel(),
       permission_tier: multiTier.permission_tier,
       owner_id: multiTier.owner_id,
       allowed_endpoints: JSON.stringify(multiTier.allowed_endpoints),

@@ -62,9 +62,10 @@ function dedupeIds(list: string[] | undefined): string[] {
 export function keyLimitsPayload(
   draft: KeyLimitsDraft,
   mode: 'create' | 'edit',
-  options: { isAdmin?: boolean } = {}
+  options: { isAdmin?: boolean; cragEnabled?: boolean } = {}
 ): Record<string, unknown> {
   const isAdmin = options.isAdmin ?? true
+  const cragEnabled = options.cragEnabled === true
   const requests = nonNegative(draft.quota_requests, '请求额度')
   if (!Number.isInteger(requests)) throw new Error('请求额度必须是整数')
   const body: Record<string, unknown> = {
@@ -178,7 +179,8 @@ export function keyLimitsPayload(
   }
   body.allowed_models = allowed_models
   if (draft.group_type === 'gemini') {
-    body.gemini_channel = draft.gemini_channel === 'agy' ? 'agy' : 'crag'
+    body.gemini_channel =
+      cragEnabled && draft.gemini_channel === 'crag' ? 'crag' : 'agy'
   }
   if (mode === 'create') {
     body.name = draft.name.trim()

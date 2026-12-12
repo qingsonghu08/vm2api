@@ -749,6 +749,33 @@ test('resident mode reuses one agy process across completed HTTP turns', async (
   assert.equal(secondPid, firstPid)
 })
 
+test('a client that rewinds or edits history is rebuilt under the same session id', async (t) => {
+  const { base, forwarder } = await createHarness(t, { AGY_PROCESS_MODE: 'resident' })
+  const headers = { 'x-vm2api-session-id': 'rewind-conversation' }
+  const ask = (messages) =>
+    postJson(base, '/v1/chat/completions', { model: 'gemini-test', messages }, headers)
+
+  const first = await (await ask([{ role: 'user', content: 'hello mode=text' }])).json()
+  const continued = await (
+    await ask([
+      { role: 'user', content: 'hello mode=text' },
+      { role: 'assistant', content: first.choices[0].message.content },
+      { role: 'user', content: 'follow up' },
+    ])
+  ).json()
+  assert.equal(pidOf(continued.choices[0].message.content), pidOf(first.choices[0].message.content))
+
+  const rewound = await (
+    await ask([
+      { role: 'user', content: 'hello mode=text' },
+      { role: 'assistant', content: first.choices[0].message.content },
+      { role: 'user', content: 'edited follow up' },
+    ])
+  ).json()
+  assert.notEqual(pidOf(rewound.choices[0].message.content), pidOf(continued.choices[0].message.content))
+  assert.ok(forwarder.stats().counters.historyMismatch >= 1)
+})
+
 test('OpenAI streaming preserves text before a tool call and emits one indexed call chunk', async (t) => {
   const { base } = await createHarness(t)
   const declared = [tool('lookup')]
@@ -1447,6 +1474,77 @@ test('resident sessions survive until their idle TTL expires', async (t) => {
   session.lastUsed = Date.now() - 60_001
   pool.reap()
   assert.equal(pool.sessions.has('warm'), false)
+  assert.deepEqual(closed, ['warm'])
+})
+
+test('eviction charges the key holding the most resident sessions first', async (t) => {
+  const config = loadConfig({
+    AGY_FORWARD_TOKEN: TOKEN,
+    AGY_MODELS: 'gemini-test',
+    AGY_MAX_SESSIONS: '3',
+    AGY_MAX_SESSIONS_PER_KEY: '2',
+  })
+  const pool = new SessionPool({ config, shimPath: 'unused-in-this-test', logger: () => {} })
+  t.after(() => pool.close())
+  const closed = []
+  const fake = (key, tenant, lastUsed) => ({
+    key,
+    tenant,
+    state: 'idle',
+    leased: false,
+    closed: false,
+    dead: false,
+    agy: { alive: true },
+    lastUsed,
+    close: async () => closed.push(key),
+  })
+  pool.sessions.set('a1', fake('a1', 'key-a', 1_000))
+  pool.sessions.set('a2', fake('a2', 'key-a', 2_000))
+  pool.sessions.set('b1', fake('b1', 'key-b', 3_000))
+  assert.equal(pool.countSessions('key-a'), 2)
+
+  assert.equal(pool.evictOldest(), true)
+  assert.deepEqual(closed, ['a1'], 'the older extra session of the busiest key goes first')
+  assert.equal(pool.sessions.has('b1'), true)
+
+  assert.equal(pool.evictOldest({ tenant: 'key-a' }), true)
+  assert.deepEqual(closed, ['a1', 'a2'])
+  assert.equal(pool.sessions.has('a2'), false)
+  assert.equal(pool.evictOldest({ tenant: 'key-c' }), false)
+})
+
+test('runtime config changes reach live sessions without a restart', async (t) => {
+  const config = loadConfig({
+    AGY_FORWARD_TOKEN: TOKEN,
+    AGY_MODELS: 'gemini-test',
+    AGY_MAX_SESSIONS: '3',
+    AGY_SESSION_TTL_MS: '60000',
+  })
+  const pool = new SessionPool({ config, shimPath: 'unused-in-this-test', logger: () => {} })
+  t.after(() => pool.close())
+  const closed = []
+  const session = {
+    key: 'warm',
+    tenant: 'key-a',
+    state: 'idle',
+    leased: false,
+    closed: false,
+    dead: false,
+    config,
+    agy: { alive: true },
+    lastUsed: Date.now(),
+    close: async () => closed.push('warm'),
+  }
+  pool.sessions.set('warm', session)
+
+  const next = Object.freeze({ ...config, maxSessions: 1, maxSessionsPerKey: 1, sessionTtlMs: 300_000 })
+  pool.replaceConfig(next)
+  assert.equal(session.config, next, 'live child processes must read the applied config')
+
+  const extra = { ...session, key: 'extra', close: async () => closed.push('extra') }
+  pool.sessions.set('extra', extra)
+  pool.trim()
+  assert.equal(pool.sessions.size, 1)
   assert.deepEqual(closed, ['warm'])
 })
 

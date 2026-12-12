@@ -529,6 +529,12 @@ export function usageFromAgy(raw) {
   const output = pick('output_tokens', 'outputTokens', 'candidatesTokenCount', 'completion_tokens')
   const total = pick('total_tokens', 'totalTokens', 'totalTokenCount', 'total_tokens')
   const cacheRead = pick('cache_read_tokens', 'cacheReadTokens', 'cache_read_input_tokens', 'cachedContentTokenCount')
+  const cacheWrite = pick(
+    'cache_creation_tokens',
+    'cache_creation_input_tokens',
+    'cacheWriteTokens',
+    'cache_write_tokens',
+  )
   const thinking = pick('thinking_tokens', 'thinkingTokens', 'thoughtsTokenCount')
   if (input == null && output == null && total == null) return null
   return {
@@ -536,7 +542,11 @@ export function usageFromAgy(raw) {
     output: output ?? 0,
     total: total ?? (input ?? 0) + (output ?? 0),
     cacheRead: cacheRead ?? 0,
+    cacheWrite: cacheWrite ?? 0,
     thinking: thinking ?? 0,
+    // Vendor prompt counts include cached tokens; Anthropic-style logs keep
+    // the uncached remainder in input_tokens and cached parts separately.
+    uncachedInput: Math.max(0, (input ?? 0) - (cacheRead ?? 0) - (cacheWrite ?? 0)),
   }
 }
 
