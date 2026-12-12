@@ -1321,11 +1321,27 @@ test('agy child environment keeps login and proxy settings but drops gateway sec
     AGY_BRIDGE_SOCKET: '/tmp/bridge.sock',
     AGY_BRIDGE_TOKEN: 'bridge-secret',
     AGY_BRIDGE_SESSION: 'session-hash',
+    VM2API_ADMIN_PASSWORD: 'admin-secret',
+    KIN_DB_SECRET: 'db-secret',
+    DATABASE_URL: 'postgresql://user:pass@example/db',
+    AWS_SECRET_ACCESS_KEY: 'cloud-secret',
+    OPENAI_API_KEY: 'provider-secret',
+    NODE_EXTRA_CA_CERTS: '/etc/ssl/private-ca.pem',
   })
   assert.equal(env.PATH, '/usr/bin')
   assert.equal(env.HOME, '/home/tester')
   assert.equal(env.HTTPS_PROXY, 'http://127.0.0.1:1080')
+  assert.equal(env.NODE_EXTRA_CA_CERTS, '/etc/ssl/private-ca.pem')
   for (const key of ['AGY_FORWARD_TOKEN', 'AGY_BRIDGE_SOCKET', 'AGY_BRIDGE_TOKEN', 'AGY_BRIDGE_SESSION']) {
+    assert.equal(Object.hasOwn(env, key), false, `${key} must not reach the agy child`)
+  }
+  for (const key of [
+    'VM2API_ADMIN_PASSWORD',
+    'KIN_DB_SECRET',
+    'DATABASE_URL',
+    'AWS_SECRET_ACCESS_KEY',
+    'OPENAI_API_KEY',
+  ]) {
     assert.equal(Object.hasOwn(env, key), false, `${key} must not reach the agy child`)
   }
 })

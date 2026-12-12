@@ -67,9 +67,7 @@ export function agyHome(env = process.env) {
 
 export function managedAgyRoot(env = process.env) {
   const configured = String(env.AGY_INSTALL_ROOT || '').trim()
-  return configured
-    ? path.resolve(configured)
-    : path.join(agyHome(env), '.local', 'share', 'agy-official')
+  return configured ? path.resolve(configured) : path.join(agyHome(env), '.local', 'share', 'agy-official')
 }
 
 function installedVersions(root) {
@@ -413,17 +411,26 @@ async function downloadArchive({ fetchImpl, manifest, destination, userAgent }) 
     if (!size) throw installerError('agy_download_invalid', 'official AGY archive is empty')
     const digest = hash.digest('hex')
     if (digest !== manifest.sha512) {
-      throw installerError('agy_download_checksum_mismatch', 'official AGY archive SHA-512 does not match the manifest', 502, {
-        expected: manifest.sha512,
-        actual: digest,
-      })
+      throw installerError(
+        'agy_download_checksum_mismatch',
+        'official AGY archive SHA-512 does not match the manifest',
+        502,
+        {
+          expected: manifest.sha512,
+          actual: digest,
+        },
+      )
     }
     return { size, sha512: digest }
   })
 }
 
 function parseTarNumber(block, offset, length, label) {
-  const raw = block.subarray(offset, offset + length).toString('ascii').replace(/\0.*$/, '').trim()
+  const raw = block
+    .subarray(offset, offset + length)
+    .toString('ascii')
+    .replace(/\0.*$/, '')
+    .trim()
   if (!raw || !/^[0-7]+$/.test(raw)) {
     throw installerError('agy_archive_invalid', `AGY archive has an invalid ${label}`)
   }
@@ -755,4 +762,3 @@ export class AgyInstallManager {
 export function createAgyInstallManager(options) {
   return new AgyInstallManager(options)
 }
-

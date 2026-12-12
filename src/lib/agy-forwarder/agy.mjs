@@ -24,6 +24,26 @@ const FORWARDER_ENV_KEYS = Object.freeze([
   'AGY_BRIDGE_SESSION',
 ])
 
+const SENSITIVE_ENV_PREFIXES = Object.freeze([
+  'VM2API_',
+  'KIN_',
+  'PG',
+  'POSTGRES',
+  'REDIS_',
+  'AWS_',
+  'AZURE_',
+  'GCP_',
+  'GOOGLE_CLOUD_',
+  'GCLOUD_',
+  'CLOUDSDK_',
+  'DOCKER_',
+  'NPM_CONFIG_',
+])
+
+const SENSITIVE_ENV_NAMES = Object.freeze(['DATABASE_URL', 'DB_URL', 'SSH_AUTH_SOCK', 'GOOGLE_APPLICATION_CREDENTIALS'])
+
+const SENSITIVE_ENV_PART = /(?:^|_)(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|CREDENTIALS?)(?:_|$)/i
+
 /** Server name reserved for the forwarder bridge in mcp_config.json. */
 export const BRIDGE_SERVER_NAME = 'vm2api'
 const MCP_CONFIG_NAME = 'mcp_config.json'
@@ -36,7 +56,13 @@ const MCP_DIR = 'mcp'
  * supplied to the shim through its MCP server entry instead.
  */
 export function childEnvironment(env = process.env) {
-  const out = { ...env }
+  const out = {}
+  for (const [key, value] of Object.entries(env || {})) {
+    if (SENSITIVE_ENV_NAMES.includes(key)) continue
+    if (SENSITIVE_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) continue
+    if (SENSITIVE_ENV_PART.test(key)) continue
+    out[key] = value
+  }
   for (const key of FORWARDER_ENV_KEYS) delete out[key]
   return out
 }

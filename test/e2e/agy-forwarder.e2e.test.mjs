@@ -96,6 +96,28 @@ async function waitForUsageRows(pgUrl, apiKeyId, sessionId, urlPath, count) {
   }
 }
 
+async function waitForUsageLogRows(pgUrl, apiKeyId, whereSql, params, count) {
+  const client = new pg.Client({ connectionString: pgUrl })
+  await client.connect()
+  try {
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const { rows } = await client.query(
+        `SELECT path, protocol, stream, has_tools, via
+           FROM usage_logs
+          WHERE api_key_id = $1 AND ${whereSql}
+          ORDER BY created_at DESC, id DESC
+          LIMIT $${params.length + 2}`,
+        [apiKeyId, ...params, count],
+      )
+      if (rows.length === count) return rows
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    }
+    return []
+  } finally {
+    await client.end().catch(() => {})
+  }
+}
+
 test('embedded AGY channel serves Gemini through agy and never falls back to CRAG', async (t) => {
   const agyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-e2e-home-'))
   const callLog = path.join(agyHome, 'agy-calls.log')
@@ -148,6 +170,15 @@ test('embedded AGY channel serves Gemini through agy and never falls back to CRA
   assert.equal(chat.status, 200, chat.text)
   assert.match(chat.json.choices[0].message.content, /hello world/)
   assert.ok(Number.isFinite(chat.json.usage?.total_tokens))
+
+  const chatStream = await inference(gw, plain, 'POST', '/v1/chat/completions', {
+    model: MODEL,
+    stream: true,
+    messages: [{ role: 'user', content: 'Reply with streamed text' }],
+  })
+  assert.equal(chatStream.status, 200, chatStream.text)
+  assert.match(chatStream.text, /"content":"hello"/)
+  assert.match(chatStream.text, /"content":" world"/)
 
   // A model the key may not use fails closed on the key's own permission
   // check, even though the catalog hook already filtered other models out.
@@ -235,6 +266,46 @@ test('embedded AGY channel serves Gemini through agy and never falls back to CRA
   )
   assert.equal(continuation.status, 200, continuation.text)
   assert.match(continuation.json.choices[0].message.content, /tool-result:pong-result/)
+
+  const openAiStreamLogs = await waitForUsageLogRows(
+    gw.pgUrl,
+    key.id,
+    "path = '/v1/chat/completions' AND stream = 1",
+    [],
+    1,
+  )
+  assert.equal(openAiStreamLogs.length, 1)
+  assert.deepEqual(openAiStreamLogs[0], {
+    path: '/v1/chat/completions',
+    protocol: 'openai',
+    stream: 1,
+    has_tools: null,
+    via: 'agy',
+  })
+
+  const toolLogs = await waitForUsageLogRows(gw.pgUrl, key.id, "path = '/v1/chat/completions' AND has_tools = 1", [], 2)
+  assert.equal(toolLogs.length, 2)
+  for (const row of toolLogs) {
+    assert.equal(row.stream, 0)
+    assert.equal(row.has_tools, 1)
+    assert.equal(row.via, 'agy')
+  }
+
+  const geminiStreamLogs = await waitForUsageLogRows(
+    gw.pgUrl,
+    key.id,
+    'path = $2',
+    [`/v1beta/models/${MODEL}:streamGenerateContent`],
+    1,
+  )
+  assert.equal(geminiStreamLogs.length, 1)
+  assert.deepEqual(geminiStreamLogs[0], {
+    path: `/v1beta/models/${MODEL}:streamGenerateContent`,
+    protocol: 'gemini',
+    stream: 1,
+    has_tools: null,
+    via: 'agy',
+  })
 
   // The AGY key's traffic reached agy; a CRAG key must not.
   const callsBefore = readCalls(callLog).length

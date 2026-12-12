@@ -728,8 +728,7 @@ export class ApiKeyStore {
       tokens_in: 0,
       tokens_out: 0,
       category,
-      gemini_channel:
-        input.group_type === 'gemini' ? normalizeGeminiChannel(input.gemini_channel) : 'crag',
+      gemini_channel: input.group_type === 'gemini' ? normalizeGeminiChannel(input.gemini_channel) : 'crag',
       permission_tier: multiTier.permission_tier,
       owner_id: multiTier.owner_id,
       allowed_endpoints: JSON.stringify(multiTier.allowed_endpoints),

@@ -2858,7 +2858,8 @@ async function handleAgyForward(req, res) {
   try {
     pathName = new URL(req.url, 'http://agy.internal').pathname
   } catch {}
-  const protocol = pathName.startsWith('/v1beta/') ? 'gemini' : 'openai'
+  const geminiRoute = parseGeminiGeneratePath(pathName)
+  const protocol = pathName.startsWith('/v1beta/') || geminiRoute ? 'gemini' : 'openai'
   let logCtx = null
   try {
     logCtx =
@@ -2874,11 +2875,15 @@ async function handleAgyForward(req, res) {
   let usageDetail = null
   let conversationId = null
   let inboundBody = null
+  let inboundStream = geminiRoute?.stream === true
+  let inboundHasTools = null
   options.onConversation = (id) => {
     conversationId = id
   }
-  if (logCtx?.mode === 'debug') {
-    options.onInboundBody = (body) => {
+  options.onInboundBody = (body) => {
+    inboundStream = body?.stream === true || geminiRoute?.stream === true
+    inboundHasTools = Array.isArray(body?.tools) ? body.tools.length > 0 : null
+    if (logCtx?.mode === 'debug') {
       inboundBody = body
     }
   }
@@ -2906,7 +2911,7 @@ async function handleAgyForward(req, res) {
             Number(record.groupRateMultiplier) || groupsRepo?.rateMultiplier?.(record.group_id ?? 1) || 1,
           model: usageDetail?.model || null,
           protocol,
-          stream: pathName.includes(':streamGenerateContent'),
+          stream: inboundStream,
           via: 'agy',
           session_id: conversationId || publicSessionId,
           outbound_session_id: publicSessionId,
@@ -2921,7 +2926,7 @@ async function handleAgyForward(req, res) {
           error_code: failure ? failure.code || 'agy_forward_failed' : null,
           error_message: failure ? failure.message || String(failure) : null,
           inbound_body: inboundBody,
-          has_tools: Array.isArray(inboundBody?.tools) ? inboundBody.tools.length > 0 : null,
+          has_tools: inboundHasTools,
         })
       } catch {}
     }
