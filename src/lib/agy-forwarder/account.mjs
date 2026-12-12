@@ -24,11 +24,12 @@ function nowIso() {
 }
 
 /**
- * Diagnostic tail for a failed CLI run. Drops query strings (an OAuth callback
- * URL carries its authorization code there) and keeps only a short suffix.
+ * Diagnostic tail for a failed CLI run. OAuth callback URLs carry their
+ * authorization code in the query string, and CLI failures sometimes echo
+ * bare tokens. Redact both before keeping a short suffix.
  */
-function safeOutputTail(text, max = 400) {
-  const cleaned = String(text || '')
+export function safeOutputTail(text, max = 400) {
+  const cleaned = redactSecrets(String(text || ''))
     .replace(/https?:\/\/[^\s"'<>]+/gi, (url) => {
       try {
         const parsed = new URL(url)
@@ -37,6 +38,8 @@ function safeOutputTail(text, max = 400) {
         return '[url]'
       }
     })
+    .replace(/\b(code|access_token|refresh_token|id_token|token|state)=([^\s&"'<>]+)/gi, '$1=[redacted]')
+    .replace(/\b[A-Za-z0-9_-]{40,}\b/g, '[redacted-token]')
     .replace(/\s+/g, ' ')
     .trim()
   return cleaned.length > max ? `...${cleaned.slice(-max)}` : cleaned
@@ -174,6 +177,12 @@ export class AgyAccountManager {
     }
   }
 
+  /** Panel-safe view of the last account probe; never runs the CLI. */
+  cachedStatus() {
+    if (!this.statusCache) return null
+    return { ...this.statusCache.value, cache_age_ms: Math.max(0, Date.now() - this.statusCache.at) }
+  }
+
   async listModels({ force = false } = {}) {
     if (!force && this.modelCache && Date.now() - this.modelCache.at < MODEL_CACHE_MS) {
       return this.modelCache.value
@@ -185,6 +194,11 @@ export class AgyAccountManager {
     }
     this.modelCache = { at: Date.now(), value: models }
     return models
+  }
+
+  /** Panel-safe view of the last model directory; never runs the CLI. */
+  cachedModels() {
+    return this.modelCache ? [...this.modelCache.value] : []
   }
 
   async usage() {

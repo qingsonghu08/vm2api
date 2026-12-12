@@ -143,15 +143,22 @@ export function plainApiKey(rec) {
   return null
 }
 
-export function normalizeGeminiChannel(value, { fallback, env = process.env } = {}) {
+export function normalizeGeminiChannel(value, { fallback, current, env = process.env } = {}) {
   const effectiveFallback = fallback ?? defaultGeminiChannel(env)
+  const currentChannel = current === 'agy' || current === 'crag' ? current : null
   if (value == null || value === '') {
-    if (effectiveFallback === 'crag' && !cragEnabled(env)) throw cragDisabledError()
+    // PATCH is partial. An empty value means "leave the current channel
+    // unchanged"; otherwise a legacy CRAG key could silently move to AGY on
+    // an unrelated client edit while CRAG is disabled.
+    if (currentChannel) return currentChannel
+    if (effectiveFallback === 'crag' && !cragEnabled(env) && current !== 'crag') throw cragDisabledError()
     return effectiveFallback
   }
   const channel = String(value).trim().toLowerCase()
   if (channel === 'crag') {
-    if (!cragEnabled(env)) throw cragDisabledError()
+    // Keep a legacy CRAG key on its existing channel when CRAG is off. New
+    // assignments or migrations from AGY still fail closed.
+    if (!cragEnabled(env) && current !== 'crag') throw cragDisabledError()
     return channel
   }
   if (channel === 'agy') return channel
@@ -211,7 +218,9 @@ export function publicKeyView(rec, { reveal = false } = {}) {
     owner_id: keyTierPolicyFromRecord(rec).owner_id,
     allowed_endpoints: keyTierPolicyFromRecord(rec).allowed_endpoints,
     allowed_gemini_envs: keyTierPolicyFromRecord(rec).allowed_gemini_envs,
-    gemini_channel: rec.gemini_channel === 'agy' ? 'agy' : 'crag',
+    // The channel belongs to the Gemini group. Keep a neutral legacy value on
+    // every other group so an irrelevant historical value never reaches the UI.
+    gemini_channel: rec.group_type === 'gemini' && rec.gemini_channel === 'agy' ? 'agy' : 'crag',
     ...keyScopeFromRecord(rec),
     allowed_models: parseKeyAllowedModels(rec.allowed_models),
     inflight: undefined, // filled by store.snapshot
@@ -737,8 +746,7 @@ export class ApiKeyStore {
       tokens_in: 0,
       tokens_out: 0,
       category,
-      gemini_channel:
-        input.group_type === 'gemini' ? normalizeGeminiChannel(input.gemini_channel) : defaultGeminiChannel(),
+      gemini_channel: input.group_type === 'gemini' ? normalizeGeminiChannel(input.gemini_channel) : 'crag',
       permission_tier: multiTier.permission_tier,
       owner_id: multiTier.owner_id,
       allowed_endpoints: JSON.stringify(multiTier.allowed_endpoints),
@@ -790,6 +798,7 @@ export class ApiKeyStore {
   }
 
   _applyUpdatePatch(id, rec, patch = {}) {
+    const previousGroup = rec.group_type
     if (patch.name != null) rec.name = String(patch.name).trim().slice(0, 100) || rec.name
     if (patch.status != null) {
       const st = String(patch.status).toLowerCase()
@@ -808,9 +817,6 @@ export class ApiKeyStore {
     if (patch.group_id != null) rec.group_id = Number(patch.group_id) || 1
     if (patch.user_id != null) rec.user_id = patch.user_id
     if (patch.rpm != null) rec.rpm = clampInt(patch.rpm, 0, 1e6, rec.rpm)
-    if (Object.hasOwn(patch, 'gemini_channel')) {
-      rec.gemini_channel = normalizeGeminiChannel(patch.gemini_channel, { fallback: rec.gemini_channel || 'crag' })
-    }
     if (patch.expires_at === null) rec.expires_at = null
     else if (patch.expires_at != null) {
       const iso = new Date(patch.expires_at).toISOString()
@@ -851,7 +857,20 @@ export class ApiKeyStore {
       },
     )
     if (scope) Object.assign(rec, storedKeyScope(scope))
-    if (rec.group_type !== 'gemini') rec.gemini_channel = 'crag'
+    if (rec.group_type === 'gemini') {
+      const enteredGemini = previousGroup !== 'gemini'
+      if (Object.hasOwn(patch, 'gemini_channel')) {
+        rec.gemini_channel = normalizeGeminiChannel(patch.gemini_channel, {
+          // A NULL Gemini-channel value predates the explicit channel column
+          // and is treated as legacy CRAG by the public API.
+          current: enteredGemini ? null : (rec.gemini_channel ?? 'crag'),
+        })
+      } else if (enteredGemini) {
+        // Moving an unrelated key into Gemini must not retain the channel it
+        // happened to carry while every non-Gemini key defaulted to CRAG.
+        rec.gemini_channel = normalizeGeminiChannel(undefined, { current: null })
+      }
+    }
     if (Object.hasOwn(patch, 'allowed_models')) {
       rec.allowed_models = JSON.stringify(normalizeKeyAllowedModels(patch.allowed_models))
     }

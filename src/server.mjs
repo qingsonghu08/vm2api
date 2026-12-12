@@ -138,11 +138,8 @@ import { ApiKeyStore, makeApiKeyGateError } from './lib/admin/api-keys.mjs'
 import { createAgyForwarder } from './lib/agy-forwarder/server.mjs'
 import { createAgyAccountManager } from './lib/agy-forwarder/account.mjs'
 import { loadConfig as loadAgyConfig } from './lib/agy-forwarder/config.mjs'
-import {
-  AGY_RUNTIME_SETTINGS_KEY,
-  applyAgyRuntime,
-  mergeStoredAgyRuntime,
-} from './lib/agy-forwarder/runtime-settings.mjs'
+import { AGY_RUNTIME_SETTINGS_KEY, mergeStoredAgyRuntime } from './lib/agy-forwarder/runtime-settings.mjs'
+import { createAgyConfigController } from './lib/agy-forwarder/config-controller.mjs'
 import { createAgyInstallManager, resolveManagedAgyBinary } from './lib/agy-installer/install.mjs'
 import {
   filterModelsForPoolAccess,
@@ -152,7 +149,7 @@ import {
 } from './lib/admin/key-scope.mjs'
 import { requestedPoolIdFromHeaders } from './lib/protocol/pool-prompt-policy.mjs'
 import { ownerScopeFromRequest } from './lib/admin/resource-owner.mjs'
-import { cragEnabled } from './lib/admin/crag-feature.mjs'
+import { agyRequestLogUsage, agyUsageRecord, isAgySelectedKey } from './lib/agy-forwarder/key-routing.mjs'
 import { filterModelCatalogForKey, keyAllowsModel } from './lib/admin/key-models.mjs'
 import { GroupsRepo } from './lib/db/repos/groups-repo.mjs'
 import { SchedulerPoolsRepo } from './lib/db/repos/scheduler-pools-repo.mjs'
@@ -881,14 +878,12 @@ groupsRepo = new GroupsRepo()
 let agyAccountManager = null
 let agyForwarder = null
 let agyForwarderConfig = null
+let agyConfigController = null
 let agyInstaller = null
 
 async function activateInstalledAgy(result) {
   if (!result?.activate || !result.binary || !agyForwarderConfig) return
-  const next = Object.freeze({ ...agyForwarderConfig, agyBin: result.binary })
-  await agyForwarder?.replaceConfig?.(next)
-  agyAccountManager?.setConfig?.(next)
-  agyForwarderConfig = next
+  await agyConfigController?.activateBinary(result.binary)
 }
 
 try {
@@ -913,6 +908,16 @@ try {
   }
   agyAccountManager = createAgyAccountManager({ config: agyForwarderConfig })
   agyForwarder = createAgyForwarder({ config: agyForwarderConfig })
+  agyConfigController = createAgyConfigController({
+    config: agyForwarderConfig,
+    replaceForwarder: (next, options) => agyForwarder?.replaceConfig?.(next, options),
+    setAccountConfig: (next) => agyAccountManager?.setConfig?.(next),
+    persistRuntime: (settings) => new SettingsRepo().setAsync(AGY_RUNTIME_SETTINGS_KEY, settings),
+    onConfig: (next) => {
+      agyForwarderConfig = next
+    },
+    logger: (message, detail) => console.warn(`[agy-forwarder] ${message}:`, detail || ''),
+  })
 } catch (error) {
   console.warn('[agy-forwarder] disabled:', error?.message || error)
 }
@@ -923,22 +928,8 @@ agyInstaller = createAgyInstallManager({
 })
 
 async function applyAgyRuntimeSettings(settings) {
-  if (!agyForwarderConfig) throw new Error('AGY forwarder configuration is unavailable')
-  const previous = agyForwarderConfig
-  const next = applyAgyRuntime(previous, settings)
-  const modeChanged = next.processMode !== previous.processMode || next.historyMode !== previous.historyMode
-  // Apply first so a failed handoff never leaves the database describing a
-  // configuration the running pool is not using.
-  try {
-    await agyForwarder?.replaceConfig?.(next, { dropSessions: modeChanged })
-  } catch (error) {
-    agyForwarder?.replaceConfig?.(previous, { dropSessions: false }).catch(() => {})
-    throw error
-  }
-  await new SettingsRepo().setAsync(AGY_RUNTIME_SETTINGS_KEY, settings)
-  agyAccountManager?.setConfig?.(next)
-  agyForwarderConfig = next
-  return next
+  if (!agyForwarderConfig || !agyConfigController) throw new Error('AGY forwarder configuration is unavailable')
+  return agyConfigController.updateRuntime(settings)
 }
 
 let geminiOwnersRepo = new GeminiOwnersRepo()
@@ -2775,15 +2766,6 @@ const gracefulShutdown = createGracefulShutdown({
   },
 })
 
-function isAgySelectedKey(req) {
-  const record = req?.apiKeyRecord
-  if (!record || req?.apiKeyKind !== 'managed' || record.group_type !== 'gemini') return false
-  if (record.gemini_channel === 'agy') return true
-  // Legacy CRAG keys keep their stored channel, but with CRAG switched off
-  // they are served by AGY instead of dead-ending in the retired path.
-  return record.gemini_channel === 'crag' && !cragEnabled()
-}
-
 function isAgyProviderPath(pathname) {
   return (
     isGeminiPublicPath(pathname) ||
@@ -2831,18 +2813,11 @@ function agyRequestOptions(req) {
     },
     onUsage: async ({ model, usage }) => {
       if (!usage) return
+      const billing = agyUsageRecord(usage)
+      if (!billing) return
       const rateMultiplier =
         Number(record.groupRateMultiplier) || groupsRepo?.rateMultiplier?.(record.group_id ?? 1) || 1
-      apiKeyStore.recordUsage(
-        record,
-        {
-          input_tokens: Number(usage.uncachedInput ?? usage.input) || 0,
-          output_tokens: Number(usage.output) || 0,
-          cache_read_input_tokens: Number(usage.cacheRead) || 0,
-          cache_creation_input_tokens: Number(usage.cacheWrite) || 0,
-        },
-        { model, rateMultiplier, via: 'agy' },
-      )
+      apiKeyStore.recordUsage(record, billing, { model, rateMultiplier, via: 'agy' })
     },
   }
 }
@@ -2925,14 +2900,7 @@ async function handleAgyForward(req, res) {
           via: 'agy',
           session_id: conversationId || publicSessionId,
           outbound_session_id: publicSessionId,
-          usage: usage
-            ? {
-                input_tokens: Number(usage.input) || 0,
-                output_tokens: Number(usage.output) || 0,
-                cache_read_tokens: Number(usage.cacheRead) || 0,
-                total_tokens: Number(usage.total) || 0,
-              }
-            : null,
+          usage: agyRequestLogUsage(usage),
           error_code: failure ? failure.code || 'agy_forward_failed' : null,
           error_message: failure ? failure.message || String(failure) : null,
           inbound_body: inboundBody,

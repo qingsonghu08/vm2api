@@ -128,12 +128,19 @@ function text(delta) {
 }
 
 function success(extra = {}) {
+  let usage = { input_tokens: 3, output_tokens: 4, total_tokens: 7 }
+  if (process.env.FAKE_AGY_USAGE_JSON) {
+    try {
+      const parsed = JSON.parse(process.env.FAKE_AGY_USAGE_JSON)
+      if (parsed && typeof parsed === 'object') usage = parsed
+    } catch {}
+  }
   emit({
     event: 'result',
     result: {
       status: 'SUCCESS',
       conversation_id: conversationId,
-      usage: { input_tokens: 3, output_tokens: 4, total_tokens: 7 },
+      usage,
       ...extra,
     },
   })
@@ -172,6 +179,10 @@ async function runTurn(prompt) {
   if (mode === 'hang') return
   if (mode === 'invalid_status') {
     emit({ event: 'result', result: { status: 'BROKEN' } })
+    return
+  }
+  if (mode === 'status_error') {
+    emit({ event: 'result', result: { status: 'ERROR', error: 'upstream rejected this turn' } })
     return
   }
   if (mode === 'success_error') {
@@ -227,6 +238,7 @@ async function runTurn(prompt) {
       }
       text(`before-tool pid=${process.pid}`)
       const value = await callTool(mcp, first.name, { value: 'from-fake-agy' })
+      if (process.env.FAKE_AGY_CONTINUATION_HANG === '1') return
       if (mode === 'tool_events') {
         emit({
           event: 'step_update',

@@ -96,7 +96,14 @@ export function resolveSessionKey({ config, body, headers, model, effort = null,
 
   if (mode === 'passthrough') {
     const sessionId = gatewaySession || caller || randomSession()
-    return result(sessionKeyFor(model, identityScope, sessionId, effort), sessionId, mode, caller, sticky, 'passthrough')
+    return result(
+      sessionKeyFor(model, identityScope, sessionId, effort),
+      sessionId,
+      mode,
+      caller,
+      sticky,
+      'passthrough',
+    )
   }
 
   // A caller that echoes our response header is already using a rebuilt
@@ -146,22 +153,180 @@ function result(key, sessionId, mode, caller, sticky, source = 'caller') {
  * thousands of turns still compares in constant space and every new turn is
  * seen as growth rather than hitting a cap.
  */
-export function userTurnChain(body) {
+export function userTurnChain(body, { includeAssistant = false } = {}) {
   const conversation = conversationPayload(body)
-  if (!conversation) return { count: 0, hash: '', states: [''] }
+  if (!conversation) return { count: 0, hash: '', states: [''], bases: [], assistantStates: [] }
   const items = conversation.messages || conversation.contents || conversation.input
-  if (!Array.isArray(items)) return { count: 0, hash: '', states: [''] }
+  if (!Array.isArray(items)) return { count: 0, hash: '', states: [''], bases: [], assistantStates: [] }
   const states = ['']
+  const bases = []
+  const assistantStates = []
+  let assistants = []
   let hash = ''
+  let userBaseHash = ''
   for (const item of items) {
     const role = item?.role
     const isUser = conversation.input ? role === undefined || role === 'user' : role === 'user'
-    if (!isUser) continue
+    if (!isUser) {
+      if (!includeAssistant || !isAssistantItem(item, conversation)) continue
+      const normalized = normalizeAssistantItem(item)
+      if (!normalized) continue
+      assistants.push(normalized)
+      // Keep the current prefix current after the last user turn too. A tool
+      // continuation can end with an assistant branch, and the next request
+      // must reproduce that exact branch before the resident process is reused.
+      if (assistantStates.length) {
+        const branch = assistantStateHash(assistants)
+        hash = foldChain(userBaseHash, `@${branch}`)
+        states[states.length - 1] = hash
+        assistantStates[assistantStates.length - 1] = branch
+      }
+      continue
+    }
+    assistants = []
     const turn = crypto.createHash('sha256').update(stableStringify(item)).digest('hex').slice(0, 16)
-    hash = crypto.createHash('sha256').update(`${hash}\u0000${turn}`).digest('hex').slice(0, 32)
+    hash = foldChain(hash, turn)
+    userBaseHash = hash
     states.push(hash)
+    bases.push(userBaseHash)
+    assistantStates.push('')
   }
-  return { count: states.length - 1, hash, states }
+  return { count: states.length - 1, hash, states, bases, assistantStates }
+}
+
+export function userTurnHashWithAssistant(turns, items) {
+  const count = Number(turns?.count) || 0
+  const base = count > 0 ? turns?.bases?.[count - 1] || '' : ''
+  const branch = assistantBranchFingerprint(items)
+  return branch ? foldChain(base, `@${branch}`) : base
+}
+
+function foldChain(previous, component) {
+  return crypto.createHash('sha256').update(`${previous}\u0000${component}`).digest('hex').slice(0, 32)
+}
+
+/**
+ * Normalizes the assistant side of a transcript to the parts a client can be
+ * expected to replay: text and tool name/arguments. Provider signatures, tool
+ * call ids, null content and whitespace-only serialization differences are not
+ * conversation identity.
+ */
+export function normalizeAssistantItem(item) {
+  if (!isPlainObject(item)) return null
+  const texts = []
+  collectAssistantText(item.content, texts)
+  if (typeof item.text === 'string') texts.push(item.text)
+  collectAssistantText(item.parts, texts)
+  const tools = []
+  collectAssistantTools(item, tools)
+  collectAssistantTools(item.content, tools)
+  collectAssistantTools(item.parts, tools)
+  const text = collapseWhitespace(texts.join(''))
+  if (!text && tools.length === 0) return null
+  return { text, tools }
+}
+
+export function assistantFingerprintFromParts({ text = '', calls = [] } = {}) {
+  return assistantBranchFingerprint([assistantItemFromParts({ text, calls })])
+}
+
+export function assistantItemFromParts({ text = '', calls = [] } = {}) {
+  const tools = []
+  collectAssistantTools(calls, tools)
+  const normalized = { text: collapseWhitespace(text), tools }
+  return normalized.text || normalized.tools.length ? normalized : null
+}
+
+export function assistantBranchFingerprint(items) {
+  return assistantStateHash((Array.isArray(items) ? items : []).filter(Boolean))
+}
+
+function assistantStateHash(items) {
+  if (!Array.isArray(items) || items.length === 0) return ''
+  return shortHash(stableStringify(items))
+}
+
+function isAssistantItem(item, conversation) {
+  const role = item?.role
+  if (role === 'assistant' || role === 'model') return true
+  if (conversation.contents) return false
+  return item?.type === 'assistant' || item?.type === 'message_assistant'
+}
+
+function collapseWhitespace(value) {
+  return String(value || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function collectAssistantText(value, out, depth = 0) {
+  if (depth > 4 || value == null || out.length > 256) return
+  if (typeof value === 'string') {
+    out.push(value)
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectAssistantText(item, out, depth + 1)
+    return
+  }
+  if (!isPlainObject(value)) return
+  const type = String(value.type || '')
+  if (typeof value.text === 'string' && (!type || type === 'text' || type === 'output_text' || type === 'message')) {
+    out.push(value.text)
+  }
+  if (Array.isArray(value.parts)) collectAssistantText(value.parts, out, depth + 1)
+}
+
+function collectAssistantTools(value, out, depth = 0) {
+  if (depth > 5 || value == null || out.length > 128) return
+  if (Array.isArray(value)) {
+    for (const item of value) collectAssistantTools(item, out, depth + 1)
+    return
+  }
+  if (!isPlainObject(value)) return
+  const type = String(value.type || '')
+  if (type === 'tool_use') {
+    const name = String(value.name || '').trim()
+    if (name) out.push({ name, args: normalizeToolArguments(value.input) })
+  }
+  if (isPlainObject(value.functionCall)) {
+    const name = String(value.functionCall.name || '').trim()
+    if (name) out.push({ name, args: normalizeToolArguments(value.functionCall.args) })
+  }
+  if (type === 'function_call') {
+    const name = String(value.name || '').trim()
+    if (name) out.push({ name, args: normalizeToolArguments(value.arguments) })
+  }
+  if (!type && typeof value.name === 'string' && (value.arguments != null || value.args != null)) {
+    const name = value.name.trim()
+    if (name) out.push({ name, args: normalizeToolArguments(value.arguments ?? value.args) })
+  }
+  if (Array.isArray(value.tool_calls)) {
+    for (const call of value.tool_calls) {
+      const name = String(call?.function?.name || call?.name || '').trim()
+      if (!name) continue
+      out.push({
+        name,
+        args: normalizeToolArguments(call?.function?.arguments ?? call?.arguments),
+      })
+    }
+  }
+  for (const key of ['content', 'parts']) {
+    if (value[key] != null) collectAssistantTools(value[key], out, depth + 1)
+  }
+}
+
+function normalizeToolArguments(value) {
+  if (typeof value === 'string') {
+    const text = value.trim()
+    if (!text) return {}
+    try {
+      return JSON.parse(text)
+    } catch {
+      return text
+    }
+  }
+  return value ?? {}
 }
 
 /**

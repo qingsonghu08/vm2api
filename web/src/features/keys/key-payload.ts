@@ -62,10 +62,23 @@ function dedupeIds(list: string[] | undefined): string[] {
 export function keyLimitsPayload(
   draft: KeyLimitsDraft,
   mode: 'create' | 'edit',
-  options: { isAdmin?: boolean; cragEnabled?: boolean } = {}
+  options: {
+    isAdmin?: boolean
+    cragEnabled?: boolean
+    initialChannel?: GeminiChannel | null
+    initialGroupType?: KeyGroupType | null
+  } = {}
 ): Record<string, unknown> {
   const isAdmin = options.isAdmin ?? true
   const cragEnabled = options.cragEnabled === true
+  const initialChannel = options.initialChannel ?? null
+  const initialWasGemini =
+    options.initialGroupType !== undefined
+      ? options.initialGroupType === 'gemini'
+      : mode === 'edit' && initialChannel !== null
+  const effectiveInitialChannel = initialWasGemini
+    ? (initialChannel ?? 'crag')
+    : null
   const requests = nonNegative(draft.quota_requests, '请求额度')
   if (!Number.isInteger(requests)) throw new Error('请求额度必须是整数')
   const body: Record<string, unknown> = {
@@ -179,8 +192,26 @@ export function keyLimitsPayload(
   }
   body.allowed_models = allowed_models
   if (draft.group_type === 'gemini') {
-    body.gemini_channel =
-      cragEnabled && draft.gemini_channel === 'crag' ? 'crag' : 'agy'
+    const enteringGemini = mode === 'edit' && !initialWasGemini
+    let desired: GeminiChannel =
+      draft.gemini_channel === 'crag'
+        ? 'crag'
+        : draft.gemini_channel === 'agy'
+          ? 'agy'
+          : mode === 'edit' && effectiveInitialChannel
+            ? effectiveInitialChannel
+            : cragEnabled
+              ? 'crag'
+              : 'agy'
+    if ((mode === 'create' || enteringGemini) && !cragEnabled) desired = 'agy'
+    if (mode === 'edit' && effectiveInitialChannel === desired) {
+      // PATCH is partial. Omitting an unchanged channel keeps legacy CRAG keys
+      // on CRAG even while the feature is disabled.
+    } else if (desired === 'crag' && !cragEnabled) {
+      throw new Error('CRAGGemini 已停用，不能把密钥切换到该通道')
+    } else {
+      body.gemini_channel = desired
+    }
   }
   if (mode === 'create') {
     body.name = draft.name.trim()

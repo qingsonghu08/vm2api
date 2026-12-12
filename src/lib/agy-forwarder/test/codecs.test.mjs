@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { parseGemini, parseOpenAI, renderPrompt } from '../codecs.mjs'
+import { parseGemini, parseOpenAI, renderPrompt, usageFromAgy } from '../codecs.mjs'
 
 const config = { model: 'gemini-test' }
 
@@ -97,4 +97,50 @@ test('generation fields that cannot cross the agy stdin protocol are reported in
   )
   assert.equal(gemini.effort, 'low')
   assert.deepEqual(gemini.unsupportedControls, ['generationConfig.responseMimeType', 'safetySettings'])
+})
+
+test('Gemini prompt counts include cache and are reduced once', () => {
+  const usage = usageFromAgy({
+    promptTokenCount: 1000,
+    cachedContentTokenCount: 600,
+    candidatesTokenCount: 50,
+    thoughtsTokenCount: 30,
+  })
+  assert.deepEqual(usage, {
+    input: 1000,
+    output: 50,
+    total: 1080,
+    cacheRead: 600,
+    cacheWrite: 0,
+    thinking: 30,
+    inputIncludesCache: true,
+    uncachedInput: 400,
+  })
+})
+
+test('Anthropic-style input is not reduced twice', () => {
+  const usage = usageFromAgy({
+    input_tokens: 400,
+    cache_read_input_tokens: 600,
+    cache_creation_input_tokens: 100,
+    output_tokens: 50,
+  })
+  assert.equal(usage.inputIncludesCache, false)
+  assert.equal(usage.uncachedInput, 400)
+  assert.equal(usage.cacheRead, 600)
+  assert.equal(usage.cacheWrite, 100)
+})
+
+test('missing cache fields default to zero and oversized cache clamps', () => {
+  assert.deepEqual(usageFromAgy({ promptTokenCount: 10, candidatesTokenCount: 2 }), {
+    input: 10,
+    output: 2,
+    total: 12,
+    cacheRead: 0,
+    cacheWrite: 0,
+    thinking: 0,
+    inputIncludesCache: true,
+    uncachedInput: 10,
+  })
+  assert.equal(usageFromAgy({ promptTokenCount: 10, cachedContentTokenCount: 20 }).uncachedInput, 0)
 })

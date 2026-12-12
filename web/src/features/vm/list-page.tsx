@@ -38,6 +38,7 @@ import {
   matchesSupplierFilter,
   type SupplierFilterValue,
 } from '@/features/afo/types'
+import { AgyChannelRow } from '@/features/agy/channel-row'
 import { meQueryOptions } from '@/features/auth/queries'
 import {
   GeminiStartupStatus,
@@ -833,6 +834,7 @@ export function VmListPage() {
             )}
           </div>
         </div>
+        {isAdmin ? <AgyChannelRow className='mb-3' /> : null}
         {canBatch && batchMode ? (
           <VmBatchBar
             visibleVms={list}

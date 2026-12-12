@@ -171,6 +171,40 @@ test('OpenAI text is accumulated for JSON and streamed with a session header', a
   assert.equal(events.find((event) => event.usage)?.usage.total_tokens, 7)
 })
 
+test('onUsage receives cache and thinking values from agy', async (t) => {
+  const previous = process.env.FAKE_AGY_USAGE_JSON
+  process.env.FAKE_AGY_USAGE_JSON = JSON.stringify({
+    promptTokenCount: 100,
+    cachedContentTokenCount: 40,
+    candidatesTokenCount: 10,
+    thoughtsTokenCount: 5,
+  })
+  t.after(() => {
+    if (previous === undefined) delete process.env.FAKE_AGY_USAGE_JSON
+    else process.env.FAKE_AGY_USAGE_JSON = previous
+  })
+  let observed = null
+  const { base } = await createHarness(
+    t,
+    {},
+    {
+      onUsage: (detail) => {
+        observed = detail.usage
+      },
+    },
+  )
+  const response = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-test',
+    messages: [{ role: 'user', content: 'hello mode=text' }],
+  })
+  assert.equal(response.status, 200)
+  await response.json()
+  await waitFor(() => observed != null, 1_000)
+  assert.equal(observed.uncachedInput, 60)
+  assert.equal(observed.cacheRead, 40)
+  assert.equal(observed.thinking, 5)
+})
+
 test('a base model name falls back to the single configured effort tier', async (t) => {
   const { base } = await createHarness(t, { AGY_MODELS: 'gemini-test-low' })
   const response = await postJson(base, '/v1beta/models/gemini-test:generateContent', {
@@ -223,6 +257,94 @@ test('stateless conversations that share only the first question never share a p
   assert.equal(pidOf(branchA.choices[0].message.content), pidOf(reply))
   assert.notEqual(pidOf(branchB.choices[0].message.content), pidOf(reply))
   assert.ok(forwarder.stats().counters.historyMismatch >= 1)
+})
+
+test('stateless Gemini tool turns keep the final assistant branch and reuse the process', async (t) => {
+  const { base, forwarder } = await createHarness(t, { AGY_PROCESS_MODE: 'resident' })
+  const declaration = {
+    name: 'lookup',
+    description: 'test lookup',
+    parameters: { type: 'OBJECT', properties: { value: { type: 'STRING' } }, required: ['value'] },
+  }
+  const tools = [{ functionDeclarations: [declaration] }]
+  const firstContents = [{ role: 'user', parts: [{ text: 'tool mode=tool' }] }]
+  const first = await postJson(base, '/v1beta/models/gemini-test:generateContent', {
+    contents: firstContents,
+    tools,
+  })
+  assert.equal(first.status, 200)
+  const call = (await first.json()).candidates[0].content.parts.find((part) => part.functionCall)?.functionCall
+  assert.ok(call?.id)
+
+  const toolContents = [
+    ...firstContents,
+    { role: 'model', parts: [{ functionCall: call }] },
+    {
+      role: 'user',
+      parts: [{ functionResponse: { id: call.id, name: call.name, response: { result: 'stateless-result' } } }],
+    },
+  ]
+  const completed = await postJson(base, '/v1beta/models/gemini-test:generateContent', {
+    contents: toolContents,
+    tools,
+  })
+  assert.equal(completed.status, 200)
+  const completedJson = await completed.json()
+  const finalPart = completedJson.candidates[0].content.parts[0]
+  assert.match(finalPart.text, /stateless-result/)
+
+  const next = await postJson(base, '/v1beta/models/gemini-test:generateContent', {
+    contents: [
+      ...toolContents,
+      { role: 'model', parts: [finalPart] },
+      { role: 'user', parts: [{ text: 'follow up' }] },
+    ],
+    tools,
+  })
+  assert.equal(next.status, 200)
+  const nextText = (await next.json()).candidates[0].content.parts[0].text
+  assert.equal(pidOf(nextText), pidOf(finalPart.text))
+  assert.equal(forwarder.stats().counters.historyMismatch, 0)
+  assert.ok(forwarder.stats().counters.reused >= 2)
+})
+
+test('stateless OpenAI tool turns keep the full assistant branch and reuse the process', async (t) => {
+  const { base, forwarder } = await createHarness(t, { AGY_PROCESS_MODE: 'resident' })
+  const declared = [tool('lookup')]
+  const firstMessages = [{ role: 'user', content: 'tool mode=tool' }]
+  const first = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-test',
+    messages: firstMessages,
+    tools: declared,
+  })
+  assert.equal(first.status, 200)
+  const firstMessage = (await first.json()).choices[0].message
+  const call = firstMessage.tool_calls[0]
+
+  const toolMessages = [
+    ...firstMessages,
+    { role: 'assistant', content: firstMessage.content, tool_calls: [call] },
+    { role: 'tool', tool_call_id: call.id, content: 'openai-stateless-result' },
+  ]
+  const completed = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-test',
+    messages: toolMessages,
+    tools: declared,
+  })
+  assert.equal(completed.status, 200)
+  const finalText = (await completed.json()).choices[0].message.content
+  assert.match(finalText, /openai-stateless-result/)
+
+  const next = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-test',
+    messages: [...toolMessages, { role: 'assistant', content: finalText }, { role: 'user', content: 'follow up' }],
+    tools: declared,
+  })
+  assert.equal(next.status, 200)
+  const nextText = (await next.json()).choices[0].message.content
+  assert.equal(pidOf(nextText), pidOf(finalText))
+  assert.equal(forwarder.stats().counters.historyMismatch, 0)
+  assert.ok(forwarder.stats().counters.reused >= 2)
 })
 
 test('Gemini routes map errors and stream text with the same accumulated content', async (t) => {
@@ -399,6 +521,39 @@ test('tool calls park the MCP request and resume the same agy session atomically
   assert.equal(completedJson.choices[0].finish_reason, 'stop')
 })
 
+test('replaceConfig without options keeps a session waiting for tool results', async (t) => {
+  const { base, config, forwarder } = await createHarness(t, { AGY_PROCESS_MODE: 'resident' })
+  const declared = [tool('lookup')]
+  const first = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-test',
+    messages: [{ role: 'user', content: 'tool mode=tool' }],
+    tools: declared,
+  })
+  const firstJson = await first.json()
+  assert.equal(first.status, 200, JSON.stringify(firstJson))
+  const call = firstJson.choices[0].message.tool_calls[0]
+
+  await forwarder.replaceConfig({ ...config, sessionTtlMs: 120_000 })
+
+  const completed = await postJson(
+    base,
+    '/v1/chat/completions',
+    {
+      model: 'gemini-test',
+      messages: [
+        { role: 'user', content: 'tool mode=tool' },
+        { role: 'assistant', content: null, tool_calls: [call] },
+        { role: 'tool', tool_call_id: call.id, content: 'kept' },
+      ],
+      tools: declared,
+    },
+    { 'x-vm2api-session-id': first.headers.get('x-vm2api-session-id') },
+  )
+  const completedJson = await completed.json()
+  assert.equal(completed.status, 200, JSON.stringify(completedJson))
+  assert.match(completedJson.choices[0].message.content, /^tool-result:kept pid=\d+$/)
+})
+
 test('a full pool does not evict a session that is waiting for downstream tool results', async (t) => {
   const { base, forwarder } = await createHarness(t, { AGY_MAX_SESSIONS: '1' })
   const declared = [tool('lookup')]
@@ -509,6 +664,55 @@ test('an invalid tool continuation leaves the pending batch timeout armed', asyn
   )
   assert.equal(invalid.status, 409)
   await waitFor(() => session.dead && session.closed, 3_000)
+})
+
+test('a continuation that times out after tool submission discards the session', async (t) => {
+  const previous = process.env.FAKE_AGY_CONTINUATION_HANG
+  process.env.FAKE_AGY_CONTINUATION_HANG = '1'
+  t.after(() => {
+    if (previous === undefined) delete process.env.FAKE_AGY_CONTINUATION_HANG
+    else process.env.FAKE_AGY_CONTINUATION_HANG = previous
+  })
+  const { base, forwarder } = await createHarness(t, {
+    AGY_TURN_TIMEOUT_MS: '1000',
+    AGY_IDLE_TIMEOUT_MS: '5000',
+    AGY_TOOL_TIMEOUT_MS: '5000',
+  })
+  const declared = [tool('lookup')]
+  const first = await postJson(
+    base,
+    '/v1/chat/completions',
+    {
+      model: 'gemini-test',
+      messages: [{ role: 'user', content: 'tool mode=tool' }],
+      tools: declared,
+    },
+    { 'x-vm2api-session-id': 'tool-submit-timeout' },
+  )
+  assert.equal(first.status, 200)
+  const sessionId = first.headers.get('x-vm2api-session-id')
+  const call = (await first.json()).choices[0].message.tool_calls[0]
+  const session = [...forwarder.pool.sessions.values()][0]
+
+  const continuation = await postJson(
+    base,
+    '/v1/chat/completions',
+    {
+      model: 'gemini-test',
+      messages: [
+        { role: 'user', content: 'tool mode=tool' },
+        { role: 'assistant', content: null, tool_calls: [call] },
+        { role: 'tool', tool_call_id: call.id, content: 'submitted-before-timeout' },
+      ],
+      tools: declared,
+    },
+    { 'x-vm2api-session-id': sessionId },
+  )
+  assert.equal(continuation.status, 504)
+  assert.equal((await continuation.json()).error.code, 'agy_turn_timeout')
+  assert.equal(session.dead, true)
+  assert.equal(session.closed, true)
+  assert.equal(forwarder.pool.size, 0)
 })
 
 test('MCP step events do not terminate the resident bridge session', async (t) => {
@@ -797,8 +1001,7 @@ test('repeating a completed turn rebuilds instead of duplicating it', async (t) 
 test('a client that rewinds or edits history is rebuilt under the same session id', async (t) => {
   const { base, forwarder } = await createHarness(t, { AGY_PROCESS_MODE: 'resident' })
   const headers = { 'x-vm2api-session-id': 'rewind-conversation' }
-  const ask = (messages) =>
-    postJson(base, '/v1/chat/completions', { model: 'gemini-test', messages }, headers)
+  const ask = (messages) => postJson(base, '/v1/chat/completions', { model: 'gemini-test', messages }, headers)
 
   const first = await (await ask([{ role: 'user', content: 'hello mode=text' }])).json()
   const continued = await (
@@ -1177,6 +1380,35 @@ test('malformed agy output fails closed and does not poison the next process', a
   assert.equal(forwarder.pool.size, 1)
 })
 
+test('a failed agy result retires the process before the client retries', async (t) => {
+  const { base, forwarder } = await createHarness(t, { AGY_PROCESS_MODE: 'resident' })
+  const headers = { 'x-vm2api-session-id': 'failed-turn-retirement' }
+  const failed = await postJson(
+    base,
+    '/v1/chat/completions',
+    {
+      model: 'gemini-test',
+      messages: [{ role: 'user', content: 'mode=status_error' }],
+    },
+    headers,
+  )
+  assert.equal(failed.status, 502)
+  assert.equal((await failed.json()).error.code, 'agy_result_error')
+  assert.equal(forwarder.pool.size, 0)
+
+  const recovered = await postJson(
+    base,
+    '/v1/chat/completions',
+    {
+      model: 'gemini-test',
+      messages: [{ role: 'user', content: 'hello mode=text' }],
+    },
+    headers,
+  )
+  assert.equal(recovered.status, 200)
+  assert.equal(forwarder.pool.size, 1)
+})
+
 test('session policy honors rebuild, passthrough, and the forwarder session header', () => {
   const config = {
     sessionPolicy: 'rebuild',
@@ -1484,6 +1716,70 @@ test('dropAll kills live sessions without closing the pool', async (t) => {
 
   await pool.dropAll()
   assert.deepEqual(closedKeys.sort(), ['idle', 'parked'])
+})
+
+test('dropAll prevents a session that was starting from surviving the epoch switch', async (t) => {
+  const originalStart = Session.prototype.start
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  Session.prototype.start = async function startBehindGate() {
+    await gate
+    return this
+  }
+  t.after(() => {
+    Session.prototype.start = originalStart
+  })
+  const config = loadConfig({
+    AGY_FORWARD_TOKEN: TOKEN,
+    AGY_MODELS: 'gemini-test',
+  })
+  const pool = new SessionPool({
+    config,
+    shimPath: 'unused-in-this-test',
+    logger: () => {},
+  })
+  t.after(() => pool.close())
+
+  const pending = pool.create('drop-race', 'gemini-test')
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  const dropping = pool.dropAll()
+  release()
+  await assert.rejects(pending, (error) => error.code === 'session_dropped')
+  await dropping
+  assert.equal(pool.size, 0)
+})
+
+test('a create waits for an in-flight drop before registering a task', async (t) => {
+  const originalStart = Session.prototype.start
+  Session.prototype.start = async function startWithoutProcess() {
+    return this
+  }
+  t.after(() => {
+    Session.prototype.start = originalStart
+  })
+  const config = loadConfig({
+    AGY_FORWARD_TOKEN: TOKEN,
+    AGY_MODELS: 'gemini-test',
+  })
+  const pool = new SessionPool({
+    config,
+    shimPath: 'unused-in-this-test',
+    logger: () => {},
+  })
+  t.after(() => pool.close())
+
+  let release
+  pool.dropBarrier = new Promise((resolve) => {
+    release = resolve
+  })
+  const pending = pool.create('barrier-race', 'gemini-test')
+  await Promise.resolve()
+  assert.equal(pool.creating.size, 0, 'create must not register before the drop barrier clears')
+  release()
+  await pending
+  assert.equal(pool.size, 1)
 })
 
 test('resident sessions survive until their idle TTL expires', async (t) => {

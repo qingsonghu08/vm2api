@@ -518,16 +518,18 @@ export function trailingToolResults(turn) {
 
 export function usageFromAgy(raw) {
   if (!isPlainObject(raw)) return null
-  const pick = (...keys) => {
+  const pickEntry = (...keys) => {
     for (const key of keys) {
       const value = raw[key]
-      if (Number.isSafeInteger(value) && value >= 0) return value
+      if (Number.isSafeInteger(value) && value >= 0) return { key, value }
     }
     return null
   }
-  const input = pick('input_tokens', 'inputTokens', 'promptTokenCount', 'prompt_tokens')
+  const pick = (...keys) => pickEntry(...keys)?.value ?? null
+  const inputEntry = pickEntry('input_tokens', 'inputTokens', 'promptTokenCount', 'prompt_tokens')
+  const input = inputEntry?.value ?? null
   const output = pick('output_tokens', 'outputTokens', 'candidatesTokenCount', 'completion_tokens')
-  const total = pick('total_tokens', 'totalTokens', 'totalTokenCount', 'total_tokens')
+  const total = pick('total_tokens', 'totalTokens', 'totalTokenCount')
   const cacheRead = pick('cache_read_tokens', 'cacheReadTokens', 'cache_read_input_tokens', 'cachedContentTokenCount')
   const cacheWrite = pick(
     'cache_creation_tokens',
@@ -537,16 +539,19 @@ export function usageFromAgy(raw) {
   )
   const thinking = pick('thinking_tokens', 'thinkingTokens', 'thoughtsTokenCount')
   if (input == null && output == null && total == null) return null
+  // Gemini/OpenAI prompt counts include cached tokens. Anthropic-style
+  // input_tokens is the uncached remainder, so subtracting again would
+  // under-bill the request.
+  const inputIncludesCache = inputEntry?.key === 'promptTokenCount' || inputEntry?.key === 'prompt_tokens'
   return {
     input: input ?? 0,
     output: output ?? 0,
-    total: total ?? (input ?? 0) + (output ?? 0),
+    total: total ?? (input ?? 0) + (output ?? 0) + (thinking ?? 0),
     cacheRead: cacheRead ?? 0,
     cacheWrite: cacheWrite ?? 0,
     thinking: thinking ?? 0,
-    // Vendor prompt counts include cached tokens; Anthropic-style logs keep
-    // the uncached remainder in input_tokens and cached parts separately.
-    uncachedInput: Math.max(0, (input ?? 0) - (cacheRead ?? 0) - (cacheWrite ?? 0)),
+    inputIncludesCache,
+    uncachedInput: inputIncludesCache ? Math.max(0, (input ?? 0) - (cacheRead ?? 0) - (cacheWrite ?? 0)) : (input ?? 0),
   }
 }
 

@@ -22,6 +22,7 @@ test('effective runtime summary matches the config', () => {
     history_mode: 'auto',
     session_ttl_seconds: 1800,
     max_sessions: 8,
+    max_sessions_per_key: 8,
   })
 })
 
@@ -36,6 +37,7 @@ test('resident sessions can keep a longer TTL and a larger pool', () => {
     history_mode: 'auto',
     session_ttl_seconds: 3600,
     max_sessions: 16,
+    max_sessions_per_key: 8,
   })
   const next = applyAgyRuntime(base, settings)
   assert.equal(next.processMode, 'resident')

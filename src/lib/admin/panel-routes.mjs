@@ -193,6 +193,7 @@ import { publicEndpointView, fetchUpstreamModels, API_ENDPOINT_PRESETS } from '.
 import { runAnthropicConsole, resolveConsoleProxyUrl, savedEndpointKey } from './anthropic-console.mjs'
 import { publicUserView } from './panel-users.mjs'
 import { authorizePanelRoute, mePayload, panelIdentity } from './panel-acl.mjs'
+import { createAgyPanelService } from './agy-panel.mjs'
 import { INTEGRATION_DELEGATED, INTEGRATION_TOKEN_ID, handleIntegrationAdminRoute } from './integration-routes.mjs'
 import { IntegrationTokenStore } from './integration-tokens.mjs'
 import {
@@ -1180,6 +1181,12 @@ function reserveVmId(vmsDir, id) {
 
 export function createPanelHandler(ctx) {
   let slotInventoryRunner = null
+  const agyPanel = createAgyPanelService({
+    manager: ctx.agyAccountManager || null,
+    installer: ctx.agyInstaller || null,
+    forwarder: ctx.agyForwarder || null,
+    getConfig: () => ctx.agyForwarderConfig || null,
+  })
   const json = (res, status, ...args) => {
     if (res && typeof res === 'object') res[PANEL_STATUS_SYM] = status
     return (res?._integrationJson || ctx.json)(res, status, ...args)
@@ -1650,7 +1657,7 @@ export function createPanelHandler(ctx) {
     }
   }
 
-  function normalizePanelApiKeyInput(body = {}, req) {
+  function normalizePanelApiKeyInput(body = {}, req, { currentRec = null } = {}) {
     const normalized = { ...body }
     normalized.user_id = req.apiKeyKind === 'master' ? null : normalizeOwnerId(req.panelUserId)
     if (panelIdentity(req).role !== 'admin') {
@@ -1664,7 +1671,16 @@ export function createPanelHandler(ctx) {
       delete normalized.gemini_channel
     }
     if (Object.hasOwn(normalized, 'gemini_channel')) {
-      normalized.gemini_channel = normalizeGeminiChannel(normalized.gemini_channel)
+      const targetGroup = normalizeGroupType(body?.group_type ?? currentRec?.group_type)
+      const currentChannel =
+        currentRec?.group_type === 'gemini'
+          ? (currentRec.gemini_channel ?? 'crag')
+          : targetGroup === 'gemini'
+            ? null
+            : currentRec?.gemini_channel
+      normalized.gemini_channel = normalizeGeminiChannel(normalized.gemini_channel, {
+        current: currentChannel,
+      })
     }
     const hasRequestQuota = Object.prototype.hasOwnProperty.call(body, 'quota_requests')
     const hasLegacyQuota = Object.prototype.hasOwnProperty.call(body, 'quota')
@@ -3065,50 +3081,26 @@ export function createPanelHandler(ctx) {
         try {
           if (req.method === 'GET' && p === '/api/panel/agy/status') {
             const force = url.searchParams.get('refresh') === '1'
-            let install = null
-            if (installer?.status) {
-              install = await installer.status({ refresh: force })
-            }
-            if (!manager) {
-              return json(res, 200, {
-                ok: true,
-                data: {
-                  signedIn: false,
-                  email: null,
-                  unavailable: true,
-                  checked_at: null,
-                  models: [],
-                  login: { active: false, url: null, started_at: null },
-                  install,
-                },
-              })
-            }
-            const status = await manager.status({ force })
-            let models = []
-            try {
-              models = status.signedIn ? await manager.listModels() : []
-            } catch {}
-            const runtime = ctx.agyForwarder?.stats?.() || null
-            let usage = null
-            if (status.signedIn && url.searchParams.get('usage') === '1') {
-              // `agy usage` is a CLI probe; only run it when the panel asks so
-              // status polling never turns into background upstream traffic.
-              usage = await manager.usage().catch(() => null)
-            }
-            return json(res, 200, {
-              ok: true,
-              data: {
-                signedIn: status.signedIn === true,
-                email: status.email || null,
-                unavailable: status.unavailable === true,
-                checked_at: status.checked_at || null,
-                models,
-                login: manager.loginState(),
-                install,
-                runtime,
-                usage,
-              },
-            })
+            return json(res, 200, panel.ok(await agyPanel.status({ force })))
+          }
+          if (req.method === 'GET' && p === '/api/panel/agy/overview') {
+            return json(res, 200, panel.ok(await agyPanel.overview()))
+          }
+          if (req.method === 'GET' && p === '/api/panel/agy/sessions') {
+            return json(res, 200, panel.ok(agyPanel.sessions()))
+          }
+          if (req.method === 'POST' && p === '/api/panel/agy/usage') {
+            return json(res, 200, panel.ok(await agyPanel.usage()))
+          }
+          if (req.method === 'GET' && p === '/api/panel/agy/login') {
+            const login = agyPanel.login()
+            return json(
+              res,
+              200,
+              panel.ok({
+                login: login.active ? login : { active: false, url: null, started_at: login.started_at || null },
+              }),
+            )
           }
           if (req.method === 'GET' && p === '/api/panel/agy/runtime') {
             const config = ctx.agyForwarderConfig || null
@@ -3194,6 +3186,7 @@ export function createPanelHandler(ctx) {
             // The new account owns no previous agy conversation, and the old
             // model directory is stale.
             manager.clearCaches?.()
+            agyPanel.invalidate()
             await ctx.agyForwarder?.dropAllSessions?.().catch(() => {})
             return json(res, 200, {
               ok: true,
@@ -3207,6 +3200,7 @@ export function createPanelHandler(ctx) {
             const status = await manager.logout()
             // Resident agy processes still hold the previous account's session;
             // drop them so the next request starts clean or fails closed.
+            agyPanel.invalidate()
             await ctx.agyForwarder?.dropAllSessions?.().catch(() => {})
             return json(res, 200, {
               ok: true,
@@ -3891,7 +3885,12 @@ export function createPanelHandler(ctx) {
             error: { code: 'key_category_forbidden', message: '只有管理员可以创建 API 直连密钥' },
           })
         }
-        if (!cragEnabled() && String(body?.gemini_channel || '').trim().toLowerCase() === 'crag') {
+        if (
+          !cragEnabled() &&
+          String(body?.gemini_channel || '')
+            .trim()
+            .toLowerCase() === 'crag'
+        ) {
           return json(res, 400, {
             ok: false,
             error: {
@@ -4033,8 +4032,7 @@ export function createPanelHandler(ctx) {
             user_id: input.user_id,
             group_id: input.group_id,
             group_type: scope.group_type,
-            gemini_channel:
-              scope.group_type === 'gemini' ? input.gemini_channel || defaultGeminiChannel() : defaultGeminiChannel(),
+            gemini_channel: scope.group_type === 'gemini' ? input.gemini_channel || defaultGeminiChannel() : 'crag',
             allowed_vms: scope.allowed_vms,
             vm_pool_id: scope.vm_pool_id,
             has_pool_binding: hasPoolBinding,
@@ -4141,7 +4139,7 @@ export function createPanelHandler(ctx) {
                   poolsRepo: schedPoolsRepo,
                 })
               : null
-          const input = normalizePanelApiKeyInput(body || {}, req)
+          const input = normalizePanelApiKeyInput(body || {}, req, { currentRec })
           const tierCfg =
             ident.role === 'admin'
               ? normalizeMultiTierKeyConfig(
@@ -4190,9 +4188,12 @@ export function createPanelHandler(ctx) {
             isApi,
             hasPoolBinding: effectiveHasPoolBinding,
           })
-          const effectiveChannel = input.gemini_channel ?? currentRec?.gemini_channel ?? defaultGeminiChannel()
           const effectiveGroupType = scope?.group_type ?? input.group_type ?? currentRec?.group_type
-          if (effectiveChannel === 'agy' && effectiveGroupType !== 'gemini') {
+          if (
+            Object.hasOwn(input, 'gemini_channel') &&
+            input.gemini_channel === 'agy' &&
+            effectiveGroupType !== 'gemini'
+          ) {
             return json(res, 400, {
               ok: false,
               error: {

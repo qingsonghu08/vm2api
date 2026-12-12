@@ -48,6 +48,8 @@
 - [Gemini 维护与版本管理](gemini-maintenance.md) — 设置 → Gemini 维护（`vm2api-gemini-maintenance.service`）操作与回滚
 - [Gemini 面板状态与调度](gemini-panel-status.md) — 账号状态优先级与完成态证据投影
 - [Gemini 账号配额准入](gemini-quota-admission.md) — 5h / weekly 窗口准入与 M3 调度交集门控
+- [AGY 官方客户端转发](agy-forwarder.md) — 官方 `agy` 子进程、OAuth、MCP 工具桥与 OpenAI/Gemini 协议适配
+- [AGY 更新日志](agy-changelog.md) — 会话、密钥路由、面板、用量映射、验证边界与排障顺序
 
 ## 开发、CI 与历史记录
 

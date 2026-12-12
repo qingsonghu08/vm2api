@@ -1,0 +1,130 @@
+# AGY 官方客户端转发更新日志
+
+本文只记录 VM2API 的 AGY 转发链路、原生桥、会话、面板和兼容性变更。上游项目的
+`CHANGELOG.md` 保持原样，不把本地实验记录混入官方更新历史。
+
+维护约定：
+
+- 新条目按日期倒序追加，写清行为变化、兼容性影响、验证范围和未验证项。
+- 推理链路必须经过官方 `agy` 子进程；不得把网关改为直接请求 Google 模型接口。
+- “测试通过”只代表当次自动化覆盖，不能替代账号级真实上游验证。
+- 涉及默认值、环境变量或密钥路由的变更，要同时更新 `docs/agy-forwarder.md`。
+
+## 2026-12-12 - `chore/agy-cleanup`
+
+本条目整理 AGY 原生桥接入、会话复用、密钥路由、面板状态和故障回滚，目标是让
+AGY 与现有 Claude/Codex 通道并存，同时保持官方 `agy` 是唯一的 Google 推理出口。
+
+### 转发链路
+
+- 保留官方 `agy` 子进程链路：下游请求由 VM2API 解析后送入 `agy`，OAuth、
+  模型选择和上游推理仍由官方客户端负责。
+- 工具声明、工具调用和工具结果继续通过私有 MCP bridge 往返；调用由下游执行，
+  不把工具执行权默认交给网关或本机。
+- 网关不会为了兼容 API 而直接构造 Google `generateContent` 或
+  `streamGenerateContent` 请求。API 协议转换发生在进入 `agy` 之前。
+- CRAG、Claude、Codex、scheduler 和现有 key-scope 逻辑保持独立，不复用 CRAG
+  载荷，也不改变其他通道的路由。
+
+### 会话与进程
+
+- 无状态客户端在首个用户问题相同的情况下，会结合 assistant 分支指纹区分不同
+  会话，避免两条历史不同的对话误用同一个常驻 `agy` 进程。
+- 客户端编辑、压缩、回退或 fork 历史时，如果用户轮次链或 assistant 分支不连续，
+  网关会退役旧进程并按新历史重放，不把两份 transcript 混在同一进程中。
+- 常驻会话按逻辑会话键复用，受 `AGY_SESSION_TTL_MS`、
+  `AGY_MAX_SESSIONS` 和每 Key 上限约束。面板调整 TTL、并发上限或进程模式会作用
+  到新的运行配置；进程模式或历史模式切换会主动回收旧会话。
+- 账号登录、退出、安装新二进制或运行配置切换时，会递增会话池 epoch。切换前
+  启动中的 `agy` 不能跨账号或跨二进制发布到会话池。
+- 客户端提前断开且响应已销毁时，会发送取消信号，避免继续占用 `agy` 进程和并发
+  名额。若提示已经送入 `agy` 后才发生错误，该会话会退役，防止客户端重试时把同一
+  轮内容重复写入 transcript。
+
+### 密钥与模型权限
+
+- API Key 的模型允许列表会先于模型目录检查。模型目录为空时返回
+  `agy_model_catalog_empty`，目录读取失败返回 `agy_model_catalog_unavailable`；
+  两种情况都不会退化成放行任意模型。
+- Gemini Key 的 `gemini_channel` 支持 `agy` 与 `crag`。只有显式选择 `agy` 的
+  Gemini Key 才进入 AGY 通道。
+- 旧 CRAG 或历史空通道的 Gemini Key 在 CRAG 关闭时继续保留原通道，不会因为一次
+  无关的面板编辑被静默迁移到 AGY。
+- 非 Gemini Key 不再暴露有业务意义的 AGY 通道；把其他分组的 Key 改为 Gemini 时
+  默认进入 AGY，之后可以由管理员显式选择通道。
+- PATCH 中空的 `gemini_channel` 表示保留旧通道。显式切换到 AGY 时才校验 Gemini
+  分组，避免历史数据在升级后被错误拒绝或错误放行。
+
+### 用量、缓存与计费
+
+- AGY 的 thinking token 计入计费 output，请求日志和计费记录使用同一映射，避免
+  两处统计口径不一致。
+- 输入、输出、缓存读取和缓存写入分别映射到现有计费字段；未知字段保持 0，不根据
+  模型名称或经验值猜测缓存。
+- 缓存指标来自官方 `agy` 实际输出。当前没有把“缓存命中率恒为 0”认定为网关
+  缺陷；真实账号下的输入语义和上游缓存行为仍需单独抓取、对比。
+
+### 面板与运维
+
+- 增加 AGY 状态、概览、会话明细、运行参数和额度探测接口，并在 AGY 通道与设置页
+  展示安装状态、登录状态、账号摘要、模型、运行中会话和回收计数。
+- 面板安装仍只接受官方 updater manifest，校验归档 SHA-512，拒绝路径穿越、符号
+  链接和多余归档成员；安装或切换二进制会回收旧常驻会话。
+- 额度、账号邮箱和诊断信息经过字段白名单或脱敏；登录 URL、OAuth 凭据、项目 ID
+  和子进程原始诊断不进入普通状态响应。
+- 额度缓存带 generation 防回填：账号登录态或身份变化后，旧探测结果不能覆盖新账号
+  的缓存。显式刷新额度才会重新运行官方 CLI。
+- 运行配置变更按顺序提交；持久化失败时恢复旧 forwarder、账号配置和会话状态，并在
+  错误 `cause` 中保留底层原因，便于区分校验失败、持久化失败和 `agy` 启动失败。
+
+### 部署与数据
+
+- 本轮没有新增数据库迁移；继续使用现有 API Key 表中的 `group_type`、
+  `gemini_channel` 和模型允许字段。
+- 从官方版本合并后，先执行仓库现有的 Node 依赖安装、Web 构建和数据库初始化流程，
+  再在面板确认 AGY 安装、账号登录、模型目录和 Key 通道。不要在未备份的数据库上手工
+  改写 `gemini_channel`。
+- PostgreSQL 18 的空间占用尚未在本轮完整压测；生产估算应结合现有数据库大小、WAL、
+  请求日志保留期和备份策略，不能只按容器镜像大小估算。
+
+### 验证记录
+
+- `npm run test:agy-forwarder`：85 个测试，78 通过，7 个真实账号/真实上游测试跳过，
+  0 失败。
+- AGY 面板、配置、运行时和安装相关单元测试：27 通过。
+- `web` 的 `npm run test:ci`：9 个测试文件，150 通过。
+- `web` 的 `node_modules/.bin/tsc -b`：通过。
+- 22 个 AGY MJS 文件的 Biome 检查、相关 Web 文件的 Prettier 检查和
+  `git diff --check`：通过。
+- `test/unit/api-keys.test.mjs` 的 PostgreSQL 用例需要 `VM2API_TEST_PG_URL`，本轮未
+  运行连接真实 PostgreSQL 的用例。
+- 本轮最终测试集没有重新执行真实账号的上游推理；涉及真实缓存命中、模型额度和
+  Google 上游可见性的结论仍属于待验证项。
+
+### 已知限制与排查入口
+
+- API 协议适配、Prompt replay/delta 和 MCP 工具往返仍然是网关行为，不等同于官方
+  客户端发出的逐字节原始请求；不要据此宣称上游完全无法识别。
+- 图片、音频和文件输入尚未桥接；Anthropic `/v1/messages` 与 OpenAI
+  `/v1/responses` 不属于本通道当前公开范围。
+- `max_tokens`、`temperature`、`topP` 和停止序列能否原样交给 `agy` 取决于生成参数
+  策略。`AGY_GENERATION_CONTROLS=reject` 会拒绝不能安全桥接的参数；部署中已显式设置
+  `AGY_GENERATION_CONTROLS=ignore` 时不要被安装脚本静默覆盖。
+- `input_tokens` 是否已经包含缓存读取 token，需要基于官方 `agy` 的真实输出和上游
+  口径确认；在此之前不要把缓存字段直接相加来推断总输入。
+- 额度页已能显示缓存读取/写入映射，但写入量是否完整取决于官方 CLI 的额度输出；
+  显示为 0 不一定代表上游没有缓存写入。
+- 账号切换 epoch 和会话池回收只保证进程生命周期隔离，不等同于 KVM、网络命名空间或
+  独立出口 IP 隔离。
+
+排查顺序：
+
+1. 在 `设置 -> AGY 官方客户端` 检查安装、登录、账号状态和模型目录。
+2. 检查 API Key 是否为 Gemini 分组、`gemini_channel=agy`，并核对模型允许列表。
+3. 查看 AGY 会话明细中的 live、reused、expired、evicted、historyMismatch 和最近
+   错误，确认是复用、回收还是账号切换导致的新进程。
+4. 按错误码区分 `agy_model_catalog_empty`、`agy_model_catalog_unavailable`、
+   `agy_native_tool`、`agy_protocol_unsupported` 和 `session_closed`；不要只看 HTTP
+   状态码。
+5. 需要复现真实上游问题时，保留下游请求的模型、协议、会话头和脱敏后的 `agy` 事件；
+   不要在日志中保存 OAuth code、access token 或账号邮箱。

@@ -12,6 +12,9 @@ client -> vm2api agy forwarder -> official agy process (one-shot or resident)
 The implementation lives in `src/lib/agy-forwarder`. It is intentionally
 separate from the existing CRAGGemini native-payload channel.
 
+Local behavior changes, compatibility notes, test coverage and unresolved issues
+are recorded in [agy-changelog](agy-changelog.md).
+
 ## What this does not do
 
 - It does not use, copy, or redistribute CRAGGemini payloads or license files.

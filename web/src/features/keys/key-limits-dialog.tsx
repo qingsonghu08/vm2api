@@ -154,7 +154,9 @@ export function KeyLimitsDialog({
   geminiEnvs?: GeminiEnvironment[]
   cragEnabled?: boolean
 }) {
-  const [draft, setDraft] = useState<KeyLimitsDraft>(blankDraft(false, cragEnabled))
+  const [draft, setDraft] = useState<KeyLimitsDraft>(
+    blankDraft(false, cragEnabled)
+  )
   const isAdmin = pools !== undefined
 
   useEffect(() => {
@@ -201,7 +203,11 @@ export function KeyLimitsDialog({
         expires_in_days: 0,
         group_type: group,
         gemini_channel:
-          cragEnabled && initial.gemini_channel === 'crag' ? 'crag' : 'agy',
+          group === 'gemini'
+            ? (initial.gemini_channel ?? 'crag')
+            : cragEnabled
+              ? 'crag'
+              : 'agy',
         allowed_vms: group === 'all' ? [] : initial.allowed_vms || [],
         allowed_models: (initial.allowed_models || []).join(', '),
       })
@@ -789,20 +795,30 @@ export function KeyLimitsDialog({
                       const keep = new Set(
                         vmsInGroup(vms || [], group).map((vm) => vm.id)
                       )
-                      setDraft((d) => ({
-                        ...d,
-                        group_type: group,
-                        gemini_channel:
-                          group === 'gemini'
-                            ? d.gemini_channel || (cragEnabled ? 'crag' : 'agy')
-                            : cragEnabled
-                              ? 'crag'
-                              : 'agy',
-                        allowed_vms:
-                          isApi || group === 'all' || group === 'gemini'
-                            ? []
-                            : d.allowed_vms.filter((id) => keep.has(id)),
-                      }))
+                      setDraft((d) => {
+                        const initialWasGemini =
+                          mode === 'edit' &&
+                          groupOf(initial?.group_type ?? 'all') === 'gemini'
+                        const enteringGemini =
+                          group === 'gemini' && !initialWasGemini
+                        return {
+                          ...d,
+                          group_type: group,
+                          gemini_channel:
+                            group === 'gemini'
+                              ? enteringGemini
+                                ? cragEnabled
+                                  ? 'crag'
+                                  : 'agy'
+                                : d.gemini_channel ||
+                                  (cragEnabled ? 'crag' : 'agy')
+                              : d.gemini_channel,
+                          allowed_vms:
+                            isApi || group === 'all' || group === 'gemini'
+                              ? []
+                              : d.allowed_vms.filter((id) => keep.has(id)),
+                        }
+                      })
                     }}
                   >
                     <SelectTrigger>
@@ -831,7 +847,9 @@ export function KeyLimitsDialog({
               {!isApi && draft.group_type === 'gemini' ? (
                 <Field label='Gemini 推理通道'>
                   <Select
-                    value={draft.gemini_channel || (cragEnabled ? 'crag' : 'agy')}
+                    value={
+                      draft.gemini_channel || (cragEnabled ? 'crag' : 'agy')
+                    }
                     onValueChange={(v) =>
                       setDraft((d) => ({
                         ...d,
@@ -845,6 +863,10 @@ export function KeyLimitsDialog({
                     <SelectContent>
                       {cragEnabled ? (
                         <SelectItem value='crag'>CRAGGemini</SelectItem>
+                      ) : mode === 'edit' && draft.gemini_channel === 'crag' ? (
+                        <SelectItem value='crag'>
+                          CRAGGemini（旧通道，已停用）
+                        </SelectItem>
                       ) : null}
                       <SelectItem value='agy'>AGY 官方客户端</SelectItem>
                     </SelectContent>

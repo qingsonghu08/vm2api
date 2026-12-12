@@ -211,6 +211,73 @@ test('update reset_quota and remove', async (t) => {
   assert.equal(store.authenticate(rec.key).ok, false)
 })
 
+test('legacy CRAG channel stays stable while CRAG is disabled', async (t) => {
+  const store = await tmpStore(t)
+  const rec = store.create({
+    name: 'legacy-crag',
+    group_type: 'gemini',
+    gemini_channel: 'agy',
+    allowed_vms: [],
+  })
+  const row = store.repo.getById(rec.id)
+  row.gemini_channel = 'crag'
+  store.repo.update(row)
+
+  store.update(rec.id, { rate_limit_5h: 10 })
+  assert.equal(store.getById(rec.id).gemini_channel, 'crag')
+  store.update(rec.id, { gemini_channel: 'crag' })
+  assert.equal(store.getById(rec.id).gemini_channel, 'crag')
+})
+
+test('moving a non-Gemini key into Gemini selects AGY while CRAG is disabled', async (t) => {
+  const store = await tmpStore(t)
+  const rec = store.create({ name: 'global' })
+  assert.equal(store.getById(rec.id).group_type, 'all')
+
+  store.update(rec.id, { group_type: 'gemini' })
+  assert.equal(store.getById(rec.id).group_type, 'gemini')
+  assert.equal(store.getById(rec.id).gemini_channel, 'agy')
+})
+
+test('a stored NULL Gemini channel remains legacy CRAG on unrelated edits', async (t) => {
+  const store = await tmpStore(t)
+  const rec = store.create({
+    name: 'null-legacy',
+    group_type: 'gemini',
+    gemini_channel: 'agy',
+    allowed_vms: [],
+  })
+  const row = store.repo.getById(rec.id)
+  row.gemini_channel = null
+  store.repo.update(row)
+
+  store.update(rec.id, { rate_limit_5h: 11 })
+  assert.equal(store.getById(rec.id).gemini_channel, null)
+  store.update(rec.id, { gemini_channel: 'crag' })
+  assert.equal(store.getById(rec.id).gemini_channel, 'crag')
+})
+
+test('CRAG cannot be newly selected while disabled, but AGY is allowed', async (t) => {
+  const store = await tmpStore(t)
+  const rec = store.create({
+    name: 'agy-key',
+    group_type: 'gemini',
+    gemini_channel: 'agy',
+    allowed_vms: [],
+  })
+  assert.throws(
+    () => store.update(rec.id, { gemini_channel: 'crag' }),
+    (error) => error?.code === 'crag_disabled',
+  )
+  assert.equal(store.getById(rec.id).gemini_channel, 'agy')
+
+  const row = store.repo.getById(rec.id)
+  row.gemini_channel = 'crag'
+  store.repo.update(row)
+  store.update(rec.id, { gemini_channel: 'agy' })
+  assert.equal(store.getById(rec.id).gemini_channel, 'agy')
+})
+
 test('recordUsage accumulates cache token columns', async (t) => {
   const store = await tmpStore(t)
   const rec = store.create({ name: 'cache' })

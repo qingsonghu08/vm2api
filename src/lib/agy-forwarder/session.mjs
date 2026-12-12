@@ -77,6 +77,15 @@ export class Session {
     // history and the process holds a different conversation.
     this.userTurnCount = 0
     this.userTurnHash = ''
+    // For a stateless client, the assistant branch is the only way to tell two
+    // conversations with the same opening apart. The normalized fingerprint is
+    // refreshed after every completed turn and compared on the next acquire.
+    this.lastAssistantItems = []
+    this.lastAssistantHash = ''
+    // True once the current turn's prompt or tool results reached agy. A
+    // client-side validation failure before that point leaves the session
+    // reusable; any later failure must retire it.
+    this.turnInputAccepted = false
     // API key that owns the conversation, for per-key admission fairness.
     this.tenant = ''
     this.stickyTtlMs = null
@@ -173,6 +182,7 @@ export class Session {
    */
   async run(turn, { onDelta, onNotice, onInit, signal, prompt }) {
     if (this.closed) throw fail('session_closed', 'session is closed', { status: 503 })
+    this.turnInputAccepted = false
 
     if (this.state === 'awaiting_tools') {
       if (!this.inflight) {
@@ -185,6 +195,7 @@ export class Session {
       this.beginSegment()
       try {
         this.submitResults(turn.toolResults)
+        this.turnInputAccepted = true
       } catch (error) {
         this.sink = null
         throw error
@@ -213,6 +224,9 @@ export class Session {
         onDelta: (text) => this.sink?.onDelta?.(text),
         onNotice: (notice) => this.sink?.onNotice?.(notice),
         onInit,
+        onPromptAccepted: () => {
+          this.turnInputAccepted = true
+        },
       })
       .finally(() => {
         this.inflight = null
@@ -521,6 +535,12 @@ export class SessionPool {
     this.sessions = new Map()
     this.creating = new Map()
     this.creatingTenants = new Map()
+    // Account changes invalidate every process that was started before the
+    // drop. Creation waits behind this barrier and checks its epoch before it
+    // can publish a session, so a spawn that races an account switch cannot
+    // survive into the next account.
+    this.epoch = 0
+    this.dropBarrier = Promise.resolve()
     this.closed = false
     this.counters = {
       created: 0,
@@ -577,12 +597,15 @@ export class SessionPool {
     ttlMs = null,
     tenant = '',
     userTurns = null,
+    branchSensitive = false,
     continuation = false,
     waitMs = this.config.queueWaitMs,
   }) {
     if (this.closed) throw fail('pool_closed', 'session pool is closed', { status: 503 })
     const deadline = Date.now() + Math.max(0, waitMs)
     for (;;) {
+      if (this.closed) throw fail('pool_closed', 'session pool is closed', { status: 503 })
+      await this.dropBarrier
       if (this.closed) throw fail('pool_closed', 'session pool is closed', { status: 503 })
       let session = this.sessions.get(key)
       if (session && (session.closed || session.dead || !session.agy?.alive)) {
@@ -601,16 +624,18 @@ export class SessionPool {
           count: userTurns.count,
           states: userTurns.states,
         })
-        if (!compatible) {
+        const clientAssistant = branchSensitive ? userTurns.assistantStates?.[session.userTurnCount - 1] || '' : ''
+        const branchCompatible =
+          !branchSensitive || session.userTurnCount === 0 || clientAssistant === (session.lastAssistantHash || '')
+        if (!compatible || !branchCompatible) {
           // Never kill a turn another request is streaming, or a tool call the
           // downstream client is still completing. The caller retries once the
           // conversation id is free.
           if (session.leased || session.state !== 'idle') {
-            throw fail(
-              'session_history_conflict',
-              'this conversation id is busy with a different history',
-              { status: 429, retryable: true },
-            )
+            throw fail('session_history_conflict', 'this conversation id is busy with a different history', {
+              status: 429,
+              retryable: true,
+            })
           }
           this.counters.historyMismatch += 1
           this.sessions.delete(key)
@@ -619,7 +644,12 @@ export class SessionPool {
         }
       }
       if (!session) {
-        session = await this.create(key, model, effort, ttlMs, tenant)
+        try {
+          session = await this.create(key, model, effort, ttlMs, tenant)
+        } catch (error) {
+          if (error?.code === 'session_dropped' && Date.now() < deadline) continue
+          throw error
+        }
       }
       session.setStickyTtl(ttlMs)
       if (session.tryLease()) {
@@ -634,6 +664,12 @@ export class SessionPool {
   }
 
   async create(key, model, effort = null, ttlMs = null, tenant = '') {
+    // Wait before registering the task. dropAll snapshots creating tasks and
+    // waits for them; a new task that registered here and then waited on the
+    // same drop barrier could deadlock the account switch.
+    await this.dropBarrier
+    if (this.closed) throw fail('pool_closed', 'session pool is closed', { status: 503 })
+    const epoch = this.epoch
     const pending = this.creating.get(key)
     if (pending) return pending
     // Admission fairness: one API key cannot consume every resident slot and
@@ -642,11 +678,10 @@ export class SessionPool {
     if (tenant && this.countSessions(tenant) >= perKey) {
       this.evictOldest({ tenant })
       if (this.countSessions(tenant) >= perKey) {
-        throw fail(
-          'session_limit_per_key',
-          'this API key already holds the maximum number of resident conversations',
-          { status: 429, retryable: true },
-        )
+        throw fail('session_limit_per_key', 'this API key already holds the maximum number of resident conversations', {
+          status: 429,
+          retryable: true,
+        })
       }
     }
     if (this.sessions.size + this.creating.size >= this.config.maxSessions) {
@@ -656,6 +691,12 @@ export class SessionPool {
       }
     }
     const task = (async () => {
+      if (epoch !== this.epoch) {
+        throw fail('session_dropped', 'the session pool changed while this session was starting', {
+          status: 503,
+          retryable: true,
+        })
+      }
       const session = new Session({
         config: this.config,
         key,
@@ -672,9 +713,13 @@ export class SessionPool {
         session.close().catch(() => {})
         throw error
       })
-      if (this.closed) {
+      if (this.closed || epoch !== this.epoch) {
         await session.close().catch(() => {})
-        throw fail('pool_closed', 'session pool is closed', { status: 503 })
+        if (this.closed) throw fail('pool_closed', 'session pool is closed', { status: 503 })
+        throw fail('session_dropped', 'the session pool changed while this session was starting', {
+          status: 503,
+          retryable: true,
+        })
       }
       this.sessions.set(key, session)
       this.counters.created += 1
@@ -731,6 +776,12 @@ export class SessionPool {
     this.counters.evicted += 1
     victim.close().catch(() => {})
     return true
+  }
+
+  async discard(session) {
+    if (!session) return
+    if (this.sessions.get(session.key) === session) this.sessions.delete(session.key)
+    await session.close().catch(() => {})
   }
 
   reap() {
@@ -798,11 +849,16 @@ export class SessionPool {
    * Parked tool sessions die too: their agy turn no longer belongs to a valid
    * account, so continuing it would be wrong.
    */
-  async dropAll() {
-    await Promise.allSettled([...this.creating.values()])
-    const sessions = [...this.sessions.values()]
-    this.sessions.clear()
-    await Promise.all(sessions.map((session) => session.close().catch(() => {})))
+  dropAll() {
+    const run = this.dropBarrier.then(async () => {
+      this.epoch += 1
+      await Promise.allSettled([...this.creating.values()])
+      const sessions = [...this.sessions.values()]
+      this.sessions.clear()
+      await Promise.all(sessions.map((session) => session.close().catch(() => {})))
+    })
+    this.dropBarrier = run.catch(() => {})
+    return run
   }
 }
 

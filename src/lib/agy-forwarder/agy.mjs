@@ -597,7 +597,7 @@ export class AgyProcess {
    * Starts one turn. Resolves with `{ status, error, usage }` after the result
    * frame; rejects on protocol errors, timeouts, cancellation or exit.
    */
-  async startTurn(prompt, { onDelta = () => {}, onNotice = () => {}, onInit } = {}) {
+  async startTurn(prompt, { onDelta = () => {}, onNotice = () => {}, onInit, onPromptAccepted } = {}) {
     if (this.active) throw fail('agy_busy', 'a turn is already running', { status: 409 })
     if (this.initError) throw this.initError
     if (!this.alive && !this.exitHandled) {
@@ -681,6 +681,7 @@ export class AgyProcess {
     if (!turn.finished) {
       try {
         await writeLine(this.child.stdin, { event: 'user', message: { content: prompt } })
+        onPromptAccepted?.()
       } catch (error) {
         failTurn(fail('agy_stdin_closed', `cannot write to agy: ${error.message}`))
       }

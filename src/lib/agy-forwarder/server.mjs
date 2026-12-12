@@ -18,7 +18,13 @@ import {
   usageFromAgy,
 } from './codecs.mjs'
 import { SessionPool } from './session.mjs'
-import { resolveSessionKey, userTurnChain } from './session-key.mjs'
+import {
+  assistantBranchFingerprint,
+  assistantItemFromParts,
+  resolveSessionKey,
+  userTurnHashWithAssistant,
+  userTurnChain,
+} from './session-key.mjs'
 import { ForwarderError, errorBody, fail, randomId } from './util.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -401,7 +407,8 @@ export function createAgyForwarder({
   }
 
   async function runTurn({ turn, body, requestHeaders, tokenId, model, sessionKey, onDelta, onConversation, signal }) {
-    const turns = userTurnChain(body)
+    const branchSensitive = sessionKey.source === 'stateless'
+    const turns = userTurnChain(body, { includeAssistant: branchSensitive })
     const toolResults = trailingToolResults(turn)
     const session = await pool.acquire({
       key: sessionKey.key,
@@ -410,6 +417,7 @@ export function createAgyForwarder({
       ttlMs: sessionKey.ttlMs,
       tenant: tokenId,
       userTurns: turns,
+      branchSensitive,
       continuation: toolResults.length > 0,
     })
     let released = false
@@ -443,6 +451,7 @@ export function createAgyForwarder({
         onDelta?.(delta)
       }
       let result
+      const previousUserTurnCount = session.userTurnCount
       try {
         result = await session.run(
           { tools, toolResults: isContinuation ? toolResults : [] },
@@ -469,7 +478,13 @@ export function createAgyForwarder({
       }
       if (result.type === 'tool_calls') {
         session.userTurnCount = turns.count
-        session.userTurnHash = turns.hash
+        session.lastAssistantItems = [assistantItemFromParts({ text: text.join(''), calls: result.calls })].filter(
+          Boolean,
+        )
+        session.lastAssistantHash = assistantBranchFingerprint(session.lastAssistantItems)
+        session.userTurnHash = branchSensitive
+          ? userTurnHashWithAssistant(turns, session.lastAssistantItems)
+          : turns.hash
         pool.counters.lastTurnAt = Date.now()
         return {
           type: 'tool_calls',
@@ -480,7 +495,17 @@ export function createAgyForwarder({
       }
       ensureTurnSucceeded(result.result)
       session.userTurnCount = turns.count
-      session.userTurnHash = turns.hash
+      const finalAssistant = assistantItemFromParts({ text: text.join(''), calls: [] })
+      session.lastAssistantItems = [
+        // Gemini represents a functionResponse as a user turn. In that case
+        // the client's assistant branch for the completed turn contains only
+        // the final text, not the earlier functionCall. OpenAI tool messages
+        // do not advance the user-turn count, so their branch keeps both.
+        ...(isContinuation && turns.count === previousUserTurnCount ? session.lastAssistantItems : []),
+        finalAssistant,
+      ].filter(Boolean)
+      session.lastAssistantHash = assistantBranchFingerprint(session.lastAssistantItems)
+      session.userTurnHash = branchSensitive ? userTurnHashWithAssistant(turns, session.lastAssistantItems) : turns.hash
       pool.counters.lastTurnAt = Date.now()
       return {
         type: 'result',
@@ -490,6 +515,10 @@ export function createAgyForwarder({
         sessionId: sessionKey.sessionId,
       }
     } catch (error) {
+      // The prompt may already have reached agy even when this HTTP turn failed
+      // after that point. Keeping the process would let a retry replay the same
+      // turn into a transcript whose userTurnCount was never advanced.
+      if (session.turnInputAccepted) await pool.discard(session)
       if (error && typeof error === 'object') error.sessionId = sessionKey.sessionId
       throw error
     } finally {
@@ -870,7 +899,7 @@ export function createAgyForwarder({
     stats() {
       return pool.stats()
     },
-    async replaceConfig(nextConfig, { dropSessions = true } = {}) {
+    async replaceConfig(nextConfig, { dropSessions = false } = {}) {
       if (!nextConfig) return
       if (dropSessions) await pool.dropAll()
       config = nextConfig

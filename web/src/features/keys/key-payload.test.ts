@@ -60,6 +60,118 @@ describe('API key limit payload', () => {
     })
   })
 
+  it('preserves an unchanged legacy CRAG channel on edit', () => {
+    const legacy: KeyLimitsDraft = {
+      ...draft,
+      category: 'oauth',
+      group_type: 'gemini',
+      gemini_channel: 'crag',
+      allowed_vms: [],
+    }
+    const unchanged = keyLimitsPayload(legacy, 'edit', {
+      isAdmin: true,
+      cragEnabled: false,
+      initialChannel: 'crag',
+    })
+    expect(unchanged).not.toHaveProperty('gemini_channel')
+
+    const migrated = keyLimitsPayload(
+      { ...legacy, gemini_channel: 'agy' },
+      'edit',
+      { isAdmin: true, cragEnabled: false, initialChannel: 'crag' }
+    )
+    expect(migrated.gemini_channel).toBe('agy')
+  })
+
+  it('does not carry a non-Gemini CRAG default into the Gemini group', () => {
+    const body = keyLimitsPayload(
+      {
+        ...draft,
+        category: 'oauth',
+        group_type: 'gemini',
+        gemini_channel: 'crag',
+        allowed_vms: [],
+      },
+      'edit',
+      { isAdmin: true, cragEnabled: false, initialChannel: null }
+    )
+    expect(body.gemini_channel).toBe('agy')
+  })
+
+  it('preserves a legacy NULL Gemini channel on unrelated edits', () => {
+    const body = keyLimitsPayload(
+      {
+        ...draft,
+        category: 'oauth',
+        group_type: 'gemini',
+        gemini_channel: 'crag',
+        allowed_vms: [],
+      },
+      'edit',
+      {
+        isAdmin: true,
+        cragEnabled: false,
+        initialChannel: null,
+        initialGroupType: 'gemini',
+      }
+    )
+    expect(body).not.toHaveProperty('gemini_channel')
+  })
+
+  it('can explicitly migrate a legacy NULL Gemini key to AGY', () => {
+    const body = keyLimitsPayload(
+      {
+        ...draft,
+        category: 'oauth',
+        group_type: 'gemini',
+        gemini_channel: 'agy',
+        allowed_vms: [],
+      },
+      'edit',
+      {
+        isAdmin: true,
+        cragEnabled: false,
+        initialChannel: null,
+        initialGroupType: 'gemini',
+      }
+    )
+    expect(body.gemini_channel).toBe('agy')
+  })
+
+  it('selects AGY when a non-Gemini key enters Gemini while CRAG is off', () => {
+    const body = keyLimitsPayload(
+      {
+        ...draft,
+        category: 'oauth',
+        group_type: 'gemini',
+        gemini_channel: 'crag',
+        allowed_vms: [],
+      },
+      'edit',
+      {
+        isAdmin: true,
+        cragEnabled: false,
+        initialGroupType: 'anthropic',
+      }
+    )
+    expect(body.gemini_channel).toBe('agy')
+  })
+
+  it('never creates a CRAG key while the feature is disabled', () => {
+    const created = keyLimitsPayload(
+      {
+        ...draft,
+        category: 'oauth',
+        group_type: 'gemini',
+        gemini_channel: 'crag',
+        allowed_vms: [],
+      },
+      'create',
+      { isAdmin: true, cragEnabled: false }
+    )
+    expect(created.gemini_channel).toBe('agy')
+  })
+
   it('splits allowed models on commas, spaces and new lines, deduping by case', () => {
     expect(
       parseModelList(

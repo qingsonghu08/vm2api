@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Download,
   ExternalLink,
+  Gauge,
   LogIn,
   LogOut,
   RefreshCw,
@@ -20,65 +21,21 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-
-type AgyStatus = {
-  signedIn: boolean
-  email: string | null
-  unavailable: boolean
-  checked_at: string | null
-  models: string[]
-  login: { active: boolean; url: string | null; started_at: string | null }
-  runtime?: {
-    max_sessions: number
-    max_sessions_per_key: number
-    session_ttl_seconds: number
-    process_mode: 'one-shot' | 'resident'
-    live: number
-    leased: number
-    awaiting_tools: number
-    counters: {
-      created: number
-      reused: number
-      evicted: number
-      expired: number
-      historyMismatch: number
-      spawnFailed: number
-      lastError: string | null
-    }
-  } | null
-  usage?: Record<string, unknown> | null
-  install: {
-    supported: boolean
-    installed: boolean
-    version: string | null
-    binary: string | null
-    source: 'configured' | 'managed' | 'path' | 'missing'
-    root: string
-    platform: string
-    installing: boolean
-    job: {
-      id: string
-      state: 'running' | 'succeeded' | 'failed'
-      started_at: string
-      finished_at: string | null
-      version: string | null
-      error: { code: string; message: string } | null
-      activation_error: string | null
-    } | null
-  } | null
-}
-
-const AGY_STATUS_KEY = ['agy-account-status'] as const
-
-async function readStatus(): Promise<AgyStatus> {
-  return api<AgyStatus>('/api/panel/agy/status')
-}
+import {
+  agyLoginQueryOptions,
+  agyQueryKeys,
+  agyStatusQueryOptions,
+  refreshAgyStatus,
+  refreshAgyUsage,
+} from '@/features/agy/queries'
+import type { AgyLoginState, AgyUsageResult } from '@/features/agy/types'
 
 type AgyRuntimeSettings = {
   process_mode: 'one-shot' | 'resident'
   history_mode: 'auto' | 'replay' | 'delta'
   session_ttl_seconds: number
   max_sessions: number
+  max_sessions_per_key: number
 }
 
 type AgyRuntime = {
@@ -86,25 +43,54 @@ type AgyRuntime = {
   bounds: {
     session_ttl_seconds: { min: number; max: number }
     max_sessions: { min: number; max: number }
+    max_sessions_per_key: { min: number; max: number }
   }
   memory_hint_mb_per_session: number
 }
-
-const AGY_RUNTIME_KEY = ['agy-runtime'] as const
 
 async function readRuntime(): Promise<AgyRuntime> {
   return api<AgyRuntime>('/api/panel/agy/runtime')
 }
 
+function usageLines(value: AgyUsageResult | null | undefined): string[] {
+  if (!value?.usage) return []
+  const lines: string[] = []
+  const visit = (node: unknown, prefix = '') => {
+    if (lines.length >= 8 || node == null) return
+    if (typeof node !== 'object') {
+      lines.push(`${prefix || 'value'}=${String(node)}`)
+      return
+    }
+    if (Array.isArray(node)) {
+      if (node.length && typeof node[0] !== 'object') {
+        lines.push(`${prefix || 'values'}=${node.slice(0, 4).join(', ')}`)
+      }
+      return
+    }
+    for (const [key, child] of Object.entries(
+      node as Record<string, unknown>
+    )) {
+      visit(child, prefix ? `${prefix}.${key}` : key)
+      if (lines.length >= 8) return
+    }
+  }
+  visit(value.usage)
+  return lines
+}
+
 function RuntimeCard() {
   const qc = useQueryClient()
-  const runtime = useQuery({ queryKey: AGY_RUNTIME_KEY, queryFn: readRuntime })
+  const runtime = useQuery({
+    queryKey: agyQueryKeys.runtime,
+    queryFn: readRuntime,
+  })
   const [processMode, setProcessMode] =
     useState<AgyRuntimeSettings['process_mode']>('resident')
   const [historyMode, setHistoryMode] =
     useState<AgyRuntimeSettings['history_mode']>('auto')
   const [ttlMinutes, setTtlMinutes] = useState('60')
   const [maxSessions, setMaxSessions] = useState('8')
+  const [maxSessionsPerKey, setMaxSessionsPerKey] = useState('8')
 
   useEffect(() => {
     const effective = runtime.data?.effective
@@ -113,6 +99,7 @@ function RuntimeCard() {
     setHistoryMode(effective.history_mode)
     setTtlMinutes(String(Math.round(effective.session_ttl_seconds / 60)))
     setMaxSessions(String(effective.max_sessions))
+    setMaxSessionsPerKey(String(effective.max_sessions_per_key))
   }, [runtime.data])
 
   const save = useMutation({
@@ -124,11 +111,12 @@ function RuntimeCard() {
           history_mode: historyMode,
           session_ttl_seconds: Math.round(Number(ttlMinutes) * 60),
           max_sessions: Number(maxSessions),
+          max_sessions_per_key: Number(maxSessionsPerKey),
         }),
       }),
     onSuccess: async () => {
       toast.success('AGY 运行设置已保存')
-      await qc.invalidateQueries({ queryKey: AGY_RUNTIME_KEY })
+      await qc.invalidateQueries({ queryKey: agyQueryKeys.all })
     },
     onError: (error: Error) => toast.error(error.message),
   })
@@ -205,6 +193,14 @@ function RuntimeCard() {
             onChange={(event) => setMaxSessions(event.target.value)}
           />
         </label>
+        <label className='space-y-1 text-xs text-muted-foreground'>
+          <span>每 Key 最大会话</span>
+          <Input
+            inputMode='numeric'
+            value={maxSessionsPerKey}
+            onChange={(event) => setMaxSessionsPerKey(event.target.value)}
+          />
+        </label>
       </div>
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <p className='text-xs text-muted-foreground'>
@@ -233,17 +229,48 @@ export function AgyPane() {
   const qc = useQueryClient()
   const [code, setCode] = useState('')
   const status = useQuery({
-    queryKey: AGY_STATUS_KEY,
-    queryFn: readStatus,
+    ...agyStatusQueryOptions(),
     refetchInterval: (query) =>
       query.state.data?.login.active || query.state.data?.install?.installing
         ? 2_000
         : false,
   })
-  const refresh = () => qc.invalidateQueries({ queryKey: AGY_STATUS_KEY })
+  const loginActive = status.data?.login.active === true
+  const login = useQuery({
+    ...agyLoginQueryOptions(loginActive),
+    refetchInterval: loginActive ? 2_000 : false,
+  })
+  const refresh = () => qc.invalidateQueries({ queryKey: agyQueryKeys.all })
+  const statusRefresh = useMutation({
+    mutationFn: refreshAgyStatus,
+    onSuccess: async (data) => {
+      qc.setQueryData(agyQueryKeys.status, data)
+      await qc.invalidateQueries({ queryKey: agyQueryKeys.overview })
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+  const refreshedOnMount = useRef(false)
+  useEffect(() => {
+    if (refreshedOnMount.current) return
+    refreshedOnMount.current = true
+    statusRefresh.mutate()
+  }, [])
+  const usageRefresh = useMutation({
+    mutationFn: refreshAgyUsage,
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: agyQueryKeys.overview })
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
   const start = useMutation({
-    mutationFn: () => api('/api/panel/agy/login/start', { method: 'POST' }),
-    onSuccess: refresh,
+    mutationFn: () =>
+      api<{ login: AgyLoginState }>('/api/panel/agy/login/start', {
+        method: 'POST',
+      }),
+    onSuccess: async (result) => {
+      qc.setQueryData(agyQueryKeys.login, result)
+      await refresh()
+    },
     onError: (error: Error) => toast.error(error.message),
   })
   const complete = useMutation({
@@ -260,8 +287,14 @@ export function AgyPane() {
     onError: (error: Error) => toast.error(error.message),
   })
   const cancel = useMutation({
-    mutationFn: () => api('/api/panel/agy/login/cancel', { method: 'POST' }),
-    onSuccess: refresh,
+    mutationFn: () =>
+      api<{ login: AgyLoginState }>('/api/panel/agy/login/cancel', {
+        method: 'POST',
+      }),
+    onSuccess: async (result) => {
+      qc.setQueryData(agyQueryKeys.login, result)
+      await refresh()
+    },
     onError: (error: Error) => toast.error(error.message),
   })
   const logout = useMutation({
@@ -283,11 +316,18 @@ export function AgyPane() {
   })
 
   const data = status.data
+  // Status owns whether the login is active. Once it turns false, an older
+  // login-query result must not keep rendering the completed OAuth URL.
+  const loginState = loginActive
+    ? login.data?.login || data?.login
+    : data?.login
   const installState = data?.install
   const installation = installState?.job
   const installReady = !installState || installState.installed
   const loginUrl =
-    data?.login.url && /^https:\/\//i.test(data.login.url) ? data.login.url : ''
+    loginState?.url && /^https:\/\//i.test(loginState.url) ? loginState.url : ''
+  const usage = usageRefresh.data || data?.usage_cached || null
+  const usageText = usageLines(usage)
   return (
     <div className='space-y-3'>
       {installState ? (
@@ -388,8 +428,8 @@ export function AgyPane() {
               type='button'
               variant='outline'
               size='sm'
-              onClick={() => status.refetch()}
-              disabled={status.isFetching}
+              onClick={() => statusRefresh.mutate()}
+              disabled={statusRefresh.isPending}
             >
               <RefreshCw className='size-4' />
               刷新状态
@@ -455,7 +495,7 @@ export function AgyPane() {
         ) : null}
       </section>
 
-      {data?.login.active ? (
+      {loginState?.active ? (
         <section className='space-y-3 rounded-lg border p-4'>
           <div>
             <h2 className='text-sm font-medium'>完成 Google 授权</h2>
@@ -506,6 +546,53 @@ export function AgyPane() {
       ) : null}
 
       <RuntimeCard />
+
+      <section className='space-y-3 rounded-lg border p-4'>
+        <div className='flex flex-wrap items-start justify-between gap-3'>
+          <div>
+            <h2 className='text-sm font-medium'>额度与用量</h2>
+            <p className='mt-1 text-xs text-muted-foreground'>
+              仅在手动刷新时调用官方 agy 的只读 usage 命令。
+            </p>
+          </div>
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            onClick={() => usageRefresh.mutate()}
+            disabled={usageRefresh.isPending}
+          >
+            <Gauge className='size-4' />
+            {usageRefresh.isPending ? '读取中…' : '刷新额度'}
+          </Button>
+        </div>
+        {usage?.error_code ? (
+          <p className='text-xs text-destructive'>
+            额度读取失败：{usage.error_code}
+          </p>
+        ) : usageText.length ? (
+          <div className='flex flex-wrap gap-x-4 gap-y-1'>
+            {usageText.map((line) => (
+              <span
+                key={line}
+                className='font-mono text-[11px] text-muted-foreground'
+              >
+                {line}
+              </span>
+            ))}
+          </div>
+        ) : (
+          <p className='text-xs text-muted-foreground'>尚未读取额度。</p>
+        )}
+        {usage?.checked_at ? (
+          <p className='text-[11px] text-muted-foreground'>
+            读取于{' '}
+            {new Date(usage.checked_at).toLocaleString('zh-CN', {
+              hour12: false,
+            })}
+          </p>
+        ) : null}
+      </section>
 
       <section className='rounded-lg border p-4'>
         <h2 className='text-sm font-medium'>可用 Gemini 模型</h2>

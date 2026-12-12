@@ -120,7 +120,15 @@ export function KeysPage() {
       api(`/api/panel/api-keys/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         body: JSON.stringify(
-          keyLimitsPayload(draft, 'edit', { isAdmin, cragEnabled })
+          keyLimitsPayload(draft, 'edit', {
+            isAdmin,
+            cragEnabled,
+            initialChannel:
+              editing?.group_type === 'gemini'
+                ? (editing.gemini_channel ?? 'crag')
+                : null,
+            initialGroupType: editing?.group_type ?? null,
+          })
         ),
       }),
     onSuccess: async () => {
