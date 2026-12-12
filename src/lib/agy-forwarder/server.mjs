@@ -18,7 +18,7 @@ import {
   usageFromAgy,
 } from './codecs.mjs'
 import { SessionPool } from './session.mjs'
-import { conversationDigests, resolveSessionKey } from './session-key.mjs'
+import { resolveSessionKey, userTurnChain } from './session-key.mjs'
 import { ForwarderError, errorBody, fail, randomId } from './util.mjs'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -401,14 +401,16 @@ export function createAgyForwarder({
   }
 
   async function runTurn({ turn, body, requestHeaders, tokenId, model, sessionKey, onDelta, onConversation, signal }) {
-    const digests = conversationDigests(body)
+    const turns = userTurnChain(body)
+    const toolResults = trailingToolResults(turn)
     const session = await pool.acquire({
       key: sessionKey.key,
       model,
       effort: turn.effort ?? null,
       ttlMs: sessionKey.ttlMs,
       tenant: tokenId,
-      userChain: digests.userChain,
+      userTurns: turns,
+      continuation: toolResults.length > 0,
     })
     let released = false
     const release = () => {
@@ -417,7 +419,6 @@ export function createAgyForwarder({
       session.release()
     }
     try {
-      const toolResults = trailingToolResults(turn)
       const isContinuation = toolResults.length > 0 && session.state === 'awaiting_tools'
       const resident = config.processMode === 'resident'
       const prompt = isContinuation
@@ -467,8 +468,8 @@ export function createAgyForwarder({
         throw fail('agy_output_too_large', 'agy response exceeded the configured text limit', { status: 502 })
       }
       if (result.type === 'tool_calls') {
-        session.historyDigest = digests.full
-        session.userChain = digests.userChain
+        session.userTurnCount = turns.count
+        session.userTurnHash = turns.hash
         pool.counters.lastTurnAt = Date.now()
         return {
           type: 'tool_calls',
@@ -478,8 +479,8 @@ export function createAgyForwarder({
         }
       }
       ensureTurnSucceeded(result.result)
-      session.historyDigest = digests.full
-      session.userChain = digests.userChain
+      session.userTurnCount = turns.count
+      session.userTurnHash = turns.hash
       pool.counters.lastTurnAt = Date.now()
       return {
         type: 'result',

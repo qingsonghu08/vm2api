@@ -136,79 +136,46 @@ function result(key, sessionId, mode, caller, sticky, source = 'caller') {
 }
 
 /**
- * Digests that prove a resident agy conversation still matches the transcript
- * the client just sent. `full` covers this whole request; `prefix` covers
- * everything before the newest user turn. The next request for the same
- * conversation must therefore carry `prefix` equal to the prior `full`.
- * A mismatch means the client edited, rewound, compacted or forked history, so
- * replaying into the old process would silently mix two conversations.
+ * Rolling hash over the user turns of a transcript. Resident reuse requires a
+ * conversation to grow strictly and the new transcript to reproduce every
+ * user turn the resident process already consumed. Assistant turns are
+ * excluded because clients re-serialize them (whitespace, thought signatures,
+ * `content: null`), so they are not a stable identity.
+ *
+ * The hash is folded instead of kept as an array, so a conversation with
+ * thousands of turns still compares in constant space and every new turn is
+ * seen as growth rather than hitting a cap.
  */
-export function conversationDigests(body) {
+export function userTurnChain(body) {
   const conversation = conversationPayload(body)
-  if (!conversation) return { full: '', prefix: '', userChain: [] }
-  return {
-    full: digestOf(conversation),
-    prefix: digestOf(conversationPrefix(conversation)),
-    userChain: userChainOf(conversation),
-  }
-}
-
-/**
- * Per-user-turn digests of a transcript. Resident reuse requires the previous
- * chain to be a prefix of the new one, which is true when a conversation grows
- * normally and false when the client rewinds, edits or compacts history.
- * Assistant turns are intentionally excluded: their text comes from the
- * upstream model and the gateway never sees it as input.
- */
-function userChainOf(conversation) {
+  if (!conversation) return { count: 0, hash: '', states: [''] }
   const items = conversation.messages || conversation.contents || conversation.input
-  if (!Array.isArray(items)) return []
-  const out = []
+  if (!Array.isArray(items)) return { count: 0, hash: '', states: [''] }
+  const states = ['']
+  let hash = ''
   for (const item of items) {
     const role = item?.role
     const isUser = conversation.input ? role === undefined || role === 'user' : role === 'user'
     if (!isUser) continue
-    out.push(crypto.createHash('sha256').update(stableStringify(item)).digest('hex').slice(0, 16))
-    if (out.length >= 128) break
+    const turn = crypto.createHash('sha256').update(stableStringify(item)).digest('hex').slice(0, 16)
+    hash = crypto.createHash('sha256').update(`${hash}\u0000${turn}`).digest('hex').slice(0, 32)
+    states.push(hash)
   }
-  return out
+  return { count: states.length - 1, hash, states }
 }
 
-export function userChainExtends(previous, next) {
-  if (!Array.isArray(previous) || previous.length === 0) return true
-  if (!Array.isArray(next) || next.length < previous.length) return false
-  for (let index = 0; index < previous.length; index += 1) {
-    if (previous[index] !== next[index]) return false
-  }
-  return true
-}
-
-function digestOf(value) {
-  if (value == null) return ''
-  return crypto.createHash('sha256').update(stableStringify(value)).digest('hex').slice(0, 32)
-}
-
-function conversationPrefix(conversation) {
-  if (Array.isArray(conversation.messages)) {
-    const index = lastUserIndex(conversation.messages, (message) => message?.role === 'user')
-    return index < 0 ? conversation : { ...conversation, messages: conversation.messages.slice(0, index) }
-  }
-  if (Array.isArray(conversation.contents)) {
-    const index = lastUserIndex(conversation.contents, (item) => item?.role === 'user')
-    return index < 0 ? conversation : { ...conversation, contents: conversation.contents.slice(0, index) }
-  }
-  if (Array.isArray(conversation.input)) {
-    const index = lastUserIndex(conversation.input, (item) => item?.role === undefined || item?.role === 'user')
-    return index < 0 ? conversation : { ...conversation, input: conversation.input.slice(0, index) }
-  }
-  return conversation
-}
-
-function lastUserIndex(items, isUser) {
-  for (let index = items.length - 1; index >= 0; index -= 1) {
-    if (isUser(items[index])) return index
-  }
-  return -1
+/**
+ * A resident process may continue only when the client's user turns grew and
+ * the new transcript reproduces every previously consumed turn. An exact
+ * repeat is deliberately not reuse: agy already has that turn, so reusing the
+ * process would duplicate it, while two unrelated stateless conversations can
+ * also look exactly equal at turn one.
+ */
+export function chainContinues({ previousCount, previousHash, count, states }) {
+  if (!previousCount) return true
+  if (!Number.isSafeInteger(count) || count <= previousCount) return false
+  if (!Array.isArray(states) || states.length <= previousCount) return false
+  return states[previousCount] === previousHash
 }
 
 function sessionKeyFor(model, tokenId, sessionId, effort = null) {

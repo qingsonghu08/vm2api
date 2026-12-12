@@ -152,6 +152,7 @@ import {
 } from './lib/admin/key-scope.mjs'
 import { requestedPoolIdFromHeaders } from './lib/protocol/pool-prompt-policy.mjs'
 import { ownerScopeFromRequest } from './lib/admin/resource-owner.mjs'
+import { cragEnabled } from './lib/admin/crag-feature.mjs'
 import { filterModelCatalogForKey, keyAllowsModel } from './lib/admin/key-models.mjs'
 import { GroupsRepo } from './lib/db/repos/groups-repo.mjs'
 import { SchedulerPoolsRepo } from './lib/db/repos/scheduler-pools-repo.mjs'
@@ -2775,11 +2776,12 @@ const gracefulShutdown = createGracefulShutdown({
 })
 
 function isAgySelectedKey(req) {
-  return (
-    req?.apiKeyKind === 'managed' &&
-    req?.apiKeyRecord?.group_type === 'gemini' &&
-    req?.apiKeyRecord?.gemini_channel === 'agy'
-  )
+  const record = req?.apiKeyRecord
+  if (!record || req?.apiKeyKind !== 'managed' || record.group_type !== 'gemini') return false
+  if (record.gemini_channel === 'agy') return true
+  // Legacy CRAG keys keep their stored channel, but with CRAG switched off
+  // they are served by AGY instead of dead-ending in the retired path.
+  return record.gemini_channel === 'crag' && !cragEnabled()
 }
 
 function isAgyProviderPath(pathname) {

@@ -28,6 +28,25 @@ type AgyStatus = {
   checked_at: string | null
   models: string[]
   login: { active: boolean; url: string | null; started_at: string | null }
+  runtime?: {
+    max_sessions: number
+    max_sessions_per_key: number
+    session_ttl_seconds: number
+    process_mode: 'one-shot' | 'resident'
+    live: number
+    leased: number
+    awaiting_tools: number
+    counters: {
+      created: number
+      reused: number
+      evicted: number
+      expired: number
+      historyMismatch: number
+      spawnFailed: number
+      lastError: string | null
+    }
+  } | null
+  usage?: Record<string, unknown> | null
   install: {
     supported: boolean
     installed: boolean
@@ -405,6 +424,34 @@ export function AgyPane() {
           <p className='mt-3 text-xs text-destructive'>
             {status.error.message}
           </p>
+        ) : null}
+        {data?.runtime ? (
+          <dl className='mt-3 grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-muted-foreground sm:grid-cols-4'>
+            <div className='flex items-center gap-1'>
+              <dt>常驻会话</dt>
+              <dd className='font-medium text-foreground'>
+                {data.runtime.live}/{data.runtime.max_sessions}
+              </dd>
+            </div>
+            <div className='flex items-center gap-1'>
+              <dt>复用</dt>
+              <dd className='font-medium text-foreground'>
+                {data.runtime.counters.reused}
+              </dd>
+            </div>
+            <div className='flex items-center gap-1'>
+              <dt>回收</dt>
+              <dd className='font-medium text-foreground'>
+                {data.runtime.counters.expired + data.runtime.counters.evicted}
+              </dd>
+            </div>
+            <div className='flex items-center gap-1'>
+              <dt>历史重建</dt>
+              <dd className='font-medium text-foreground'>
+                {data.runtime.counters.historyMismatch}
+              </dd>
+            </div>
+          </dl>
         ) : null}
       </section>
 

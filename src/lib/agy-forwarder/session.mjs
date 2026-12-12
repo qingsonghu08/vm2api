@@ -4,7 +4,7 @@ import path from 'node:path'
 import { AgyProcess, bridgeToolDirectory } from './agy.mjs'
 import { McpBridge } from './mcp.mjs'
 import { fail, deferred, randomId, sleep, isPlainObject } from './util.mjs'
-import { userChainExtends } from './session-key.mjs'
+import { chainContinues } from './session-key.mjs'
 
 const TOOL_CALL_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/
 const TOOL_SERVER_KEYS = new Set([
@@ -72,11 +72,11 @@ export class Session {
     this.closed = false
     this.dead = false
     this.turnCount = 0
-    // Digest of the transcript this process has consumed so far. A later turn
-    // must arrive with a matching prefix, otherwise the client rewound or
-    // edited history and this process holds the wrong conversation state.
-    this.historyDigest = ''
-    this.userChain = []
+    // Rolling user-turn chain this process has consumed. A later turn must
+    // strictly extend it, otherwise the client rewound, edited or compacted
+    // history and the process holds a different conversation.
+    this.userTurnCount = 0
+    this.userTurnHash = ''
     // API key that owns the conversation, for per-key admission fairness.
     this.tenant = ''
     this.stickyTtlMs = null
@@ -520,6 +520,7 @@ export class SessionPool {
     this.logger = logger
     this.sessions = new Map()
     this.creating = new Map()
+    this.creatingTenants = new Map()
     this.closed = false
     this.counters = {
       created: 0,
@@ -575,7 +576,8 @@ export class SessionPool {
     effort = null,
     ttlMs = null,
     tenant = '',
-    userChain = null,
+    userTurns = null,
+    continuation = false,
     waitMs = this.config.queueWaitMs,
   }) {
     if (this.closed) throw fail('pool_closed', 'session pool is closed', { status: 503 })
@@ -592,19 +594,38 @@ export class SessionPool {
       // valid conversation id. Reusing the old child would blend two
       // transcripts, so retire it and replay the full history into a fresh
       // process under the same logical session id.
-      if (session && Array.isArray(userChain) && !userChainExtends(session.userChain, userChain)) {
-        this.counters.historyMismatch += 1
-        this.sessions.delete(key)
-        session.close().catch(() => {})
-        session = undefined
+      if (session && userTurns && !(continuation && session.state === 'awaiting_tools')) {
+        const compatible = chainContinues({
+          previousCount: session.userTurnCount,
+          previousHash: session.userTurnHash,
+          count: userTurns.count,
+          states: userTurns.states,
+        })
+        if (!compatible) {
+          // Never kill a turn another request is streaming, or a tool call the
+          // downstream client is still completing. The caller retries once the
+          // conversation id is free.
+          if (session.leased || session.state !== 'idle') {
+            throw fail(
+              'session_history_conflict',
+              'this conversation id is busy with a different history',
+              { status: 429, retryable: true },
+            )
+          }
+          this.counters.historyMismatch += 1
+          this.sessions.delete(key)
+          session.close().catch(() => {})
+          session = undefined
+        }
       }
       if (!session) {
         session = await this.create(key, model, effort, ttlMs, tenant)
-      } else {
-        this.counters.reused += 1
       }
       session.setStickyTtl(ttlMs)
-      if (session.tryLease()) return session
+      if (session.tryLease()) {
+        if (session.turnCount > 0) this.counters.reused += 1
+        return session
+      }
       if (Date.now() >= deadline) {
         throw fail('session_busy', 'the conversation is busy with another request', { status: 429, retryable: true })
       }
@@ -618,15 +639,8 @@ export class SessionPool {
     // Admission fairness: one API key cannot consume every resident slot and
     // push another key's warm conversation out of the pool.
     const perKey = Math.max(1, Number(this.config.maxSessionsPerKey) || this.config.maxSessions)
-    if (tenant) {
-      const mine = this.countSessions(tenant)
-      if (mine >= perKey && !this.evictOldest({ tenant })) {
-        throw fail(
-          'session_limit_per_key',
-          'this API key already holds the maximum number of resident conversations',
-          { status: 429, retryable: true },
-        )
-      }
+    if (tenant && this.countSessions(tenant) >= perKey) {
+      this.evictOldest({ tenant })
       if (this.countSessions(tenant) >= perKey) {
         throw fail(
           'session_limit_per_key',
@@ -668,10 +682,12 @@ export class SessionPool {
       return session
     })()
     this.creating.set(key, task)
+    this.creatingTenants.set(key, tenant)
     try {
       return await task
     } finally {
       this.creating.delete(key)
+      this.creatingTenants.delete(key)
     }
   }
 
@@ -680,6 +696,9 @@ export class SessionPool {
     for (const session of this.sessions.values()) {
       if (session.closed || session.dead) continue
       if (session.tenant === tenant) count += 1
+    }
+    for (const pendingTenant of this.creatingTenants.values()) {
+      if (pendingTenant === tenant) count += 1
     }
     return count
   }

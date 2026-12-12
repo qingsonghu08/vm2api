@@ -203,6 +203,28 @@ test('stateless clients keep one session as conversation history grows', async (
   assert.equal(pidOf(first.choices[0].message.content), pidOf(second.choices[0].message.content))
 })
 
+test('stateless conversations that share only the first question never share a process', async (t) => {
+  const { base, forwarder } = await createHarness(t, { AGY_PROCESS_MODE: 'resident' })
+  const ask = async (messages) =>
+    (await postJson(base, '/v1/chat/completions', { model: 'gemini-test', messages })).json()
+
+  const first = await ask([{ role: 'user', content: 'same opening' }])
+  const reply = first.choices[0].message.content
+  const branchA = await ask([
+    { role: 'user', content: 'same opening' },
+    { role: 'assistant', content: reply },
+    { role: 'user', content: 'branch A question' },
+  ])
+  const branchB = await ask([
+    { role: 'user', content: 'same opening' },
+    { role: 'assistant', content: reply },
+    { role: 'user', content: 'branch B question' },
+  ])
+  assert.equal(pidOf(branchA.choices[0].message.content), pidOf(reply))
+  assert.notEqual(pidOf(branchB.choices[0].message.content), pidOf(reply))
+  assert.ok(forwarder.stats().counters.historyMismatch >= 1)
+})
+
 test('Gemini routes map errors and stream text with the same accumulated content', async (t) => {
   const { base } = await createHarness(t)
   const body = { contents: [{ role: 'user', parts: [{ text: 'hello mode=text' }] }] }
@@ -734,19 +756,42 @@ test('a pre-prompt init conversation id is replayed to the first turn', async (t
 
 test('resident mode reuses one agy process across completed HTTP turns', async (t) => {
   const { base } = await createHarness(t, { AGY_PROCESS_MODE: 'resident' })
+  const messages = [{ role: 'user', content: 'hello mode=text' }]
+  const headers = { 'x-vm2api-session-id': 'resident-conversation' }
+  const first = await postJson(base, '/v1/chat/completions', { model: 'gemini-test', messages }, headers)
+  assert.equal(first.status, 200)
+  const firstJson = await first.json()
+  const firstPid = pidOf(firstJson.choices[0].message.content)
+  const second = await postJson(
+    base,
+    '/v1/chat/completions',
+    {
+      model: 'gemini-test',
+      messages: [
+        ...messages,
+        { role: 'assistant', content: firstJson.choices[0].message.content },
+        { role: 'user', content: 'second turn' },
+      ],
+    },
+    headers,
+  )
+  assert.equal(second.status, 200)
+  const secondPid = pidOf((await second.json()).choices[0].message.content)
+  assert.ok(firstPid)
+  assert.equal(secondPid, firstPid)
+})
+
+test('repeating a completed turn rebuilds instead of duplicating it', async (t) => {
+  const { base, forwarder } = await createHarness(t, { AGY_PROCESS_MODE: 'resident' })
   const body = {
     model: 'gemini-test',
     messages: [{ role: 'user', content: 'hello mode=text' }],
   }
-  const headers = { 'x-vm2api-session-id': 'resident-conversation' }
-  const first = await postJson(base, '/v1/chat/completions', body, headers)
-  const second = await postJson(base, '/v1/chat/completions', body, headers)
-  assert.equal(first.status, 200)
-  assert.equal(second.status, 200)
-  const firstPid = pidOf((await first.json()).choices[0].message.content)
-  const secondPid = pidOf((await second.json()).choices[0].message.content)
-  assert.ok(firstPid)
-  assert.equal(secondPid, firstPid)
+  const headers = { 'x-vm2api-session-id': 'retry-conversation' }
+  const first = await (await postJson(base, '/v1/chat/completions', body, headers)).json()
+  const retry = await (await postJson(base, '/v1/chat/completions', body, headers)).json()
+  assert.notEqual(pidOf(retry.choices[0].message.content), pidOf(first.choices[0].message.content))
+  assert.ok(forwarder.stats().counters.historyMismatch >= 1)
 })
 
 test('a client that rewinds or edits history is rebuilt under the same session id', async (t) => {
