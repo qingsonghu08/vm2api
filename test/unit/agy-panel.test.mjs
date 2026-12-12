@@ -192,6 +192,81 @@ test('AGY email and usage projections never retain account identifiers', () => {
   )
 })
 
+test('AGY usage projection keeps cache metrics and quota buckets without CLI diagnostics', () => {
+  assert.deepEqual(
+    pickAgyUsageFields({
+      conversation_id: 'conversation-private',
+      status: 'SUCCESS',
+      response: 'private response',
+      duration_seconds: 12.5,
+      num_turns: 2,
+      usage: {
+        input_tokens: 1000,
+        output_tokens: 80,
+        thinking_tokens: 20,
+        cache_read_tokens: 600,
+        total_tokens: 1100,
+        access_token: 'private-token',
+      },
+      command: {
+        name: 'usage',
+        data: {
+          description: 'Gemini quota',
+          groups: [
+            {
+              name: 'Gemini',
+              description: 'Model quota',
+              buckets: [
+                {
+                  id: 'five_hour',
+                  name: 'Five hour',
+                  window: '5h',
+                  remaining_fraction: 0.75,
+                  reset_time: '2026-12-12T18:00:00.000Z',
+                  email: 'alice@example.com',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    }),
+    {
+      status: 'SUCCESS',
+      duration_seconds: 12.5,
+      num_turns: 2,
+      usage: {
+        input_tokens: 1000,
+        output_tokens: 80,
+        thinking_tokens: 20,
+        cache_read_tokens: 600,
+        total_tokens: 1100,
+      },
+      command: {
+        name: 'usage',
+        data: {
+          description: 'Gemini quota',
+          groups: [
+            {
+              name: 'Gemini',
+              description: 'Model quota',
+              buckets: [
+                {
+                  id: 'five_hour',
+                  name: 'Five hour',
+                  window: '5h',
+                  remaining_fraction: 0.75,
+                  reset_time: '2026-12-12T18:00:00.000Z',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    },
+  )
+})
+
 test('AGY overview marks an old account check as unknown instead of persistently eligible', async () => {
   const panel = createAgyPanelService({
     manager: accountManager({

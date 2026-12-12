@@ -10,7 +10,6 @@ import {
   RefreshCw,
   Settings2,
   Sparkles,
-  TriangleAlert,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { fmtNum } from '@/lib/format'
@@ -25,7 +24,8 @@ import {
   refreshAgyStatus,
   refreshAgyUsage,
 } from './queries'
-import type { AgyRuntimeSnapshot, AgyUsageResult } from './types'
+import type { AgyRuntimeSnapshot } from './types'
+import { AgyUsageReadout } from './usage-readout'
 
 function formatSince(value: unknown): string {
   if (!value) return '—'
@@ -48,65 +48,6 @@ function formatAge(ms: number): string {
   const hours = Math.floor(minutes / 60)
   if (hours < 24) return `${hours}h${minutes % 60}m`
   return `${Math.floor(hours / 24)}d${hours % 24}h`
-}
-
-function usageLines(usage: AgyUsageResult | null | undefined): string[] {
-  if (!usage?.usage) return []
-  const lines: string[] = []
-  const visit = (value: unknown, prefix = '') => {
-    if (lines.length >= 8) return
-    if (value == null) return
-    if (typeof value !== 'object') {
-      lines.push(`${prefix || 'value'}=${String(value)}`)
-      return
-    }
-    if (Array.isArray(value)) {
-      if (value.length && typeof value[0] !== 'object') {
-        lines.push(`${prefix || 'values'}=${value.slice(0, 4).join(', ')}`)
-      }
-      return
-    }
-    for (const [key, child] of Object.entries(
-      value as Record<string, unknown>
-    )) {
-      visit(child, prefix ? `${prefix}.${key}` : key)
-      if (lines.length >= 8) return
-    }
-  }
-  visit(usage.usage)
-  return lines
-}
-
-function UsageReadout({ usage }: { usage: AgyUsageResult | null | undefined }) {
-  const lines = usageLines(usage)
-  if (usage?.error_code) {
-    return (
-      <p className='flex items-center gap-1.5 text-xs text-destructive'>
-        <TriangleAlert className='size-3.5' />
-        额度读取失败：{usage.error_code}
-      </p>
-    )
-  }
-  if (!lines.length) {
-    return <p className='text-xs text-muted-foreground'>尚未读取额度。</p>
-  }
-  return (
-    <div className='space-y-1'>
-      <div className='flex flex-wrap gap-x-4 gap-y-1'>
-        {lines.map((line) => (
-          <span
-            key={line}
-            className='font-mono text-[11px] text-muted-foreground'
-          >
-            {line}
-          </span>
-        ))}
-      </div>
-      <p className='text-[11px] text-muted-foreground'>
-        读取于 {formatSince(usage?.checked_at)}
-      </p>
-    </div>
-  )
 }
 
 function RuntimeMetrics({ runtime }: { runtime: AgyRuntimeSnapshot | null }) {
@@ -253,7 +194,7 @@ export function AgyChannelRow({ className }: { className?: string }) {
       <div className='grid gap-3 border-t px-3.5 py-3 sm:px-4 lg:grid-cols-[minmax(0,1fr)_minmax(260px,0.9fr)]'>
         <RuntimeMetrics runtime={data?.runtime || null} />
         <div className='min-w-0 space-y-1.5'>
-          <UsageReadout usage={usage} />
+          <AgyUsageReadout usage={usage} compact />
           {data?.models?.length ? (
             <p className='truncate font-mono text-[11px] text-muted-foreground'>
               {data.models.slice(0, 3).join(' · ')}

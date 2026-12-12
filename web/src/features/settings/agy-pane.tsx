@@ -28,7 +28,8 @@ import {
   refreshAgyStatus,
   refreshAgyUsage,
 } from '@/features/agy/queries'
-import type { AgyLoginState, AgyUsageResult } from '@/features/agy/types'
+import type { AgyLoginState } from '@/features/agy/types'
+import { AgyUsageReadout } from '@/features/agy/usage-readout'
 
 type AgyRuntimeSettings = {
   process_mode: 'one-shot' | 'resident'
@@ -50,32 +51,6 @@ type AgyRuntime = {
 
 async function readRuntime(): Promise<AgyRuntime> {
   return api<AgyRuntime>('/api/panel/agy/runtime')
-}
-
-function usageLines(value: AgyUsageResult | null | undefined): string[] {
-  if (!value?.usage) return []
-  const lines: string[] = []
-  const visit = (node: unknown, prefix = '') => {
-    if (lines.length >= 8 || node == null) return
-    if (typeof node !== 'object') {
-      lines.push(`${prefix || 'value'}=${String(node)}`)
-      return
-    }
-    if (Array.isArray(node)) {
-      if (node.length && typeof node[0] !== 'object') {
-        lines.push(`${prefix || 'values'}=${node.slice(0, 4).join(', ')}`)
-      }
-      return
-    }
-    for (const [key, child] of Object.entries(
-      node as Record<string, unknown>
-    )) {
-      visit(child, prefix ? `${prefix}.${key}` : key)
-      if (lines.length >= 8) return
-    }
-  }
-  visit(value.usage)
-  return lines
 }
 
 function RuntimeCard() {
@@ -327,7 +302,6 @@ export function AgyPane() {
   const loginUrl =
     loginState?.url && /^https:\/\//i.test(loginState.url) ? loginState.url : ''
   const usage = usageRefresh.data || data?.usage_cached || null
-  const usageText = usageLines(usage)
   return (
     <div className='space-y-3'>
       {installState ? (
@@ -566,32 +540,7 @@ export function AgyPane() {
             {usageRefresh.isPending ? '读取中…' : '刷新额度'}
           </Button>
         </div>
-        {usage?.error_code ? (
-          <p className='text-xs text-destructive'>
-            额度读取失败：{usage.error_code}
-          </p>
-        ) : usageText.length ? (
-          <div className='flex flex-wrap gap-x-4 gap-y-1'>
-            {usageText.map((line) => (
-              <span
-                key={line}
-                className='font-mono text-[11px] text-muted-foreground'
-              >
-                {line}
-              </span>
-            ))}
-          </div>
-        ) : (
-          <p className='text-xs text-muted-foreground'>尚未读取额度。</p>
-        )}
-        {usage?.checked_at ? (
-          <p className='text-[11px] text-muted-foreground'>
-            读取于{' '}
-            {new Date(usage.checked_at).toLocaleString('zh-CN', {
-              hour12: false,
-            })}
-          </p>
-        ) : null}
+        <AgyUsageReadout usage={usage} />
       </section>
 
       <section className='rounded-lg border p-4'>
