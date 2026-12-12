@@ -1785,6 +1785,57 @@ test('startup cleanup never signals a reused PID with a mismatched start time', 
   assert.doesNotThrow(() => process.kill(-unrelated.pid, 0))
 })
 
+test('startup cleanup rechecks identity before escalating to SIGKILL', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agyf-sigkill-recheck-'))
+  const stubborn = spawn(
+    process.execPath,
+    ['-e', "process.on('SIGTERM', () => {}); console.log('ready'); setInterval(() => {}, 1000)"],
+    { detached: true, stdio: ['ignore', 'pipe', 'ignore'] },
+  )
+  t.after(() => {
+    if (stubborn.exitCode == null && stubborn.pid) {
+      try {
+        process.kill(-stubborn.pid, 'SIGKILL')
+      } catch {}
+    }
+    fs.rmSync(directory, { recursive: true, force: true })
+  })
+  await new Promise((resolve, reject) => {
+    stubborn.stdout.once('data', resolve)
+    stubborn.once('error', reject)
+  })
+
+  const runtimeDir = path.join(directory, 'a-999999-sigkill-recheck')
+  fs.mkdirSync(runtimeDir)
+  assert.equal(recordAgyProcessIdentity(runtimeDir, stubborn.pid), true)
+  const procStatPath = `/proc/${stubborn.pid}/stat`
+  const originalReadFileSync = fs.readFileSync
+  const originalStat = originalReadFileSync.call(fs, procStatPath, 'utf8')
+  const end = originalStat.lastIndexOf(')')
+  const fields = originalStat.slice(end + 2).split(/\s+/)
+  fields[19] = String(Number(fields[19]) + 1)
+  const reusedStat = `${originalStat.slice(0, end + 2)}${fields.join(' ')}`
+  let simulatePidReuse = false
+  // Tests in this file run sequentially; the patch remains scoped to this PID.
+  t.after(() => {
+    fs.readFileSync = originalReadFileSync
+  })
+  fs.readFileSync = function (file, ...args) {
+    if (simulatePidReuse && String(file) === procStatPath) return reusedStat
+    return originalReadFileSync.call(this, file, ...args)
+  }
+
+  const reap = reapOrphanedAgySessions(directory, { graceMs: 100 })
+  setTimeout(() => {
+    simulatePidReuse = true
+  }, 25)
+
+  const result = await reap
+  assert.deepEqual(result, { scanned: 1, killed: 0, removed: 0 })
+  assert.equal(fs.existsSync(runtimeDir), true)
+  assert.doesNotThrow(() => process.kill(-stubborn.pid, 0))
+})
+
 test('closing the session pool while a session is starting rejects with pool_closed', async (t) => {
   const originalStart = Session.prototype.start
   let release

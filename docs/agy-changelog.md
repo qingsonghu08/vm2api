@@ -10,7 +10,7 @@
 - “测试通过”只代表当次自动化覆盖，不能替代账号级真实上游验证。
 - 涉及默认值、环境变量或密钥路由的变更，要同时更新 `docs/agy-forwarder.md`。
 
-## 2026-12-12 - 官方 dev 同步与 usage 面板修复
+## 2026-12-12 - 官方 dev 同步、进程清理与 usage 面板修复
 
 ### 官方更新合并
 
@@ -33,15 +33,24 @@
 - 在捕获并确认官方 `agy usage` 的 token 语义之前，面板不再显示 token 和探测耗时。
   当前没有证据证明这些字段是账号累计用量，显示它们会把单次探测误当成累计读数。
 
+### 进程清理
+
+- forwarder 启动清理旧 `agy` 会话时，会在 `SIGTERM` 宽限期结束后、发送 `SIGKILL`
+  之前再次核对 `/proc/<pid>/stat` 的启动时间和进程组。如果 leader 已退出但进程组
+  仍存活，只会在 PID 未被其他进程复用且组号仍属于原会话时终止；身份不再匹配则跳过
+  信号并保留目录，避免宽限期内 PID 复用导致误杀无关进程。
+
 ### 本轮验证
 
 - `node --test test/unit/agy-panel.test.mjs`：9/9 通过。
-- `npm run test:agy-forwarder`：88 个测试，81 通过，7 个真实账号/真实上游测试跳过，
+- `npm run test:agy-forwarder`：89 个测试，82 通过，7 个真实账号/真实上游测试跳过，
   0 失败。
 - `web` 全量 Vitest：218 个文件、1792 个测试通过。
 - `web/node_modules/.bin/tsc -b`：通过。
-- PostgreSQL 18 的 `api-keys` 回归本轮无法执行：当前容器没有 `docker`，也没有可用的
-  本机 PG18 服务，因此 Key 通道迁移在 PG18 上的结果仍为未验证。
+- 用户态 PostgreSQL 18（`127.0.0.1:15432`）上的 `api-keys` 回归 25/25 通过；历史
+  NULL 通道只作为公开投影的兼容输入验证，不向 PG18 的 `NOT NULL DEFAULT 'crag'`
+  列写入 NULL。
+- AGY usage 组件的 Vitest：3/3 通过。
 - 官方更新中的 Rust scheduler 测试本轮未重新执行；真实 Google 上游的缓存命中和额度
   数值仍以账号实测为准，本轮没有把面板字段显示通过当成上游行为已证明。
 

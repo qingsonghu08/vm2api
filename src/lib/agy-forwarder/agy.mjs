@@ -107,6 +107,14 @@ function ownerAlive(pid) {
   }
 }
 
+function victimStillOwned(victim) {
+  const stat = readProcStat(victim.pid)
+  if (stat) return stat.startTicks === victim.identity.start_ticks && stat.pgrp === victim.identity.pgrp
+  // The leader may have exited during the grace period. If the PID is not
+  // occupied by another process, a surviving group with this id is still ours.
+  return !processExists(victim.pid) && processGroupExists(victim.pid)
+}
+
 /** Stores a PID-reuse-safe fingerprint beside the detached agy process group. */
 export function recordAgyProcessIdentity(runtimeDir, pid) {
   const stat = readProcStat(pid)
@@ -170,7 +178,7 @@ export async function reapOrphanedAgySessions(socketDir, { logger = () => {}, gr
     const stat = readProcStat(identity.pid)
     if (stat) {
       if (stat.startTicks === identity.start_ticks && stat.pgrp === identity.pgrp) {
-        if (processGroupExists(identity.pid)) victims.push({ runtimeDir, pid: identity.pid })
+        if (processGroupExists(identity.pid)) victims.push({ runtimeDir, pid: identity.pid, identity })
         else {
           fs.rmSync(runtimeDir, { recursive: true, force: true })
           removed += 1
@@ -192,7 +200,7 @@ export async function reapOrphanedAgySessions(socketDir, { logger = () => {}, gr
     }
     // No process owns the PID. While any member of group P survives, Linux
     // cannot assign P to another process, so existing members are our orphan.
-    if (processGroupExists(identity.pid)) victims.push({ runtimeDir, pid: identity.pid, leaderGone: true })
+    if (processGroupExists(identity.pid)) victims.push({ runtimeDir, pid: identity.pid, identity })
     else {
       fs.rmSync(runtimeDir, { recursive: true, force: true })
       removed += 1
@@ -212,6 +220,12 @@ export async function reapOrphanedAgySessions(socketDir, { logger = () => {}, gr
   }
   const survivors = victims.filter((victim) => processGroupExists(victim.pid))
   for (const victim of survivors) {
+    // Do not let a PID that was reused during the SIGTERM grace period turn
+    // the escalation into a signal to an unrelated process group.
+    if (!victimStillOwned(victim)) {
+      logger('orphaned agy process identity changed before SIGKILL', String(victim.pid))
+      continue
+    }
     try {
       process.kill(-victim.pid, 'SIGKILL')
     } catch (error) {
