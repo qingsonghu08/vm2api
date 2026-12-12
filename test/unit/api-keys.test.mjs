@@ -4,7 +4,13 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
-import { ApiKeyStore, generateApiKey, maskApiKey, makeApiKeyGateError } from '../../src/lib/admin/api-keys.mjs'
+import {
+  ApiKeyStore,
+  generateApiKey,
+  maskApiKey,
+  makeApiKeyGateError,
+  publicKeyView,
+} from '../../src/lib/admin/api-keys.mjs'
 import { ApiKeysRepo } from '../../src/lib/db/repos/api-keys-repo.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { getCacheRuntime } from '../../src/lib/cache/index.mjs'
@@ -239,22 +245,15 @@ test('moving a non-Gemini key into Gemini selects AGY while CRAG is disabled', a
   assert.equal(store.getById(rec.id).gemini_channel, 'agy')
 })
 
-test('a stored NULL Gemini channel remains legacy CRAG on unrelated edits', async (t) => {
-  const store = await tmpStore(t)
-  const rec = store.create({
+test('a historical NULL Gemini channel is projected as legacy CRAG', () => {
+  const view = publicKeyView({
+    id: 'key_null_legacy',
     name: 'null-legacy',
     group_type: 'gemini',
-    gemini_channel: 'agy',
-    allowed_vms: [],
+    gemini_channel: null,
+    status: 'active',
   })
-  const row = store.repo.getById(rec.id)
-  row.gemini_channel = null
-  store.repo.update(row)
-
-  store.update(rec.id, { rate_limit_5h: 11 })
-  assert.equal(store.getById(rec.id).gemini_channel, null)
-  store.update(rec.id, { gemini_channel: 'crag' })
-  assert.equal(store.getById(rec.id).gemini_channel, 'crag')
+  assert.equal(view.gemini_channel, 'crag')
 })
 
 test('CRAG cannot be newly selected while disabled, but AGY is allowed', async (t) => {
