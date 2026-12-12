@@ -137,9 +137,11 @@ export function AgyChannelRow({ className }: { className?: string }) {
                 variant={
                   install && !install.installed
                     ? 'outline'
-                    : signedIn && !account?.unavailable
-                      ? 'secondary'
-                      : 'destructive'
+                    : !account?.known
+                      ? 'outline'
+                      : signedIn && !account?.unavailable
+                        ? 'secondary'
+                        : 'destructive'
                 }
               >
                 {stateText}

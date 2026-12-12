@@ -3838,6 +3838,35 @@ server.listen(cfg.port, cfg.host, () => {
         }
       })
 
+      // The panel only reads the cached AGY account probe (it never launches the
+      // CLI itself). Warm that cache here so overview and health report the real
+      // sign-in state after a restart instead of staying "unknown" until someone
+      // opens the settings pane.
+      let probingAgyAccount = false
+      const agyProbeIntervalMs = Math.max(30_000, Number(process.env.AGY_ACCOUNT_PROBE_MS) || 300_000)
+      const probeAgyAccount = async () => {
+        if (probingAgyAccount || !agyAccountManager) return
+        probingAgyAccount = true
+        try {
+          const state = await agyAccountManager.status()
+          console.log(
+            JSON.stringify({
+              event: 'agy-account-probe',
+              signed_in: state?.signedIn === true,
+              unavailable: state?.unavailable === true,
+            }),
+          )
+        } catch (error) {
+          console.warn('[agy-account-probe] failed:', error?.message || error)
+        } finally {
+          probingAgyAccount = false
+        }
+      }
+      void probeAgyAccount()
+      const agyProbeTimer = setInterval(() => void probeAgyAccount(), agyProbeIntervalMs)
+      agyProbeTimer.unref()
+      onLeaderStop(() => clearInterval(agyProbeTimer))
+
       // Periodic Gemini account status, auth, eligibility, and quota replenishment checker.
       let checkingGeminiAccounts = false
       const checkGemini = async () => {

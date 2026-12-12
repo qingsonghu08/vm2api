@@ -14,10 +14,29 @@ const serverSrc = [
   fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../src/server.mjs'), 'utf8'),
 ].join('\n')
 
-test('signed-in buyers of every panel role can open CRAG subscriptions', () => {
-  for (const role of ['user', 'super', 'admin']) assert.equal(canViewPage(role, 'crag-subscription'), true)
-  assert.deepEqual(viewsForRole('user'), ['vm', 'keys', 'billing', 'logs', 'statistics', 'crag-subscription'])
-  assert.deepEqual(viewsForRole('super'), ['overview', 'cluster', 'logs', 'statistics', 'vm', 'crag-subscription'])
+test('CRAG subscriptions are hidden by default and visible when explicitly enabled', () => {
+  for (const role of ['user', 'super', 'admin']) {
+    assert.equal(canViewPage(role, 'crag-subscription', {}), false)
+    assert.equal(canViewPage(role, 'crag-subscription', { VM2API_CRAG_ENABLED: '1' }), true)
+  }
+  assert.deepEqual(viewsForRole('user', {}), ['vm', 'keys', 'billing', 'logs', 'statistics'])
+  assert.deepEqual(viewsForRole('super', {}), ['overview', 'cluster', 'logs', 'statistics', 'vm'])
+  assert.deepEqual(viewsForRole('user', { VM2API_CRAG_ENABLED: '1' }), [
+    'vm',
+    'keys',
+    'billing',
+    'logs',
+    'statistics',
+    'crag-subscription',
+  ])
+  assert.deepEqual(viewsForRole('super', { VM2API_CRAG_ENABLED: '1' }), [
+    'overview',
+    'cluster',
+    'logs',
+    'statistics',
+    'vm',
+    'crag-subscription',
+  ])
   assert.equal(canViewPage('admin', 'statistics'), true)
   assert.equal(canViewPage('user', 'vm'), true)
   assert.equal(canViewPage('user', 'overview'), false)
