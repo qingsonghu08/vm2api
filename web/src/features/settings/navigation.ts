@@ -24,6 +24,7 @@ export const SETTINGS_TABS = [
   ['quota', '配额'],
   ['openai', 'OpenAI'],
   ['gemini-config', 'Gemini'],
+  ['agy', 'AGY 账号'],
   ['logs', '日志保留'],
   ['protocol', '协议'],
   ['redaction', '脱敏'],
@@ -55,6 +56,7 @@ export const SETTINGS_NAV_GROUPS: {
       { id: 'quota', icon: Gauge },
       { id: 'openai', icon: Bot },
       { id: 'gemini-config', icon: Sparkles },
+      { id: 'agy', icon: Bot },
     ],
   },
   {

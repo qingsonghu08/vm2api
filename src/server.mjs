@@ -135,6 +135,15 @@ import { AccountQuota } from './lib/pool/account-quota.mjs'
 import { CodexRuntimeStore, setActiveCodexRuntimeStore } from './lib/pool/codex-runtime-store.mjs'
 import { normalizeTiers } from './lib/pool/quota-tiers.mjs'
 import { ApiKeyStore, makeApiKeyGateError } from './lib/admin/api-keys.mjs'
+import { createAgyForwarder } from './lib/agy-forwarder/server.mjs'
+import { createAgyAccountManager } from './lib/agy-forwarder/account.mjs'
+import { loadConfig as loadAgyConfig } from './lib/agy-forwarder/config.mjs'
+import {
+  AGY_RUNTIME_SETTINGS_KEY,
+  applyAgyRuntime,
+  mergeStoredAgyRuntime,
+} from './lib/agy-forwarder/runtime-settings.mjs'
+import { createAgyInstallManager, resolveManagedAgyBinary } from './lib/agy-installer/install.mjs'
 import {
   filterModelsForPoolAccess,
   keyScopeFromRequest,
@@ -143,7 +152,7 @@ import {
 } from './lib/admin/key-scope.mjs'
 import { requestedPoolIdFromHeaders } from './lib/protocol/pool-prompt-policy.mjs'
 import { ownerScopeFromRequest } from './lib/admin/resource-owner.mjs'
-import { filterModelCatalogForKey } from './lib/admin/key-models.mjs'
+import { filterModelCatalogForKey, keyAllowsModel } from './lib/admin/key-models.mjs'
 import { GroupsRepo } from './lib/db/repos/groups-repo.mjs'
 import { SchedulerPoolsRepo } from './lib/db/repos/scheduler-pools-repo.mjs'
 import { GeminiOwnersRepo } from './lib/db/repos/gemini-owners-repo.mjs'
@@ -868,6 +877,62 @@ runAtActivation('api-key-usage-flusher', () => {
   apiKeyStore.startUsageFlusher()
 })
 groupsRepo = new GroupsRepo()
+let agyAccountManager = null
+let agyForwarder = null
+let agyForwarderConfig = null
+let agyInstaller = null
+
+async function activateInstalledAgy(result) {
+  if (!result?.activate || !result.binary || !agyForwarderConfig) return
+  const next = Object.freeze({ ...agyForwarderConfig, agyBin: result.binary })
+  await agyForwarder?.replaceConfig?.(next)
+  agyAccountManager?.setConfig?.(next)
+  agyForwarderConfig = next
+}
+
+try {
+  agyForwarderConfig = loadAgyConfig(
+    {
+      ...process.env,
+      AGY_BIN: resolveManagedAgyBinary(process.env),
+      AGY_ROUTING_FILE: process.env.AGY_ROUTING_JSON ? undefined : routingConfigPath,
+      AGY_HOME: process.env.AGY_HOME || process.env.HOME || '',
+    },
+    { requireToken: false },
+  )
+  try {
+    const stored = await new SettingsRepo().getAsync(AGY_RUNTIME_SETTINGS_KEY, null)
+    const merged = mergeStoredAgyRuntime(agyForwarderConfig, stored)
+    for (const problem of merged.problems) {
+      console.warn('[agy-forwarder] stored runtime setting ignored:', problem)
+    }
+    agyForwarderConfig = merged.config
+  } catch (error) {
+    console.warn('[agy-forwarder] runtime settings load failed:', error?.message || error)
+  }
+  agyAccountManager = createAgyAccountManager({ config: agyForwarderConfig })
+  agyForwarder = createAgyForwarder({ config: agyForwarderConfig })
+} catch (error) {
+  console.warn('[agy-forwarder] disabled:', error?.message || error)
+}
+agyInstaller = createAgyInstallManager({
+  env: process.env,
+  logger: (message, detail) => console.warn(`[agy-installer] ${message}:`, detail || ''),
+  onInstalled: activateInstalledAgy,
+})
+
+async function applyAgyRuntimeSettings(settings) {
+  if (!agyForwarderConfig) throw new Error('AGY forwarder configuration is unavailable')
+  const previous = agyForwarderConfig
+  const next = applyAgyRuntime(previous, settings)
+  await new SettingsRepo().setAsync(AGY_RUNTIME_SETTINGS_KEY, settings)
+  const modeChanged = next.processMode !== previous.processMode || next.historyMode !== previous.historyMode
+  await agyForwarder?.replaceConfig?.(next, { dropSessions: modeChanged })
+  agyAccountManager?.setConfig?.(next)
+  agyForwarderConfig = next
+  return next
+}
+
 let geminiOwnersRepo = new GeminiOwnersRepo()
 const geminiOwnersProxy = {
   getOwner: (envId) => geminiOwnersRepo.getOwner(envId),
@@ -2358,6 +2423,13 @@ const handlePanel = createPanelHandler({
   geminiOwnersRepo: geminiOwnersProxy,
   geminiSlotPrefs,
   geminiScheduler,
+  agyAccountManager,
+  agyForwarder,
+  agyInstaller,
+  get agyForwarderConfig() {
+    return agyForwarderConfig
+  },
+  applyAgyRuntimeSettings,
   handleCragShop,
   handleGeminiCragShop,
   json,
@@ -2661,6 +2733,8 @@ const gracefulShutdown = createGracefulShutdown({
           }),
       },
       { name: 'account-quota', fn: () => accountQuota?.flushQuota?.() },
+      { name: 'agy-forwarder', fn: () => agyForwarder?.close?.() },
+      { name: 'agy-account', fn: () => agyAccountManager?.close?.() },
       { name: 'codex-runtime-store', fn: () => codexRuntimeStore?.close?.() },
       { name: 'api-key-usage', fn: () => apiKeyStore.close() },
       { name: 'proxy-pool', fn: () => proxyPool?.flush?.() },
@@ -2692,6 +2766,168 @@ const gracefulShutdown = createGracefulShutdown({
     })
   },
 })
+
+function isAgySelectedKey(req) {
+  return (
+    req?.apiKeyKind === 'managed' &&
+    req?.apiKeyRecord?.group_type === 'gemini' &&
+    req?.apiKeyRecord?.gemini_channel === 'agy'
+  )
+}
+
+function isAgyProviderPath(pathname) {
+  return (
+    isGeminiPublicPath(pathname) ||
+    isGeminiSharedPath(pathname) ||
+    pathname === '/v1/messages' ||
+    pathname === '/messages' ||
+    pathname === '/v1/messages/count_tokens' ||
+    pathname === '/messages/count_tokens'
+  )
+}
+
+function agySupportsPath(req, pathname) {
+  if (req.method === 'GET') {
+    return (
+      pathname === '/v1/models' ||
+      pathname === '/models' ||
+      pathname === '/v1beta/models' ||
+      /^\/v1(?:beta)?\/models\/[^/:]+$/.test(pathname)
+    )
+  }
+  return (
+    req.method === 'POST' &&
+    (pathname === '/v1/chat/completions' ||
+      pathname === '/chat/completions' ||
+      Boolean(parseGeminiGeneratePath(pathname)))
+  )
+}
+
+function agyRequestOptions(req) {
+  const record = req.apiKeyRecord
+  return {
+    authenticateRequest: async () => ({ tokenId: record.id }),
+    authorizeModel: async (model) => keyAllowsModel(record.allowed_models, model),
+    modelCatalog: {
+      list: async () => {
+        if (!agyAccountManager) return []
+        const configured = agyForwarderConfig?.models
+        let models = await agyAccountManager.listModels()
+        if (Array.isArray(configured) && configured.length) {
+          const enabled = new Set(configured)
+          models = models.filter((model) => enabled.has(model))
+        }
+        return models.filter((model) => keyAllowsModel(record.allowed_models, model))
+      },
+    },
+    onUsage: async ({ model, usage }) => {
+      if (!usage) return
+      const rateMultiplier =
+        Number(record.groupRateMultiplier) || groupsRepo?.rateMultiplier?.(record.group_id ?? 1) || 1
+      apiKeyStore.recordUsage(
+        record,
+        {
+          input_tokens: Number(usage.input) || 0,
+          output_tokens: Number(usage.output) || 0,
+          cache_read_input_tokens: Number(usage.cacheRead) || 0,
+        },
+        { model, rateMultiplier, via: 'agy' },
+      )
+    },
+  }
+}
+
+async function handleAgyForward(req, res) {
+  if (!agyForwarder) {
+    return json(res, 503, {
+      error: {
+        type: 'service_unavailable',
+        code: 'agy_forwarder_unavailable',
+        message: 'The AGY forwarder is disabled. Check AGY_BIN and server logs.',
+      },
+    })
+  }
+  const record = req.apiKeyRecord
+  const gate = await apiKeyStore.acquireAsync(record)
+  if (!gate.ok) {
+    const error = makeApiKeyGateError(gate)
+    for (const [name, value] of Object.entries(error.headers || {})) res.setHeader(name, value)
+    return json(res, error.status, error.body)
+  }
+  let pathName = ''
+  try {
+    pathName = new URL(req.url, 'http://agy.internal').pathname
+  } catch {}
+  const protocol = pathName.startsWith('/v1beta/') ? 'gemini' : 'openai'
+  let logCtx = null
+  try {
+    logCtx =
+      requestLog?.start?.(req, {
+        protocol,
+        pathName,
+        api_key_id: record.id,
+        res,
+      }) || null
+  } catch {}
+  const options = agyRequestOptions(req)
+  const forwarderOnUsage = options.onUsage
+  let usageDetail = null
+  let conversationId = null
+  let inboundBody = null
+  options.onConversation = (id) => {
+    conversationId = id
+  }
+  if (logCtx?.mode === 'debug') {
+    options.onInboundBody = (body) => {
+      inboundBody = body
+    }
+  }
+  options.onUsage = async (detail) => {
+    usageDetail = detail
+    return forwarderOnUsage(detail)
+  }
+  let failure = null
+  try {
+    return await agyForwarder.handleRequest(req, res, options)
+  } catch (error) {
+    failure = error
+    throw error
+  } finally {
+    if (logCtx) {
+      const usage = usageDetail?.usage || null
+      const publicSessionId = String(res.getHeader?.('x-vm2api-session-id') || '') || null
+      try {
+        requestLog.finish(logCtx, {
+          status: res.statusCode || (failure ? Number(failure.status) || 500 : 200),
+          api_key_id: record.id,
+          user_id: record.user_id ?? null,
+          group_id: record.group_id ?? 1,
+          rate_multiplier:
+            Number(record.groupRateMultiplier) || groupsRepo?.rateMultiplier?.(record.group_id ?? 1) || 1,
+          model: usageDetail?.model || null,
+          protocol,
+          stream: pathName.includes(':streamGenerateContent'),
+          via: 'agy',
+          session_id: conversationId || publicSessionId,
+          outbound_session_id: publicSessionId,
+          usage: usage
+            ? {
+                input_tokens: Number(usage.input) || 0,
+                output_tokens: Number(usage.output) || 0,
+                cache_read_tokens: Number(usage.cacheRead) || 0,
+                total_tokens: Number(usage.total) || 0,
+              }
+            : null,
+          error_code: failure ? failure.code || 'agy_forward_failed' : null,
+          error_message: failure ? failure.message || String(failure) : null,
+          inbound_body: inboundBody,
+          has_tools: Array.isArray(inboundBody?.tools) ? inboundBody.tools.length > 0 : null,
+        })
+      } catch {}
+    }
+    apiKeyStore.release(record)
+  }
+}
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -2860,6 +3096,7 @@ const server = http.createServer(async (req, res) => {
       (p === '/v1/models' || p === '/models' || p === '/v1beta/models' || Boolean(singleModelGet))
     ) {
       if (!(await requireAuthAsync(req, res))) return
+      if (isAgySelectedKey(req)) return await handleAgyForward(req, res)
       const modelOwnerScope = ownerScopeFromRequest(req, apiKeyStore?.users)
       const modelVms = listVms(cfg.paths.project)
       const modelApiEndpoints = apiEndpointStore.listRaw()
@@ -3083,6 +3320,22 @@ const server = http.createServer(async (req, res) => {
         getRoutingConfig: () => routingConfig,
         resyncCragLicense: (input) => cragSubscription.resyncSlotBinding(input),
       })
+    }
+
+    if (isAgyProviderPath(p)) {
+      if (!(await requireAuthAsync(req, res))) return
+      if (isAgySelectedKey(req)) {
+        if (!agySupportsPath(req, p)) {
+          return json(res, 501, {
+            error: {
+              type: 'not_implemented',
+              code: 'agy_protocol_unsupported',
+              message: `The AGY Gemini channel does not implement ${req.method} ${p}`,
+            },
+          })
+        }
+        return await handleAgyForward(req, res)
+      }
     }
 
     if (isGeminiPublicPath(p)) {

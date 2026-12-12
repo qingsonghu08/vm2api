@@ -6,6 +6,11 @@
   "main": "src/server.mjs",
   "scripts": {
     "start": "node src/server.mjs",
+    "start:agy-forwarder": "node src/lib/agy-forwarder/main.mjs",
+    "test:agy-forwarder": "node --test src/lib/agy-forwarder/test/*.test.mjs",
+    "test:agy-forwarder:real": "AGY_REAL_BIN=${AGY_REAL_BIN:-$HOME/.local/share/agy-official/1.5.28/antigravity} node --test src/lib/agy-forwarder/test/real-agy.test.mjs",
+    "test:agy-forwarder:offline": "AGY_REAL_LOGIN=1 AGY_REAL_BIN=${AGY_REAL_BIN:-$HOME/.local/share/agy-official/1.5.28/antigravity} node --test src/lib/agy-forwarder/test/offline-agy.test.mjs",
+    "test:agy-forwarder:account": "AGY_REAL_LOGIN=${AGY_REAL_LOGIN:-1} AGY_REAL_BIN=${AGY_REAL_BIN:-$HOME/.local/share/agy-official/1.5.28/antigravity} node --test src/lib/agy-forwarder/test/real-account.test.mjs",
     "test": "npm run test:unit && npm run test:go",
     "test:unit": "node scripts/run-isolated-tests.mjs test/unit .test.mjs",
     "test:ci": "node scripts/run-isolated-tests.mjs test/unit .test.mjs security key-scope panel-acl api-channel-routing scheduler-client pool-scheduler tenant-billing rate-limit-service errors-map proxy-http-scheme cache-prefix request-body-context outbound-log-envelope",

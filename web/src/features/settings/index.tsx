@@ -11,6 +11,7 @@ import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { AboutPane } from '@/features/settings/about-pane'
+import { AgyPane } from '@/features/settings/agy-pane'
 import { BackupPane } from '@/features/settings/backup-pane'
 import { GeminiConfigPane } from '@/features/settings/gemini-config-pane'
 import { GeminiInstallPane } from '@/features/settings/gemini-install-pane'
@@ -147,7 +148,11 @@ export function SettingsPage() {
     ? computeSettingsBlockedReason(draft, changedSections)
     : undefined
   const isNonRoutingTab =
-    tab === 'socks5' || tab === 'backup' || tab === 'about' || tab === 'gemini'
+    tab === 'socks5' ||
+    tab === 'backup' ||
+    tab === 'about' ||
+    tab === 'gemini' ||
+    tab === 'agy'
   const dirtyLabels = dirty ? dirtySettingsTabLabels(draft, routing.data) : []
   const saveBarSummary = dirty
     ? isNonRoutingTab ||
@@ -410,6 +415,7 @@ export function SettingsPage() {
                   saving={save.isPending}
                 />
               ) : null}
+              {tab === 'agy' ? <AgyPane /> : null}
               {tab === 'logs' ? (
                 <LogsPane
                   value={logging}

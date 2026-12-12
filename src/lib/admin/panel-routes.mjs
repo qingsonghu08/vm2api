@@ -159,7 +159,7 @@ import { VmTestScheduleError } from './vm-test-schedule.mjs'
 import { readCatalogSync, syncClaudeCatalog, syncGptCatalog, syncGeminiCatalog } from './catalog-monitor.mjs'
 import { setPriceOverride, listPriceOverrides, syncModelsDev } from './price-catalog.mjs'
 import { buildPricing } from './pricing-view.mjs'
-import { publicKeyView } from './api-keys.mjs'
+import { normalizeGeminiChannel, publicKeyView } from './api-keys.mjs'
 import {
   assertKeyResourceOwnership,
   assertVmScope,
@@ -523,6 +523,12 @@ import {
   vmStepFacts,
 } from './onboarding.mjs'
 import { applyUsageProfile } from './usage-profile.mjs'
+import {
+  AGY_RUNTIME_BOUNDS,
+  AGY_SESSION_MEMORY_HINT_MB,
+  effectiveAgyRuntime,
+  normalizeAgyRuntimePatch,
+} from '../agy-forwarder/runtime-settings.mjs'
 import {
   StatisticsRepo,
   USER_ROLE_DIMENSIONS,
@@ -1654,6 +1660,10 @@ export function createPanelHandler(ctx) {
       delete normalized.owner_id
       delete normalized.allowed_endpoints
       delete normalized.allowed_gemini_envs
+      delete normalized.gemini_channel
+    }
+    if (Object.hasOwn(normalized, 'gemini_channel')) {
+      normalized.gemini_channel = normalizeGeminiChannel(normalized.gemini_channel)
     }
     const hasRequestQuota = Object.prototype.hasOwnProperty.call(body, 'quota_requests')
     const hasLegacyQuota = Object.prototype.hasOwnProperty.call(body, 'quota')
@@ -3031,6 +3041,163 @@ export function createPanelHandler(ctx) {
           )
         }
       }
+      if (p === '/api/panel/agy/status' || p.startsWith('/api/panel/agy/')) {
+        if (panelIdentity(req).role !== 'admin') {
+          return json(res, 403, {
+            ok: false,
+            error: { code: 'forbidden', message: 'AGY account management requires an administrator' },
+          })
+        }
+        const manager = ctx.agyAccountManager || null
+        const installer = ctx.agyInstaller || null
+        try {
+          if (req.method === 'GET' && p === '/api/panel/agy/status') {
+            const force = url.searchParams.get('refresh') === '1'
+            let install = null
+            if (installer?.status) {
+              install = await installer.status({ refresh: force })
+            }
+            if (!manager) {
+              return json(res, 200, {
+                ok: true,
+                data: {
+                  signedIn: false,
+                  email: null,
+                  unavailable: true,
+                  checked_at: null,
+                  models: [],
+                  login: { active: false, url: null, started_at: null },
+                  install,
+                },
+              })
+            }
+            const status = await manager.status({ force })
+            let models = []
+            try {
+              models = status.signedIn ? await manager.listModels() : []
+            } catch {}
+            return json(res, 200, {
+              ok: true,
+              data: {
+                signedIn: status.signedIn === true,
+                email: status.email || null,
+                unavailable: status.unavailable === true,
+                checked_at: status.checked_at || null,
+                models,
+                login: manager.loginState(),
+                install,
+              },
+            })
+          }
+          if (req.method === 'GET' && p === '/api/panel/agy/runtime') {
+            const config = ctx.agyForwarderConfig || null
+            if (!config) {
+              return json(res, 503, {
+                ok: false,
+                error: { code: 'agy_unavailable', message: 'AGY 运行配置不可用' },
+              })
+            }
+            return json(
+              res,
+              200,
+              panel.ok({
+                effective: effectiveAgyRuntime(config),
+                bounds: AGY_RUNTIME_BOUNDS,
+                memory_hint_mb_per_session: AGY_SESSION_MEMORY_HINT_MB,
+              }),
+            )
+          }
+          if (req.method === 'PUT' && p === '/api/panel/agy/runtime') {
+            const config = ctx.agyForwarderConfig || null
+            if (!config || typeof ctx.applyAgyRuntimeSettings !== 'function') {
+              return json(res, 503, {
+                ok: false,
+                error: { code: 'agy_unavailable', message: 'AGY 运行配置不可用' },
+              })
+            }
+            const body = await readBody(req, 64 * 1024)
+            const { settings, problems } = normalizeAgyRuntimePatch(body, config)
+            if (!settings) {
+              return json(res, 400, {
+                ok: false,
+                error: {
+                  code: 'invalid_agy_runtime',
+                  message: problems.join('；'),
+                  problems,
+                },
+              })
+            }
+            const next = await ctx.applyAgyRuntimeSettings(settings)
+            return json(res, 200, panel.ok({ effective: effectiveAgyRuntime(next) }))
+          }
+          if (req.method === 'POST' && p === '/api/panel/agy/install') {
+            if (!installer?.startInstall) {
+              return json(res, 503, {
+                ok: false,
+                error: { code: 'agy_installer_unavailable', message: 'AGY installer is unavailable' },
+              })
+            }
+            const job = installer.startInstall()
+            return json(res, 202, { ok: true, data: { job } })
+          }
+          if (req.method === 'GET' && p === '/api/panel/agy/install') {
+            if (!installer?.status) {
+              return json(res, 503, {
+                ok: false,
+                error: { code: 'agy_installer_unavailable', message: 'AGY installer is unavailable' },
+              })
+            }
+            return json(res, 200, {
+              ok: true,
+              data: await installer.status({ refresh: url.searchParams.get('refresh') === '1' }),
+            })
+          }
+          if (!manager) {
+            return json(res, 503, {
+              ok: false,
+              error: {
+                code: 'agy_unavailable',
+                message: 'AGY is not installed or the forwarder configuration is invalid',
+              },
+            })
+          }
+          if (req.method === 'POST' && p === '/api/panel/agy/login/start') {
+            const login = await manager.startLogin()
+            return json(res, 200, { ok: true, data: { login } })
+          }
+          if (req.method === 'POST' && p === '/api/panel/agy/login/complete') {
+            const body = await readBody(req, 32 * 1024)
+            const code = body.code || body.authorization_code || body.callback_url || body.url || ''
+            const status = await manager.completeLogin(code)
+            return json(res, 200, {
+              ok: true,
+              data: { signedIn: status.signedIn === true, email: status.email || null },
+            })
+          }
+          if (req.method === 'POST' && p === '/api/panel/agy/login/cancel') {
+            return json(res, 200, { ok: true, data: { login: manager.cancelLogin() } })
+          }
+          if (req.method === 'POST' && p === '/api/panel/agy/logout') {
+            const status = await manager.logout()
+            // Resident agy processes still hold the previous account's session;
+            // drop them so the next request starts clean or fails closed.
+            await ctx.agyForwarder?.dropAllSessions?.().catch(() => {})
+            return json(res, 200, {
+              ok: true,
+              data: { signedIn: status.signedIn === true, email: status.email || null },
+            })
+          }
+          return json(res, 404, { ok: false, error: { code: 'not_found', message: 'Not found' } })
+        } catch (error) {
+          return json(res, Number.isInteger(error?.status) ? error.status : 502, {
+            ok: false,
+            error: {
+              code: error?.code || 'agy_account_error',
+              message: error?.message || 'AGY account operation failed',
+            },
+          })
+        }
+      }
       if (req.method === 'GET' && p === '/api/panel/me') {
         const me = mePayload(req)
         const version = runningVersion
@@ -3742,6 +3909,15 @@ export function createPanelHandler(ctx) {
                 poolBinding.allowed_pool_ids.length > 0),
           )
           const scope = normalizeKeyScope(scopeInput, { isApi, hasPoolBinding })
+          if (input.gemini_channel === 'agy' && scope.group_type !== 'gemini') {
+            return json(res, 400, {
+              ok: false,
+              error: {
+                code: 'invalid_gemini_channel',
+                message: 'Gemini AGY channel requires group_type=gemini',
+              },
+            })
+          }
           const pools = vmPoolsFor(apiKeyStore.db)
           const validEndpointId = validateKeyEndpoint(input.api_endpoint_id, allowsEndpoint)
           if (!isApi) {
@@ -3811,6 +3987,7 @@ export function createPanelHandler(ctx) {
             user_id: input.user_id,
             group_id: input.group_id,
             group_type: scope.group_type,
+            gemini_channel: scope.group_type === 'gemini' ? input.gemini_channel || 'crag' : 'crag',
             allowed_vms: scope.allowed_vms,
             vm_pool_id: scope.vm_pool_id,
             has_pool_binding: hasPoolBinding,
@@ -3966,6 +4143,17 @@ export function createPanelHandler(ctx) {
             isApi,
             hasPoolBinding: effectiveHasPoolBinding,
           })
+          const effectiveChannel = input.gemini_channel ?? currentRec?.gemini_channel ?? 'crag'
+          const effectiveGroupType = scope?.group_type ?? input.group_type ?? currentRec?.group_type
+          if (effectiveChannel === 'agy' && effectiveGroupType !== 'gemini') {
+            return json(res, 400, {
+              ok: false,
+              error: {
+                code: 'invalid_gemini_channel',
+                message: 'Gemini AGY channel requires group_type=gemini',
+              },
+            })
+          }
           if (scope) {
             if (ident.role !== 'admin' && currentRec?.vm_pool_id) {
               scope.vm_pool_id = currentRec.vm_pool_id

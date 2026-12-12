@@ -198,6 +198,7 @@ export function KeyLimitsDialog({
         rpm: Number(initial.rpm ?? 0),
         expires_in_days: 0,
         group_type: group,
+        gemini_channel: initial.gemini_channel === 'agy' ? 'agy' : 'crag',
         allowed_vms: group === 'all' ? [] : initial.allowed_vms || [],
         allowed_models: (initial.allowed_models || []).join(', '),
       })
@@ -788,6 +789,10 @@ export function KeyLimitsDialog({
                       setDraft((d) => ({
                         ...d,
                         group_type: group,
+                        gemini_channel:
+                          group === 'gemini'
+                            ? d.gemini_channel || 'crag'
+                            : 'crag',
                         allowed_vms:
                           isApi || group === 'all' || group === 'gemini'
                             ? []
@@ -818,11 +823,34 @@ export function KeyLimitsDialog({
                 </Field>
               ) : null}
 
+              {!isApi && draft.group_type === 'gemini' ? (
+                <Field label='Gemini 推理通道'>
+                  <Select
+                    value={draft.gemini_channel || 'crag'}
+                    onValueChange={(v) =>
+                      setDraft((d) => ({
+                        ...d,
+                        gemini_channel: v === 'agy' ? 'agy' : 'crag',
+                      }))
+                    }
+                  >
+                    <SelectTrigger aria-label='Gemini 推理通道'>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value='crag'>CRAGGemini</SelectItem>
+                      <SelectItem value='agy'>AGY 官方客户端</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </Field>
+              ) : null}
+
               {!isApi &&
                 (draft.group_type === 'gemini' ? (
                   <p className='text-xs text-muted-foreground sm:col-span-2'>
-                    仅用于 Gemini 宿主机账号，不使用 VM 或直连渠道。默认支持原生
-                    Gemini（/v1beta 与 /v1），同时兼容 OpenAI / Anthropic 协议。
+                    {draft.gemini_channel === 'agy'
+                      ? 'AGY 通道由面板登录的官方 agy 客户端执行推理，支持 Gemini 原生 generateContent、streamGenerateContent 与 OpenAI Chat Completions；工具调用经私有 MCP bridge 返回下游。'
+                      : 'CRAGGemini 通道使用 Gemini 宿主机账号，不使用 VM 或直连渠道。默认支持原生 Gemini（/v1beta 与 /v1），同时兼容 OpenAI / Anthropic 协议。'}
                   </p>
                 ) : draft.group_type === 'all' ? (
                   <p className='text-xs text-muted-foreground sm:col-span-2'>
@@ -976,6 +1004,7 @@ function blankDraft(isAdmin = false): KeyLimitsDraft {
     rpm: 0,
     expires_in_days: 30,
     group_type: 'all',
+    gemini_channel: 'crag',
     allowed_vms: [],
     allowed_models: '',
   }

@@ -34,6 +34,8 @@ export type ApiKeyItem = {
   inflight?: number
   /** all = 全局可调度。anthropic / openai 必须带 allowed_vms。 */
   group_type?: 'all' | 'anthropic' | 'openai' | 'gemini'
+  /** Gemini 推理通道。crag = CRAGGemini，agy = 官方 AGY 原生桥。 */
+  gemini_channel?: 'crag' | 'agy'
   allowed_vms?: string[]
   /** 新版统一分组池绑定字段（兼容旧 vm_pool_id / vm_pool_name）。 */
   pool_binding_mode?: 'strict_pool' | 'legacy_scope'

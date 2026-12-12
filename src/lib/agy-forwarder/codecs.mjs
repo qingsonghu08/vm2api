@@ -1,0 +1,593 @@
+import { MODEL_RE } from './config.mjs'
+import { invalid, isPlainObject, utf8Bytes } from './util.mjs'
+
+const MAX_TOOL_NAME = 64
+const TOOL_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/
+
+function bad(message, code) {
+  return invalid(message, code)
+}
+
+function asText(content, { allowImages = false } = {}) {
+  if (content == null) return ''
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) throw bad('message content must be a string or an array of parts')
+  const out = []
+  for (const part of content) {
+    if (typeof part === 'string') {
+      out.push(part)
+      continue
+    }
+    if (!isPlainObject(part)) throw bad('message part must be an object')
+    if (typeof part.text === 'string') {
+      out.push(part.text)
+      continue
+    }
+    if (allowImages && (part.type === 'input_image' || part.image_url)) continue
+    throw bad(`unsupported message part: ${String(part.type || 'unknown')}`, 'unsupported_part')
+  }
+  return out.join('')
+}
+
+function normalizeToolName(name) {
+  if (typeof name !== 'string' || !TOOL_NAME_RE.test(name)) {
+    throw bad(`tool name must match ${TOOL_NAME_RE}`, 'invalid_tool_name')
+  }
+  return name
+}
+
+function normalizeSchema(parameters) {
+  if (parameters == null) return { type: 'object', properties: {} }
+  if (!isPlainObject(parameters)) throw bad('tool parameters must be a JSON Schema object', 'invalid_tool_schema')
+  return normalizeSchemaNode(parameters)
+}
+
+function normalizeSchemaNode(value) {
+  if (Array.isArray(value)) return value.map(normalizeSchemaNode)
+  if (!isPlainObject(value)) return value
+  const out = {}
+  for (const [key, item] of Object.entries(value)) {
+    if (key === 'type') {
+      if (typeof item === 'string') out[key] = item.toLowerCase()
+      else if (Array.isArray(item))
+        out[key] = item.map((type) => (typeof type === 'string' ? type.toLowerCase() : type))
+      else out[key] = item
+      continue
+    }
+    out[key] = normalizeSchemaNode(item)
+  }
+  return out
+}
+
+function decodeArguments(raw) {
+  if (raw == null || raw === '') return {}
+  if (isPlainObject(raw)) return raw
+  if (typeof raw !== 'string') throw bad('tool arguments must be a JSON string or object', 'invalid_tool_arguments')
+  try {
+    const parsed = JSON.parse(raw)
+    if (!isPlainObject(parsed)) throw new Error('not an object')
+    return parsed
+  } catch {
+    throw bad('tool arguments are not valid JSON', 'invalid_tool_arguments')
+  }
+}
+
+const EFFORT_LEVELS = Object.freeze(['none', 'low', 'medium', 'high', 'xhigh', 'max'])
+
+/** Returns a valid effort level, null when absent, or undefined when invalid. */
+export function normalizeEffortLevel(value) {
+  const level = String(value ?? '')
+    .trim()
+    .toLowerCase()
+  if (!level) return null
+  return EFFORT_LEVELS.includes(level) ? level : undefined
+}
+
+function effortFromBudget(value) {
+  const budget = Number(value)
+  if (!Number.isFinite(budget) || budget < 0) return null
+  if (budget === 0) return 'none'
+  if (budget <= 4096) return 'low'
+  if (budget <= 16384) return 'medium'
+  return 'high'
+}
+
+function parseThinkingEffort(thinking) {
+  if (thinking == null) return null
+  if (!isPlainObject(thinking)) throw bad('thinkingConfig must be an object', 'invalid_thinking_config')
+  const levelRaw = thinking.thinkingLevel ?? thinking.thinking_level
+  if (levelRaw != null) {
+    const level = normalizeEffortLevel(levelRaw)
+    if (level === undefined) {
+      throw bad('thinkingLevel must be one of none|low|medium|high|xhigh|max', 'invalid_thinking_level')
+    }
+    return level
+  }
+  const budgetRaw = thinking.thinkingBudget ?? thinking.thinking_budget
+  if (budgetRaw != null) return effortFromBudget(budgetRaw)
+  return null
+}
+
+function openAIUnsupportedControls(body) {
+  const fields = []
+  if (body.n != null && body.n !== 1) fields.push('n')
+  if (body.presence_penalty != null && body.presence_penalty !== 0) fields.push('presence_penalty')
+  if (body.frequency_penalty != null && body.frequency_penalty !== 0) fields.push('frequency_penalty')
+  if (isPlainObject(body.logit_bias) && Object.keys(body.logit_bias).length > 0) fields.push('logit_bias')
+  if (body.logprobs === true) fields.push('logprobs')
+  if (body.top_logprobs != null && body.top_logprobs !== 0) fields.push('top_logprobs')
+  const responseFormat = body.response_format
+  const plainTextFormat = isPlainObject(responseFormat) && responseFormat.type === 'text'
+  if (responseFormat != null && !plainTextFormat) fields.push('response_format')
+  if (body.seed != null) fields.push('seed')
+  if (body.verbosity != null) fields.push('verbosity')
+  if (body.service_tier != null) fields.push('service_tier')
+  if (body.web_search_options != null) fields.push('web_search_options')
+  if (body.parallel_tool_calls === false) fields.push('parallel_tool_calls')
+  if (body.top_k != null) fields.push('top_k')
+  if (Array.isArray(body.modalities) && !(body.modalities.length === 1 && body.modalities[0] === 'text')) {
+    fields.push('modalities')
+  }
+  if (body.audio != null) fields.push('audio')
+  if (isPlainObject(body.stream_options)) {
+    for (const key of Object.keys(body.stream_options)) {
+      if (key !== 'include_usage') fields.push(`stream_options.${key}`)
+    }
+  }
+  return fields
+}
+
+/* ------------------------------------------------------------------ OpenAI */
+
+export function parseOpenAI(body, config) {
+  if (!isPlainObject(body)) throw bad('request body must be a JSON object')
+  const model = body.model ?? config.model
+  if (typeof model !== 'string' || !MODEL_RE.test(model)) throw bad('model is required', 'invalid_model')
+  if (!Array.isArray(body.messages) || body.messages.length === 0) throw bad('messages must be a non-empty array')
+
+  const system = []
+  const messages = []
+  for (const entry of body.messages) {
+    if (!isPlainObject(entry)) throw bad('each message must be an object')
+    const role = entry.role
+    if (role === 'system' || role === 'developer') {
+      system.push(asText(entry.content))
+      continue
+    }
+    if (role === 'tool' || role === 'function') {
+      if (typeof entry.tool_call_id !== 'string') throw bad('tool messages require tool_call_id')
+      messages.push({
+        role: 'tool',
+        toolCallId: entry.tool_call_id,
+        ...(typeof entry.name === 'string' && entry.name ? { name: entry.name } : {}),
+        text: asText(entry.content),
+      })
+      continue
+    }
+    if (role === 'assistant') {
+      const calls = Array.isArray(entry.tool_calls)
+        ? entry.tool_calls.map((call) => {
+            if (!isPlainObject(call) || !isPlainObject(call.function)) throw bad('assistant tool_calls are malformed')
+            return {
+              id: typeof call.id === 'string' ? call.id : '',
+              name: normalizeToolName(call.function.name),
+              arguments: decodeArguments(call.function.arguments),
+            }
+          })
+        : []
+      messages.push({ role: 'assistant', text: asText(entry.content), toolCalls: calls })
+      continue
+    }
+    if (role === 'user') {
+      messages.push({ role: 'user', text: asText(entry.content) })
+      continue
+    }
+    throw bad(`unsupported message role: ${String(role)}`, 'unsupported_role')
+  }
+
+  const declaredResults = Array.isArray(body.tool_results)
+    ? body.tool_results.map((result) => {
+        if (!isPlainObject(result)) throw bad('tool_results entries must be objects')
+        return {
+          role: 'tool',
+          toolCallId: String(result.tool_call_id ?? result.id ?? ''),
+          text: String(result.content ?? ''),
+          isError: result.is_error === true || result.isError === true,
+        }
+      })
+    : []
+  if (declaredResults.length) messages.push(...declaredResults)
+
+  return {
+    protocol: 'openai',
+    model,
+    stream: body.stream === true,
+    system: system.join('\n\n').trim(),
+    messages,
+    tools: parseOpenAITools(body.tools),
+    toolChoice: parseOpenAIToolChoice(body.tool_choice),
+    maxTokens: pickInt(body.max_completion_tokens ?? body.max_tokens, 'max tokens'),
+    temperature: pickNumber(body.temperature, 'temperature'),
+    topP: pickNumber(body.top_p, 'top_p'),
+    stop: parseStop(body.stop),
+    effort: (() => {
+      const raw = body.reasoning_effort ?? body.reasoning?.effort
+      const level = normalizeEffortLevel(raw)
+      if (level === undefined) {
+        throw bad('reasoning_effort must be one of none|low|medium|high|xhigh|max', 'invalid_effort')
+      }
+      return level
+    })(),
+    streamIncludeUsage: isPlainObject(body.stream_options) && body.stream_options.include_usage === true,
+    unsupportedControls: openAIUnsupportedControls(body),
+  }
+}
+
+function parseOpenAITools(tools) {
+  if (tools == null) return []
+  if (!Array.isArray(tools)) throw bad('tools must be an array')
+  return tools.map((tool) => {
+    if (!isPlainObject(tool) || tool.type !== 'function' || !isPlainObject(tool.function)) {
+      throw bad('only function tools are supported', 'unsupported_tool')
+    }
+    return {
+      name: normalizeToolName(tool.function.name),
+      description: String(tool.function.description || ''),
+      parameters: normalizeSchema(tool.function.parameters),
+    }
+  })
+}
+
+function parseOpenAIToolChoice(choice) {
+  if (choice == null) return 'auto'
+  if (choice === 'auto' || choice === 'none' || choice === 'required') return choice
+  if (isPlainObject(choice) && isPlainObject(choice.function)) {
+    return { name: normalizeToolName(choice.function.name) }
+  }
+  throw bad('tool_choice is malformed', 'invalid_tool_choice')
+}
+
+function parseStop(stop) {
+  if (stop == null) return []
+  if (typeof stop === 'string') return [stop]
+  if (Array.isArray(stop) && stop.every((item) => typeof item === 'string')) return stop.slice(0, 4)
+  throw bad('stop must be a string or array of strings')
+}
+
+function pickInt(value, field, { min = 1, max = 1_000_000 } = {}) {
+  if (value == null) return null
+  if (!Number.isSafeInteger(value) || value < min || value > max) throw bad(`${field} is out of range`)
+  return value
+}
+
+function pickNumber(value, field, { min = 0, max = 2 } = {}) {
+  if (value == null) return null
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+    throw bad(`${field} is out of range`)
+  }
+  return value
+}
+
+/* ------------------------------------------------------------------ Gemini */
+
+export function parseGemini(body, config, modelFromPath) {
+  if (!isPlainObject(body)) throw bad('request body must be a JSON object')
+  const model = body.model ?? modelFromPath ?? config.model
+  if (typeof model !== 'string' || !MODEL_RE.test(model)) throw bad('model is required', 'invalid_model')
+
+  const contents = body.contents ?? (Array.isArray(body.messages) ? body.messages : null)
+  if (!Array.isArray(contents) || contents.length === 0) throw bad('contents must be a non-empty array')
+
+  const system = []
+  const systemInstruction = body.systemInstruction ?? body.system_instruction
+  if (systemInstruction) {
+    const parts = isPlainObject(systemInstruction) ? systemInstruction.parts : systemInstruction
+    system.push(asText(parts))
+  }
+  if (typeof body.system === 'string' && body.system.trim()) system.push(body.system)
+
+  const messages = []
+  let callSeq = 0
+  const unresolvedCalls = []
+  for (const entry of contents) {
+    if (!isPlainObject(entry)) throw bad('each content must be an object')
+    const role = entry.role === 'model' ? 'assistant' : entry.role
+    const parts = Array.isArray(entry.parts) ? entry.parts : []
+    const texts = []
+    const toolCalls = []
+    const toolResults = []
+    for (const part of parts) {
+      if (!isPlainObject(part)) throw bad('each part must be an object')
+      if (typeof part.text === 'string') {
+        texts.push(part.text)
+        continue
+      }
+      if (isPlainObject(part.functionCall)) {
+        const call = part.functionCall
+        const normalized = {
+          id: typeof call.id === 'string' && call.id ? call.id : `call_${callSeq++}`,
+          name: normalizeToolName(call.name),
+          arguments: decodeArguments(call.args),
+          resolved: false,
+        }
+        unresolvedCalls.push(normalized)
+        toolCalls.push(normalized)
+        continue
+      }
+      if (isPlainObject(part.functionResponse)) {
+        const response = part.functionResponse
+        const name = normalizeToolName(response.name)
+        let id = typeof response.id === 'string' && response.id ? response.id : ''
+        if (!id) {
+          const match = [...unresolvedCalls].reverse().find((call) => !call.resolved && call.name === name)
+          if (match) {
+            match.resolved = true
+            id = match.id
+          } else {
+            id = `call_${callSeq++}`
+          }
+        }
+        toolResults.push({
+          id,
+          name,
+          text: JSON.stringify(response.response ?? {}),
+        })
+        continue
+      }
+      throw bad(`unsupported part: ${Object.keys(part).join(',') || 'empty'}`, 'unsupported_part')
+    }
+    if (toolResults.length) {
+      for (const result of toolResults) messages.push({ role: 'tool', ...result })
+      continue
+    }
+    if (role !== 'user' && role !== 'assistant') throw bad(`unsupported role: ${String(role)}`, 'unsupported_role')
+    messages.push({
+      role,
+      text: texts.join(''),
+      ...(toolCalls.length ? { toolCalls: toolCalls.map(({ resolved: _resolved, ...call }) => call) } : {}),
+    })
+  }
+
+  const generation = body.generationConfig ?? body.generation_config ?? {}
+  if (!isPlainObject(generation)) throw bad('generationConfig must be an object')
+  const effort = parseThinkingEffort(generation.thinkingConfig ?? generation.thinking_config)
+  return {
+    protocol: 'gemini',
+    model,
+    stream: false,
+    system: system.join('\n\n').trim(),
+    messages,
+    tools: parseGeminiTools(body.tools),
+    toolChoice: parseGeminiToolChoice(body.toolConfig ?? body.tool_config),
+    maxTokens: pickInt(generation.maxOutputTokens ?? generation.max_output_tokens, 'maxOutputTokens'),
+    temperature: pickNumber(generation.temperature, 'temperature'),
+    topP: pickNumber(generation.topP ?? generation.top_p, 'topP'),
+    stop: Array.isArray(generation.stopSequences) ? generation.stopSequences.slice(0, 4).map(String) : [],
+    effort,
+    streamIncludeUsage: false,
+    unsupportedControls: geminiUnsupportedControls(body),
+  }
+}
+
+function parseGeminiTools(tools) {
+  if (tools == null) return []
+  if (!Array.isArray(tools)) throw bad('tools must be an array')
+  const out = []
+  for (const tool of tools) {
+    if (!isPlainObject(tool)) throw bad('tool must be an object')
+    const decls = tool.functionDeclarations ?? tool.function_declarations
+    if (!Array.isArray(decls)) throw bad('only functionDeclarations are supported', 'unsupported_tool')
+    for (const decl of decls) {
+      if (!isPlainObject(decl)) throw bad('function declaration must be an object')
+      out.push({
+        name: normalizeToolName(decl.name),
+        description: String(decl.description || ''),
+        parameters: normalizeSchema(decl.parameters),
+      })
+    }
+  }
+  return out
+}
+
+function parseGeminiToolChoice(toolConfig) {
+  if (toolConfig == null) return 'auto'
+  if (!isPlainObject(toolConfig)) throw bad('toolConfig must be an object', 'invalid_tool_choice')
+  const config = toolConfig.functionCallingConfig
+  if (config == null) return 'auto'
+  if (!isPlainObject(config)) throw bad('functionCallingConfig must be an object', 'invalid_tool_choice')
+  const mode = config.mode
+  if (mode === 'NONE') return 'none'
+  if (mode === 'ANY') return 'required'
+  if (mode == null || mode === 'AUTO') return 'auto'
+  throw bad('functionCallingConfig.mode must be AUTO, ANY, or NONE', 'invalid_tool_choice')
+}
+
+function geminiUnsupportedControls(body) {
+  const fields = []
+  const generation = body.generationConfig ?? body.generation_config
+  if (isPlainObject(generation)) {
+    for (const [key, value] of Object.entries(generation)) {
+      if (
+        [
+          'maxOutputTokens',
+          'max_output_tokens',
+          'temperature',
+          'topP',
+          'top_p',
+          'stopSequences',
+          'thinkingConfig',
+          'thinking_config',
+        ].includes(key)
+      ) {
+        continue
+      }
+      if (key === 'candidateCount' && value === 1) continue
+      if (value != null) fields.push(`generationConfig.${key}`)
+    }
+  }
+  if (Array.isArray(body.safetySettings) && body.safetySettings.length > 0) fields.push('safetySettings')
+  if (Array.isArray(body.safety_settings) && body.safety_settings.length > 0) fields.push('safety_settings')
+  if (body.cachedContent != null && body.cachedContent !== '') fields.push('cachedContent')
+  if (body.cached_content != null && body.cached_content !== '') fields.push('cached_content')
+  const toolConfig = body.toolConfig ?? body.tool_config
+  if (isPlainObject(toolConfig)) {
+    const calling = toolConfig.functionCallingConfig
+    if (isPlainObject(calling)) {
+      if (Array.isArray(calling.allowedFunctionNames) && calling.allowedFunctionNames.length > 0) {
+        fields.push('toolConfig.functionCallingConfig.allowedFunctionNames')
+      }
+      for (const key of Object.keys(calling)) {
+        if (key !== 'mode' && key !== 'allowedFunctionNames') {
+          fields.push(`toolConfig.functionCallingConfig.${key}`)
+        }
+      }
+    }
+    for (const key of Object.keys(toolConfig)) {
+      if (key !== 'functionCallingConfig') fields.push(`toolConfig.${key}`)
+    }
+  }
+  return fields
+}
+
+/* ------------------------------------------------------------------ Prompt */
+
+/**
+ * Renders the conversation into the single user message agy receives.
+ *
+ * `delta` sends only the newest user text: the resident agy session already
+ * holds earlier turns, which is what a real Antigravity client looks like.
+ * `replay` sends the whole transcript, used for a freshly spawned session that
+ * has no memory yet (e.g. a stateless OpenAI client after a restart).
+ */
+export function renderPrompt(turn, { mode = 'auto', hasSession = false } = {}) {
+  const lastUser = [...turn.messages].reverse().find((message) => message.role === 'user')
+  if (!lastUser) throw bad('a user message is required', 'missing_user_message')
+
+  const useDelta = mode === 'delta' || (mode === 'auto' && hasSession)
+  if (useDelta) {
+    const text = lastUser.text.trim()
+    if (!text) throw bad('the user message is empty', 'empty_prompt')
+    return attachToolPolicy(turn, text)
+  }
+
+  const blocks = []
+  if (turn.system) blocks.push(turn.system.trim())
+  const body = []
+  for (const message of turn.messages) {
+    if (message.role === 'tool') {
+      body.push(`Tool result (${message.toolCallId || message.id || 'unknown'}): ${message.text.trim()}`)
+      continue
+    }
+    const label = message.role === 'assistant' ? 'Assistant' : 'User'
+    if (message.text.trim()) body.push(`${label}: ${message.text.trim()}`)
+    for (const call of message.toolCalls || []) {
+      body.push(`Assistant tool call (${call.id || 'unknown'}, ${call.name}): ${JSON.stringify(call.arguments ?? {})}`)
+    }
+  }
+  const rendered = `${blocks.join('\n\n')}${blocks.length && body.length ? '\n\n' : ''}${body.join('\n\n')}`.trim()
+  if (!rendered) throw bad('the prompt is empty', 'empty_prompt')
+  if (utf8Bytes(rendered) > 190_000) throw bad('prompt exceeds the agy text limit', 'prompt_too_large')
+  return attachToolPolicy(turn, rendered)
+}
+
+function attachToolPolicy(turn, text) {
+  if (turn.toolChoice === 'required') return `${text}\n\nUse one of the available tools before answering.`
+  if (isPlainObject(turn.toolChoice) && turn.toolChoice.name) {
+    return `${text}\n\nUse the tool named ${turn.toolChoice.name} before answering.`
+  }
+  return text
+}
+
+/** Tool messages that form the tail of a request are continuations of a parked MCP call. */
+export function trailingToolResults(turn) {
+  const out = []
+  for (let index = turn.messages.length - 1; index >= 0; index -= 1) {
+    const message = turn.messages[index]
+    if (message.role !== 'tool') break
+    out.unshift({
+      id: String(message.toolCallId || message.id || ''),
+      ...(typeof message.name === 'string' && message.name ? { name: message.name } : {}),
+      content: String(message.text ?? ''),
+      isError: message.isError === true,
+    })
+  }
+  return out
+}
+
+/* ---------------------------------------------------------------- Responses */
+
+export function usageFromAgy(raw) {
+  if (!isPlainObject(raw)) return null
+  const pick = (...keys) => {
+    for (const key of keys) {
+      const value = raw[key]
+      if (Number.isSafeInteger(value) && value >= 0) return value
+    }
+    return null
+  }
+  const input = pick('input_tokens', 'inputTokens', 'promptTokenCount', 'prompt_tokens')
+  const output = pick('output_tokens', 'outputTokens', 'candidatesTokenCount', 'completion_tokens')
+  const total = pick('total_tokens', 'totalTokens', 'totalTokenCount', 'total_tokens')
+  const cacheRead = pick('cache_read_tokens', 'cacheReadTokens', 'cache_read_input_tokens', 'cachedContentTokenCount')
+  const thinking = pick('thinking_tokens', 'thinkingTokens', 'thoughtsTokenCount')
+  if (input == null && output == null && total == null) return null
+  return {
+    input: input ?? 0,
+    output: output ?? 0,
+    total: total ?? (input ?? 0) + (output ?? 0),
+    cacheRead: cacheRead ?? 0,
+    thinking: thinking ?? 0,
+  }
+}
+
+export function openAIUsage(usage) {
+  if (!usage) return undefined
+  const out = {
+    prompt_tokens: usage.input,
+    completion_tokens: usage.output,
+    total_tokens: usage.total,
+  }
+  if (usage.cacheRead > 0) out.prompt_tokens_details = { cached_tokens: usage.cacheRead }
+  return out
+}
+
+export function geminiUsage(usage) {
+  if (!usage) return undefined
+  const out = {
+    promptTokenCount: usage.input,
+    candidatesTokenCount: usage.output,
+    totalTokenCount: usage.total,
+  }
+  if (usage.cacheRead > 0) out.cachedContentTokenCount = usage.cacheRead
+  if (usage.thinking > 0) out.thoughtsTokenCount = usage.thinking
+  return out
+}
+
+export function openAIToolCalls(calls) {
+  return calls.map((call, index) => ({
+    index,
+    id: call.id,
+    type: 'function',
+    function: { name: call.name, arguments: JSON.stringify(call.arguments ?? {}) },
+  }))
+}
+
+export function openAIFinishReason(status, hasToolCalls) {
+  if (hasToolCalls) return 'tool_calls'
+  if (status === 'SUCCESS') return 'stop'
+  if (status === 'CANCELED' || status === 'INTERRUPTED') return 'stop'
+  return 'stop'
+}
+
+export function geminiFinishReason(status) {
+  if (status === 'SUCCESS') return 'STOP'
+  if (status === 'CANCELED' || status === 'INTERRUPTED') return 'OTHER'
+  if (status === 'INVALID') return 'MALFORMED_FUNCTION_CALL'
+  return 'OTHER'
+}
+
+export function sseEvent(data) {
+  return `data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`
+}
+
+export { MAX_TOOL_NAME, TOOL_NAME_RE }
