@@ -34,6 +34,7 @@ const COLUMNS = [
   'category',
   'api_endpoint_id',
   'group_type',
+  'gemini_channel',
   'allowed_vms',
   'vm_pool_id',
   'allowed_models',
@@ -94,6 +95,7 @@ function toValue(rec, c) {
   if (v == null) {
     if (c === 'category') return 'oauth'
     if (c === 'group_type') return 'all'
+    if (c === 'gemini_channel') return 'crag'
     if (c === 'permission_tier') return 'platform'
     if (JSON_ARRAY_COLUMNS.has(c)) return '[]'
     return NUMERIC_DEFAULT_0.has(c) ? 0 : null

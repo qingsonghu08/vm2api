@@ -142,6 +142,15 @@ export function plainApiKey(rec) {
   return null
 }
 
+export function normalizeGeminiChannel(value, { fallback = 'crag' } = {}) {
+  if (value == null || value === '') return fallback
+  const channel = String(value).trim().toLowerCase()
+  if (channel === 'crag' || channel === 'agy') return channel
+  throw Object.assign(new Error('gemini_channel must be crag or agy'), {
+    code: 'invalid_gemini_channel',
+  })
+}
+
 export function publicKeyView(rec, { reveal = false } = {}) {
   if (!rec) return null
   const hasInlinePlain = Boolean(rec._plain_key) || Boolean(rec.key && !String(rec.key).startsWith(HASH_MARKER))
@@ -193,6 +202,7 @@ export function publicKeyView(rec, { reveal = false } = {}) {
     owner_id: keyTierPolicyFromRecord(rec).owner_id,
     allowed_endpoints: keyTierPolicyFromRecord(rec).allowed_endpoints,
     allowed_gemini_envs: keyTierPolicyFromRecord(rec).allowed_gemini_envs,
+    gemini_channel: rec.gemini_channel === 'agy' ? 'agy' : 'crag',
     ...keyScopeFromRecord(rec),
     allowed_models: parseKeyAllowedModels(rec.allowed_models),
     inflight: undefined, // filled by store.snapshot
@@ -718,6 +728,8 @@ export class ApiKeyStore {
       tokens_in: 0,
       tokens_out: 0,
       category,
+      gemini_channel:
+        input.group_type === 'gemini' ? normalizeGeminiChannel(input.gemini_channel) : 'crag',
       permission_tier: multiTier.permission_tier,
       owner_id: multiTier.owner_id,
       allowed_endpoints: JSON.stringify(multiTier.allowed_endpoints),
@@ -787,6 +799,9 @@ export class ApiKeyStore {
     if (patch.group_id != null) rec.group_id = Number(patch.group_id) || 1
     if (patch.user_id != null) rec.user_id = patch.user_id
     if (patch.rpm != null) rec.rpm = clampInt(patch.rpm, 0, 1e6, rec.rpm)
+    if (Object.hasOwn(patch, 'gemini_channel')) {
+      rec.gemini_channel = normalizeGeminiChannel(patch.gemini_channel, { fallback: rec.gemini_channel || 'crag' })
+    }
     if (patch.expires_at === null) rec.expires_at = null
     else if (patch.expires_at != null) {
       const iso = new Date(patch.expires_at).toISOString()
@@ -827,6 +842,7 @@ export class ApiKeyStore {
       },
     )
     if (scope) Object.assign(rec, storedKeyScope(scope))
+    if (rec.group_type !== 'gemini') rec.gemini_channel = 'crag'
     if (Object.hasOwn(patch, 'allowed_models')) {
       rec.allowed_models = JSON.stringify(normalizeKeyAllowedModels(patch.allowed_models))
     }

@@ -1,6 +1,7 @@
 import type { PoolBindingMode } from '@/types/panel-pools'
 
 export type KeyGroupType = 'all' | 'anthropic' | 'openai' | 'gemini'
+export type GeminiChannel = 'crag' | 'agy'
 
 export const KEY_ALLOWED_MODELS_MAX = 200
 
@@ -21,6 +22,7 @@ export type KeyLimitsDraft = {
   rpm: number
   expires_in_days: number
   group_type: KeyGroupType
+  gemini_channel?: GeminiChannel
   allowed_vms: string[]
   /** 兼容旧单池字段别名；新表单优先读写 default_pool_id。 */
   vm_pool_id?: string
@@ -175,6 +177,9 @@ export function keyLimitsPayload(
     throw new Error(`允许的模型最多 ${KEY_ALLOWED_MODELS_MAX} 个`)
   }
   body.allowed_models = allowed_models
+  if (draft.group_type === 'gemini') {
+    body.gemini_channel = draft.gemini_channel === 'agy' ? 'agy' : 'crag'
+  }
   if (mode === 'create') {
     body.name = draft.name.trim()
     const days = nonNegative(draft.expires_in_days, '有效期')

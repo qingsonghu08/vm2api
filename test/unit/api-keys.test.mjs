@@ -500,6 +500,7 @@ test('ApiKeysRepo.recordUsage and recordUsageAsync use single-statement atomic C
       note TEXT NOT NULL DEFAULT '',
       key_secret TEXT,
       group_type TEXT NOT NULL DEFAULT 'all',
+      gemini_channel TEXT NOT NULL DEFAULT 'crag',
       allowed_vms TEXT NOT NULL DEFAULT '[]',
       vm_pool_id TEXT,
       allowed_models TEXT NOT NULL DEFAULT '[]',

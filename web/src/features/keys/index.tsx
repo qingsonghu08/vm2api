@@ -547,7 +547,11 @@ function scopeText(item: ApiKeyItem): string {
       item.pool_binding_mode === 'strict_pool' ? '严格分组池' : '分组池'
     return `${modeTag} · ${label}${extra}`
   }
-  if (item.group_type === 'gemini') return 'Gemini · CRAGGemini'
+  if (item.group_type === 'gemini') {
+    return item.gemini_channel === 'agy'
+      ? 'Gemini · AGY'
+      : 'Gemini · CRAGGemini'
+  }
   const count = item.allowed_vms?.length || 0
   const unpinnedMulti =
     count === 0 &&
