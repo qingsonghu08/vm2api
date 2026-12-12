@@ -49,6 +49,192 @@ export const BRIDGE_SERVER_NAME = 'vm2api'
 const MCP_CONFIG_NAME = 'mcp_config.json'
 const ANTIGRAVITY_DIR = 'antigravity-cli'
 const MCP_DIR = 'mcp'
+const PROCESS_IDENTITY_FILE = 'agy-process.json'
+const RUNTIME_DIR_RE = /^a-(\d+)-[A-Za-z0-9_-]+$/
+
+function readBootId() {
+  try {
+    return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null
+  } catch {
+    return null
+  }
+}
+
+function readProcStat(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const end = stat.lastIndexOf(')')
+    if (end < 0) return null
+    const fields = stat
+      .slice(end + 2)
+      .trim()
+      .split(/\s+/)
+    const state = fields[0]
+    const pgrp = Number(fields[2])
+    const startTicks = Number(fields[19])
+    if (!Number.isSafeInteger(pgrp) || !Number.isSafeInteger(startTicks)) return null
+    return { state, pgrp, startTicks }
+  } catch {
+    return null
+  }
+}
+
+function processGroupExists(pid) {
+  try {
+    process.kill(-pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+function processExists(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+function ownerAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error?.code === 'EPERM'
+  }
+}
+
+/** Stores a PID-reuse-safe fingerprint beside the detached agy process group. */
+export function recordAgyProcessIdentity(runtimeDir, pid) {
+  const stat = readProcStat(pid)
+  if (!stat) return false
+  fs.writeFileSync(
+    path.join(runtimeDir, PROCESS_IDENTITY_FILE),
+    `${JSON.stringify({ pid, pgrp: stat.pgrp, start_ticks: stat.startTicks, boot_id: readBootId() })}\n`,
+    { mode: 0o600 },
+  )
+  return true
+}
+
+function readAgyProcessIdentity(runtimeDir) {
+  try {
+    const raw = fs.readFileSync(path.join(runtimeDir, PROCESS_IDENTITY_FILE), 'utf8')
+    if (raw.length > 1024) return null
+    const value = JSON.parse(raw)
+    if (!Number.isSafeInteger(value?.pid) || value.pid <= 0) return null
+    if (!Number.isSafeInteger(value?.pgrp) || value.pgrp !== value.pid) return null
+    if (!Number.isSafeInteger(value?.start_ticks) || value.start_ticks <= 0) return null
+    if (value.boot_id != null && typeof value.boot_id !== 'string') return null
+    return value
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Cleans runtime directories owned by dead forwarder processes. A live owner
+ * is never touched, so multiple VM2API instances may safely share a socket
+ * directory during handover.
+ */
+export async function reapOrphanedAgySessions(socketDir, { logger = () => {}, graceMs = 500 } = {}) {
+  let entries
+  try {
+    entries = fs.readdirSync(socketDir, { withFileTypes: true })
+  } catch (error) {
+    if (error?.code !== 'ENOENT') logger('cannot scan AGY runtime directories', error?.message)
+    return { scanned: 0, killed: 0, removed: 0 }
+  }
+
+  const victims = []
+  let scanned = 0
+  let removed = 0
+  for (const entry of entries) {
+    const match = RUNTIME_DIR_RE.exec(entry.name)
+    if (!match || !entry.isDirectory() || entry.isSymbolicLink()) continue
+    const ownerPid = Number(match[1])
+    if (!Number.isSafeInteger(ownerPid) || ownerPid === process.pid || ownerAlive(ownerPid)) continue
+    scanned += 1
+    const runtimeDir = path.join(socketDir, entry.name)
+    const identity = readAgyProcessIdentity(runtimeDir)
+    if (!identity) continue
+    const bootId = readBootId()
+    const sameBoot = !identity.boot_id || !bootId || identity.boot_id === bootId
+    if (!sameBoot) {
+      fs.rmSync(runtimeDir, { recursive: true, force: true })
+      removed += 1
+      continue
+    }
+    const stat = readProcStat(identity.pid)
+    if (stat) {
+      if (stat.startTicks === identity.start_ticks && stat.pgrp === identity.pgrp) {
+        if (processGroupExists(identity.pid)) victims.push({ runtimeDir, pid: identity.pid })
+        else {
+          fs.rmSync(runtimeDir, { recursive: true, force: true })
+          removed += 1
+        }
+      } else {
+        // The PID now belongs to another live process. Never signal a reused
+        // PID; the stale directory is safe to remove, the process is not ours.
+        fs.rmSync(runtimeDir, { recursive: true, force: true })
+        removed += 1
+      }
+      continue
+    }
+    if (processExists(identity.pid)) {
+      // The process exists but its identity could not be read (for example a
+      // permission boundary). Failing closed is safer than guessing.
+      fs.rmSync(runtimeDir, { recursive: true, force: true })
+      removed += 1
+      continue
+    }
+    // No process owns the PID. While any member of group P survives, Linux
+    // cannot assign P to another process, so existing members are our orphan.
+    if (processGroupExists(identity.pid)) victims.push({ runtimeDir, pid: identity.pid, leaderGone: true })
+    else {
+      fs.rmSync(runtimeDir, { recursive: true, force: true })
+      removed += 1
+    }
+  }
+
+  for (const victim of victims) {
+    try {
+      process.kill(-victim.pid, 'SIGTERM')
+    } catch (error) {
+      if (error?.code !== 'ESRCH') logger('cannot terminate orphaned agy process group', error?.message)
+    }
+  }
+  const deadline = Date.now() + Math.max(0, graceMs)
+  while (Date.now() < deadline && victims.some((victim) => processGroupExists(victim.pid))) {
+    await sleep(25)
+  }
+  const survivors = victims.filter((victim) => processGroupExists(victim.pid))
+  for (const victim of survivors) {
+    try {
+      process.kill(-victim.pid, 'SIGKILL')
+    } catch (error) {
+      if (error?.code !== 'ESRCH') logger('cannot kill orphaned agy process group', error?.message)
+    }
+  }
+  const killDeadline = Date.now() + 250
+  while (Date.now() < killDeadline && victims.some((victim) => processGroupExists(victim.pid))) {
+    await sleep(25)
+  }
+
+  let killed = 0
+  for (const victim of victims) {
+    if (processGroupExists(victim.pid)) {
+      logger('orphaned agy process group survived cleanup', String(victim.pid))
+      continue
+    }
+    killed += 1
+    fs.rmSync(victim.runtimeDir, { recursive: true, force: true })
+    removed += 1
+  }
+  return { scanned, killed, removed }
+}
 
 /**
  * The official agy child needs the caller's login and proxy environment, but
@@ -318,6 +504,15 @@ export class AgyProcess {
     child.once('error', onSpawnError)
     await spawned.promise
     child.off('error', onSpawnError)
+    if (child.pid) {
+      try {
+        if (!recordAgyProcessIdentity(this.runtimeDir, child.pid)) {
+          this.logger('cannot record agy process identity for orphan cleanup')
+        }
+      } catch (error) {
+        this.logger('cannot record agy process identity for orphan cleanup', error?.message)
+      }
+    }
 
     child.stdout.on('data', (chunk) => this.onStdout(chunk))
     child.stdout.once('end', () => {

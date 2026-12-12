@@ -19,6 +19,27 @@ const TOOL_SERVER_KEYS = new Set([
 ])
 const TOOL_NAME_KEYS = new Set(['tool_name', 'toolname', 'tool', 'toolid', 'name'])
 
+function cancelledError() {
+  return fail('cancelled', 'request cancelled', { status: 499 })
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) throw cancelledError()
+}
+
+function abortable(promise, signal) {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(cancelledError())
+  let onAbort
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(cancelledError())
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  return Promise.race([promise, aborted]).finally(() => {
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+  })
+}
+
 function inspectToolPayload(payload) {
   const servers = []
   const names = []
@@ -181,6 +202,7 @@ export class Session {
    * `{ type: 'result', result }` or `{ type: 'tool_calls', calls }`.
    */
   async run(turn, { onDelta, onNotice, onInit, signal, prompt }) {
+    throwIfAborted(signal)
     if (this.closed) throw fail('session_closed', 'session is closed', { status: 503 })
     this.turnInputAccepted = false
 
@@ -194,6 +216,7 @@ export class Session {
       this.sink = { onDelta, onNotice }
       this.beginSegment()
       try {
+        throwIfAborted(signal)
         this.submitResults(turn.toolResults)
         this.turnInputAccepted = true
       } catch (error) {
@@ -213,6 +236,7 @@ export class Session {
     // may still have a terminal result buffered for this turn.
     if (!this.agy) throw fail('agy_not_running', 'agy process is not running', { status: 503 })
     if (typeof prompt !== 'string' || !prompt.trim()) throw fail('empty_prompt', 'the prompt is empty', { status: 400 })
+    throwIfAborted(signal)
 
     this.sink = { onDelta, onNotice }
     this.bridge.setTools(turn.tools || [])
@@ -528,7 +552,7 @@ export class Session {
  * with 429 instead of interleaving two prompts on one agy process.
  */
 export class SessionPool {
-  constructor({ config, shimPath, logger = () => {} }) {
+  constructor({ config, shimPath, logger = () => {}, startupBarrier = Promise.resolve() }) {
     this.config = config
     this.shimPath = shimPath
     this.logger = logger
@@ -541,6 +565,9 @@ export class SessionPool {
     // survive into the next account.
     this.epoch = 0
     this.dropBarrier = Promise.resolve()
+    this.startupBarrier = Promise.resolve(startupBarrier).catch((error) => {
+      this.logger('AGY startup cleanup failed', error?.message)
+    })
     this.closed = false
     this.counters = {
       created: 0,
@@ -600,12 +627,17 @@ export class SessionPool {
     branchSensitive = false,
     continuation = false,
     waitMs = this.config.queueWaitMs,
+    signal = null,
   }) {
+    throwIfAborted(signal)
     if (this.closed) throw fail('pool_closed', 'session pool is closed', { status: 503 })
     const deadline = Date.now() + Math.max(0, waitMs)
     for (;;) {
       if (this.closed) throw fail('pool_closed', 'session pool is closed', { status: 503 })
-      await this.dropBarrier
+      await abortable(this.startupBarrier, signal)
+      throwIfAborted(signal)
+      await abortable(this.dropBarrier, signal)
+      throwIfAborted(signal)
       if (this.closed) throw fail('pool_closed', 'session pool is closed', { status: 503 })
       let session = this.sessions.get(key)
       if (session && (session.closed || session.dead || !session.agy?.alive)) {
@@ -651,15 +683,20 @@ export class SessionPool {
           throw error
         }
       }
+      throwIfAborted(signal)
       session.setStickyTtl(ttlMs)
       if (session.tryLease()) {
+        if (signal?.aborted) {
+          session.release()
+          throw cancelledError()
+        }
         if (session.turnCount > 0) this.counters.reused += 1
         return session
       }
       if (Date.now() >= deadline) {
         throw fail('session_busy', 'the conversation is busy with another request', { status: 429, retryable: true })
       }
-      await sleep(50)
+      await abortable(sleep(50), signal)
     }
   }
 

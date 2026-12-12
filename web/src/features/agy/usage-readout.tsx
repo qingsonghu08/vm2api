@@ -1,5 +1,4 @@
 import { AlertTriangle } from 'lucide-react'
-import { fmtNum } from '@/lib/format'
 import { Badge } from '@/components/ui/badge'
 import { Progress } from '@/components/ui/progress'
 import type { AgyUsageResult } from './types'
@@ -10,12 +9,6 @@ const percentFormat = new Intl.NumberFormat('zh-CN', {
   style: 'percent',
   maximumFractionDigits: 2,
 })
-
-export type AgyUsageMetric = {
-  key: 'input' | 'output' | 'thinking' | 'cacheRead' | 'cacheWrite' | 'total'
-  label: string
-  value: number
-}
 
 export type AgyUsageBucket = {
   id: string | null
@@ -33,9 +26,6 @@ export type AgyUsageGroup = {
 }
 
 export type ParsedAgyUsage = {
-  durationSeconds: number | null
-  turns: number | null
-  metrics: AgyUsageMetric[]
   groups: AgyUsageGroup[]
 }
 
@@ -94,46 +84,6 @@ export function parseAgyUsage(
   const root = asRecord(usage?.usage)
   if (!root) return null
 
-  const tokens = asRecord(root.usage)
-  const candidateMetrics: Array<{
-    key: AgyUsageMetric['key']
-    label: string
-    value: number | null
-  }> = [
-    {
-      key: 'input',
-      label: '输入 token',
-      value: finiteNumber(tokens?.input_tokens),
-    },
-    {
-      key: 'output',
-      label: '输出 token',
-      value: finiteNumber(tokens?.output_tokens),
-    },
-    {
-      key: 'thinking',
-      label: '思考 token',
-      value: finiteNumber(tokens?.thinking_tokens),
-    },
-    {
-      key: 'cacheRead',
-      label: '缓存读取 token',
-      value:
-        finiteNumber(tokens?.cache_read_tokens) ??
-        finiteNumber(tokens?.cached_tokens),
-    },
-    {
-      key: 'cacheWrite',
-      label: '缓存写入 token',
-      value: finiteNumber(tokens?.cache_creation_tokens),
-    },
-    {
-      key: 'total',
-      label: '总计 token',
-      value: finiteNumber(tokens?.total_tokens),
-    },
-  ]
-
   const command = asRecord(root.command)
   const commandData = asRecord(command?.data)
   const groups = Array.isArray(commandData?.groups)
@@ -143,11 +93,6 @@ export function parseAgyUsage(
     : []
 
   return {
-    durationSeconds: finiteNumber(root.duration_seconds),
-    turns: finiteNumber(root.num_turns),
-    metrics: candidateMetrics.filter(
-      (metric): metric is AgyUsageMetric => metric.value != null
-    ),
     groups: groups.filter((group) => group.buckets.length > 0),
   }
 }
@@ -228,31 +173,13 @@ export function AgyUsageReadout({
     return <p className='text-xs text-muted-foreground'>尚未读取额度。</p>
   }
 
-  const cacheRead = parsed.metrics.find((metric) => metric.key === 'cacheRead')
   return (
     <div className='space-y-2' aria-label='AGY 额度与用量'>
       <div className='flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground'>
-        {parsed.durationSeconds != null ? (
-          <span>耗时 {parsed.durationSeconds.toFixed(1)}s</span>
-        ) : null}
-        {parsed.turns != null ? <span>{fmtNum(parsed.turns)} 轮</span> : null}
         {usage?.checked_at ? (
           <span>读取于 {formatTime(usage.checked_at)}</span>
         ) : null}
       </div>
-
-      {parsed.metrics.length ? (
-        <dl className='grid grid-cols-2 gap-x-4 gap-y-2 text-xs sm:grid-cols-3'>
-          {parsed.metrics.map((metric) => (
-            <div key={metric.key}>
-              <dt className='text-muted-foreground'>{metric.label}</dt>
-              <dd className='mt-0.5 font-mono text-sm font-medium tabular-nums'>
-                {fmtNum(metric.value)}
-              </dd>
-            </div>
-          ))}
-        </dl>
-      ) : null}
 
       {parsed.groups.length ? (
         <div className='space-y-2'>
@@ -280,14 +207,9 @@ export function AgyUsageReadout({
         </div>
       ) : null}
 
-      {!parsed.metrics.length && !parsed.groups.length ? (
+      {!parsed.groups.length ? (
         <p className='text-xs text-muted-foreground'>
-          官方 usage 未返回可显示的 token 或额度数据。
-        </p>
-      ) : null}
-      {cacheRead ? (
-        <p className='text-[11px] text-muted-foreground'>
-          缓存读取 token 是 usage 命令的读数，不等同于每请求缓存命中率。
+          官方 usage 未返回可显示的额度数据。
         </p>
       ) : null}
     </div>

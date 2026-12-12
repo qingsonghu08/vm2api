@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
@@ -7,7 +8,7 @@ import path from 'node:path'
 import test from 'node:test'
 
 import { loadConfig } from '../config.mjs'
-import { AgyProcess, childEnvironment } from '../agy.mjs'
+import { AgyProcess, childEnvironment, reapOrphanedAgySessions, recordAgyProcessIdentity } from '../agy.mjs'
 import { McpBridge } from '../mcp.mjs'
 import { resolveSessionKey } from '../session-key.mjs'
 import { Session, SessionPool } from '../session.mjs'
@@ -1239,6 +1240,49 @@ test('client disconnect cancels the active agy turn and the key can be recreated
   assert.notEqual([...forwarder.pool.sessions.values()][0], session)
 })
 
+test('client disconnect while queued does not lease or submit another turn', async (t) => {
+  const { base, forwarder } = await createHarness(t)
+  const firstController = new AbortController()
+  const first = fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${TOKEN}`,
+      'content-type': 'application/json',
+      'x-vm2api-session-id': 'queued-abort',
+    },
+    body: JSON.stringify({ model: 'gemini-test', messages: [{ role: 'user', content: 'mode=hang' }] }),
+    signal: firstController.signal,
+  }).catch((error) => error)
+
+  const session = await waitFor(() => [...forwarder.pool.sessions.values()][0], 2_000)
+  await waitFor(() => session.leased && session.turnCount === 1, 2_000)
+
+  const queuedController = new AbortController()
+  const queued = fetch(`${base}/v1/chat/completions`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${TOKEN}`,
+      'content-type': 'application/json',
+      'x-vm2api-session-id': 'queued-abort',
+    },
+    body: JSON.stringify({ model: 'gemini-test', messages: [{ role: 'user', content: 'mode=hang' }] }),
+    signal: queuedController.signal,
+  }).catch((error) => error)
+  await new Promise((resolve) => setTimeout(resolve, 100))
+  queuedController.abort()
+  assert.ok((await queued) instanceof Error)
+  await new Promise((resolve) => setTimeout(resolve, 150))
+
+  assert.equal(session.turnCount, 1)
+  assert.equal(session.leased, true)
+  assert.equal(session.dead, false)
+  assert.equal(session.agy?.alive, true)
+
+  firstController.abort()
+  assert.ok((await first) instanceof Error)
+  await waitFor(() => session.dead && session.closed, 3_000)
+})
+
 test('a destroyed response still cancels the active agy turn', async (t) => {
   const { base, forwarder } = await createHarness(t)
   const url = new URL(base)
@@ -1648,6 +1692,97 @@ test('agy child environment keeps login and proxy settings but drops gateway sec
   ]) {
     assert.equal(Object.hasOwn(env, key), false, `${key} must not reach the agy child`)
   }
+})
+
+test('startup cleanup reaps dead-owner agy groups without touching a live owner', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agyf-orphan-'))
+  const children = []
+  t.after(() => {
+    for (const child of children) {
+      if (child.exitCode == null && child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL')
+        } catch {}
+      }
+    }
+    fs.rmSync(directory, { recursive: true, force: true })
+  })
+
+  const exitedOwner = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' })
+  const ownerPid = exitedOwner.pid
+  await new Promise((resolve, reject) => {
+    exitedOwner.once('exit', resolve)
+    exitedOwner.once('error', reject)
+  })
+
+  const orphan = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    detached: true,
+    stdio: 'ignore',
+  })
+  children.push(orphan)
+  await new Promise((resolve, reject) => {
+    orphan.once('spawn', resolve)
+    orphan.once('error', reject)
+  })
+  const orphanDir = path.join(directory, `a-${ownerPid}-orphan`)
+  fs.mkdirSync(orphanDir)
+  assert.equal(recordAgyProcessIdentity(orphanDir, orphan.pid), true)
+
+  const live = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    detached: true,
+    stdio: 'ignore',
+  })
+  children.push(live)
+  await new Promise((resolve, reject) => {
+    live.once('spawn', resolve)
+    live.once('error', reject)
+  })
+  const liveDir = path.join(directory, `a-${process.pid}-live`)
+  fs.mkdirSync(liveDir)
+  assert.equal(recordAgyProcessIdentity(liveDir, live.pid), true)
+
+  const result = await reapOrphanedAgySessions(directory, { graceMs: 100 })
+  assert.deepEqual(result, { scanned: 1, killed: 1, removed: 1 })
+  assert.equal(fs.existsSync(orphanDir), false)
+  assert.throws(
+    () => process.kill(-orphan.pid, 0),
+    (error) => error.code === 'ESRCH',
+  )
+  assert.equal(fs.existsSync(liveDir), true)
+  assert.doesNotThrow(() => process.kill(-live.pid, 0))
+})
+
+test('startup cleanup never signals a reused PID with a mismatched start time', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agyf-pid-reuse-'))
+  const unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+    detached: true,
+    stdio: 'ignore',
+  })
+  t.after(() => {
+    if (unrelated.exitCode == null && unrelated.pid) {
+      try {
+        process.kill(-unrelated.pid, 'SIGKILL')
+      } catch {}
+    }
+    fs.rmSync(directory, { recursive: true, force: true })
+  })
+  await new Promise((resolve, reject) => {
+    unrelated.once('spawn', resolve)
+    unrelated.once('error', reject)
+  })
+
+  const runtimeDir = path.join(directory, 'a-999999-pid-reuse')
+  fs.mkdirSync(runtimeDir)
+  assert.equal(recordAgyProcessIdentity(runtimeDir, unrelated.pid), true)
+  const identityFile = path.join(runtimeDir, 'agy-process.json')
+  const identity = JSON.parse(fs.readFileSync(identityFile, 'utf8'))
+  identity.start_ticks += 1
+  fs.writeFileSync(identityFile, `${JSON.stringify(identity)}\n`)
+
+  const result = await reapOrphanedAgySessions(directory, { graceMs: 100 })
+  assert.deepEqual(result, { scanned: 1, killed: 0, removed: 1 })
+  assert.equal(fs.existsSync(runtimeDir), false)
+  assert.doesNotThrow(() => process.kill(-unrelated.pid, 0))
 })
 
 test('closing the session pool while a session is starting rejects with pool_closed', async (t) => {

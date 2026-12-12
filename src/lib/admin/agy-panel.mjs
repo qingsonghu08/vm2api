@@ -2,7 +2,9 @@ const DEFAULT_USAGE_MAX_AGE_MS = 60_000
 const DEFAULT_ACCOUNT_STALE_MS = 10 * 60_000
 const MAX_USAGE_DEPTH = 7
 const MAX_USAGE_ITEMS = 80
-const ENUM_LABEL_KEYS = new Set(['name', 'plan', 'status', 'tier'])
+const ENUM_LABEL_KEYS = new Set(['id', 'name', 'plan', 'status', 'tier'])
+const UUID_RE = /(?:^|[^0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?=$|[^0-9a-f])/i
+const LONG_HEX_RE = /(?:^|[^0-9a-f])[0-9a-f]{16,}(?=$|[^0-9a-f])/i
 
 const SAFE_USAGE_KEYS = new Set([
   'available',
@@ -81,15 +83,19 @@ function digitHeavy(value) {
   return letters === 0 || digits > letters * 2
 }
 
+function looksOpaqueIdentifier(value) {
+  return UUID_RE.test(value) || LONG_HEX_RE.test(value)
+}
+
 function safeLabel(value) {
   if (typeof value !== 'string' || value.length > 128 || value.includes('@')) return false
-  if (value.includes('/') || value.includes('\\') || digitHeavy(value)) return false
+  if (value.includes('/') || value.includes('\\') || digitHeavy(value) || looksOpaqueIdentifier(value)) return false
   return /^[A-Za-z0-9._: ()-]+$/.test(value)
 }
 
 function safeEnumLabel(value) {
   if (typeof value !== 'string' || value.length > 64 || value.includes('@')) return false
-  if (value.includes('/') || value.includes('\\') || digitHeavy(value)) return false
+  if (value.includes('/') || value.includes('\\') || digitHeavy(value) || looksOpaqueIdentifier(value)) return false
   return /^[A-Za-z][A-Za-z0-9 ._-]*$/.test(value)
 }
 

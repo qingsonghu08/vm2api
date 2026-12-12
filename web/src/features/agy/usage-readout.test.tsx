@@ -43,17 +43,8 @@ const usage: AgyUsageResult = {
   },
 }
 
-test('parses token usage and quota buckets from the official usage shape', () => {
+test('parses quota buckets without treating a usage probe as account totals', () => {
   expect(parseAgyUsage(usage)).toEqual({
-    durationSeconds: 12.5,
-    turns: 2,
-    metrics: [
-      { key: 'input', label: '输入 token', value: 1000 },
-      { key: 'output', label: '输出 token', value: 80 },
-      { key: 'thinking', label: '思考 token', value: 20 },
-      { key: 'cacheRead', label: '缓存读取 token', value: 600 },
-      { key: 'total', label: '总计 token', value: 1100 },
-    ],
     groups: [
       {
         name: 'Gemini Models',
@@ -73,22 +64,17 @@ test('parses token usage and quota buckets from the official usage shape', () =>
   })
 })
 
-test('renders cache reads and quota buckets without presenting them as hit rate', () => {
+test('renders quota buckets and omits unverified probe token totals', () => {
   const html = renderToStaticMarkup(<AgyUsageReadout usage={usage} />)
-  expect(html).toContain('输入 token')
-  expect(html).toContain('1.0K')
-  expect(html).toContain('输出 token')
-  expect(html).toContain('思考 token')
-  expect(html).toContain('缓存读取 token')
-  expect(html).toContain('600')
-  expect(html).toContain('总计 token')
-  expect(html).toContain('1.1K')
+  expect(html).not.toContain('输入 token')
+  expect(html).not.toContain('缓存读取 token')
+  expect(html).not.toContain('总计 token')
   expect(html).toContain('Gemini Models')
   expect(html).toContain('Weekly Limit Remaining')
   expect(html).toContain('weekly')
   expect(html).toContain('剩余')
   expect(html).toContain('重置')
-  expect(html).toContain('不等同于每请求缓存命中率')
+  expect(html).toContain('读取于')
 })
 
 test('keeps error codes and empty usage states explicit', () => {
@@ -112,5 +98,5 @@ test('keeps error codes and empty usage states explicit', () => {
       }}
     />
   )
-  expect(empty).toContain('未返回可显示的 token 或额度数据')
+  expect(empty).toContain('未返回可显示的额度数据')
 })

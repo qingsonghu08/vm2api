@@ -18,6 +18,7 @@ import {
   usageFromAgy,
 } from './codecs.mjs'
 import { SessionPool } from './session.mjs'
+import { reapOrphanedAgySessions } from './agy.mjs'
 import {
   assistantBranchFingerprint,
   assistantItemFromParts,
@@ -349,7 +350,8 @@ export function createAgyForwarder({
   onUsage = null,
 }) {
   let config = initialConfig
-  const pool = new SessionPool({ config, shimPath, logger })
+  const startupBarrier = reapOrphanedAgySessions(config.socketDir, { logger })
+  const pool = new SessionPool({ config, shimPath, logger, startupBarrier })
 
   function catalogFor(requestOptions) {
     return requestOptions?.modelCatalog || modelCatalog
@@ -419,6 +421,7 @@ export function createAgyForwarder({
       userTurns: turns,
       branchSensitive,
       continuation: toolResults.length > 0,
+      signal,
     })
     let released = false
     const release = () => {

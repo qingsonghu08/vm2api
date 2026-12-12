@@ -267,6 +267,59 @@ test('AGY usage projection keeps cache metrics and quota buckets without CLI dia
   )
 })
 
+test('AGY usage projection rejects UUID-shaped bucket ids but keeps stable enums', () => {
+  assert.deepEqual(
+    pickAgyUsageFields({
+      groups: [
+        {
+          name: 'Gemini',
+          buckets: [
+            {
+              id: '123e4567-e89b-42d3-a456-426614174000',
+              name: 'Conversation quota',
+              remaining_fraction: 0.5,
+            },
+            {
+              id: '123e4567-e89b-92d3-a456-426614174000',
+              name: 'Future UUID quota',
+              remaining_fraction: 0.4,
+            },
+            {
+              id: 'five_hour',
+              name: 'Five hour',
+              remaining_fraction: 0.75,
+            },
+            {
+              id: '0123456789abcdef0123456789abcdef',
+              name: 'Opaque quota',
+              remaining_fraction: 0.25,
+            },
+            {
+              id: 'bucket_0123456789abcdef0123456789abcdef',
+              name: 'Prefixed opaque quota',
+              remaining_fraction: 0.2,
+            },
+          ],
+        },
+      ],
+    }),
+    {
+      groups: [
+        {
+          name: 'Gemini',
+          buckets: [
+            { name: 'Conversation quota', remaining_fraction: 0.5 },
+            { name: 'Future UUID quota', remaining_fraction: 0.4 },
+            { id: 'five_hour', name: 'Five hour', remaining_fraction: 0.75 },
+            { name: 'Opaque quota', remaining_fraction: 0.25 },
+            { name: 'Prefixed opaque quota', remaining_fraction: 0.2 },
+          ],
+        },
+      ],
+    },
+  )
+})
+
 test('AGY overview marks an old account check as unknown instead of persistently eligible', async () => {
   const panel = createAgyPanelService({
     manager: accountManager({
