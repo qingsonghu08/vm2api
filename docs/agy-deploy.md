@@ -83,8 +83,8 @@ services:
 AGY_HOME=/opt/vm2api/agy-home
 AGY_PROCESS_MODE=resident
 AGY_SESSION_TTL_MS=3600000
-AGY_MAX_SESSIONS=8
-AGY_MAX_SESSIONS_PER_KEY=8
+AGY_MAX_SESSIONS=24
+AGY_MAX_SESSIONS_PER_KEY=24
 ```
 
 说明：
@@ -92,7 +92,8 @@ AGY_MAX_SESSIONS_PER_KEY=8
 - `AGY_PROCESS_MODE=resident` 会按逻辑会话复用常驻 `agy` 进程，适合连续对话和缓存
   局部性。`one-shot` 每轮结束就退役进程，下一轮会重放对话历史。
 - `AGY_SESSION_TTL_MS` 的默认值是 1 小时，但最终 TTL 取它与面板 sticky TTL 的较小值。
-- `AGY_MAX_SESSIONS` 和 `AGY_MAX_SESSIONS_PER_KEY` 控制进程池上限，不能无限增长。
+- `AGY_MAX_SESSIONS` 和 `AGY_MAX_SESSIONS_PER_KEY` 默认都是 24，控制进程池上限；
+  单进程常驻约 240 MB RSS，24 个约 5.8 GB，按宿主机内存调整。
 - AGY 安装和登录必须落在持久化卷里。没有挂载 `AGY_HOME` 时，容器重建会丢失登录态
   和已安装版本。
 - 容器内不要覆盖现有的 `src/config/routing.json`。该文件会从宿主机挂载，并参与

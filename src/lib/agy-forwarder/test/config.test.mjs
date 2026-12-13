@@ -47,6 +47,12 @@ test('configuration requires a strong token and allows no inference bypass argum
   assert.equal(loadConfig(baseEnv({ AGY_ROUTING_JSON: '{}', AGY_ROUTING_FILE: '/does/not/exist' })).routingFile, null)
 })
 
+test('resident pool defaults to 32 sessions total and per key', () => {
+  const config = loadConfig(baseEnv())
+  assert.equal(config.maxSessions, 24)
+  assert.equal(config.maxSessionsPerKey, 24)
+})
+
 test('settings own native permissions and reject mcpServers', () => {
   const operator = JSON.stringify({
     permissions: { allow: ['read_file(*)', 'command(*)'], deny: ['read_url(*)'] },
