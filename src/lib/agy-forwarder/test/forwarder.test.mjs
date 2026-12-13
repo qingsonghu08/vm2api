@@ -353,6 +353,48 @@ test('a base model name falls back to the single configured effort tier', async 
   assert.equal(json.modelVersion, 'gemini-test-low')
 })
 
+test('a base Gemini model plus thinkingLevel selects the matching tier', async (t) => {
+  const { base } = await createHarness(t, {
+    AGY_MODELS: 'gemini-test-low,gemini-test-medium,gemini-test-high',
+  })
+  const response = await postJson(base, '/v1beta/models/gemini-test:generateContent', {
+    contents: [{ role: 'user', parts: [{ text: 'hello mode=text' }] }],
+    generationConfig: { thinkingConfig: { thinkingLevel: 'high' } },
+  })
+  assert.equal(response.status, 200)
+  const json = await response.json()
+  assert.equal(json.modelVersion, 'gemini-test-high')
+})
+
+test('a base OpenAI model plus reasoning_effort selects the matching tier', async (t) => {
+  const { base } = await createHarness(t, {
+    AGY_MODELS: 'gemini-test-low,gemini-test-medium,gemini-test-high',
+  })
+  const response = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-test',
+    reasoning_effort: 'low',
+    messages: [{ role: 'user', content: 'hello mode=text' }],
+  })
+  assert.equal(response.status, 200)
+  const json = await response.json()
+  assert.equal(json.model, 'gemini-test-low')
+})
+
+test('a base model resolves from the runtime catalog when no model allow-list is configured', async (t) => {
+  const { base } = await createHarness(
+    t,
+    { AGY_MODELS: '' },
+    { modelCatalog: { list: async () => ['gemini-test-low', 'gemini-test-medium', 'gemini-test-high'] } },
+  )
+  const response = await postJson(base, '/v1beta/models/gemini-test:generateContent', {
+    contents: [{ role: 'user', parts: [{ text: 'hello mode=text' }] }],
+    generationConfig: { thinkingConfig: { thinkingLevel: 'medium' } },
+  })
+  assert.equal(response.status, 200)
+  const json = await response.json()
+  assert.equal(json.modelVersion, 'gemini-test-medium')
+})
+
 test('stateless clients keep one session as conversation history grows', async (t) => {
   const { base } = await createHarness(t)
   const first = await (

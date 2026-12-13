@@ -3,6 +3,21 @@ import { invalid, isPlainObject, utf8Bytes } from './util.mjs'
 
 const MAX_TOOL_NAME = 64
 const TOOL_NAME_RE = /^[A-Za-z0-9_.-]{1,64}$/
+const GEMINI_BUILTIN_TOOL_KEYS = new Set([
+  'googleSearch',
+  'google_search',
+  'googleSearchRetrieval',
+  'google_search_retrieval',
+  'codeExecution',
+  'code_execution',
+  'urlContext',
+  'url_context',
+  'enterpriseWebSearch',
+  'enterprise_web_search',
+  'googleMaps',
+  'google_maps',
+  'retrieval',
+])
 
 function bad(message, code) {
   return invalid(message, code)
@@ -351,13 +366,15 @@ export function parseGemini(body, config, modelFromPath) {
   const generation = body.generationConfig ?? body.generation_config ?? {}
   if (!isPlainObject(generation)) throw bad('generationConfig must be an object')
   const effort = parseThinkingEffort(generation.thinkingConfig ?? generation.thinking_config)
+  const parsedTools = parseGeminiTools(body.tools)
   return {
     protocol: 'gemini',
     model,
     stream: false,
     system: system.join('\n\n').trim(),
     messages,
-    tools: parseGeminiTools(body.tools),
+    tools: parsedTools.tools,
+    toolWarnings: parsedTools.warnings,
     toolChoice: parseGeminiToolChoice(body.toolConfig ?? body.tool_config),
     maxTokens: pickInt(generation.maxOutputTokens ?? generation.max_output_tokens, 'maxOutputTokens'),
     temperature: pickNumber(generation.temperature, 'temperature'),
@@ -370,12 +387,24 @@ export function parseGemini(body, config, modelFromPath) {
 }
 
 function parseGeminiTools(tools) {
-  if (tools == null) return []
+  if (tools == null) return { tools: [], warnings: [] }
   if (!Array.isArray(tools)) throw bad('tools must be an array')
   const out = []
+  const warnings = []
   for (const tool of tools) {
     if (!isPlainObject(tool)) throw bad('tool must be an object')
     const decls = tool.functionDeclarations ?? tool.function_declarations
+    const builtins = Object.keys(tool).filter((key) => GEMINI_BUILTIN_TOOL_KEYS.has(key))
+    if (builtins.length > 0) {
+      warnings.push(
+        `dropped built-in Gemini tool${builtins.length > 1 ? 's' : ''} ${builtins.join(', ')}; ` +
+          'agy native tools are disabled and v1internal rejects mixing them with functionDeclarations',
+      )
+    }
+    if (decls == null) {
+      if (builtins.length > 0) continue
+      throw bad('only functionDeclarations are supported', 'unsupported_tool')
+    }
     if (!Array.isArray(decls)) throw bad('only functionDeclarations are supported', 'unsupported_tool')
     for (const decl of decls) {
       if (!isPlainObject(decl)) throw bad('function declaration must be an object')
@@ -386,7 +415,7 @@ function parseGeminiTools(tools) {
       })
     }
   }
-  return out
+  return { tools: out, warnings }
 }
 
 function parseGeminiToolChoice(toolConfig) {

@@ -15,6 +15,7 @@ import {
   renderPrompt,
   sseEvent,
   trailingToolResults,
+  normalizeEffortLevel,
 } from './codecs.mjs'
 import { SessionPool } from './session.mjs'
 import { reapOrphanedAgySessions } from './agy.mjs'
@@ -194,17 +195,54 @@ function configuredModels(config) {
 
 const EFFORT_SUFFIXES = Object.freeze(['-low', '-medium', '-high', '-xhigh', '-max', '-none'])
 
+function modelBase(name) {
+  if (typeof name !== 'string') return name
+  for (const suffix of EFFORT_SUFFIXES) {
+    if (name.endsWith(suffix)) return name.slice(0, -suffix.length)
+  }
+  return name
+}
+
+function requestEffort(protocol, body) {
+  let raw = null
+  if (protocol === 'gemini') {
+    const generation = body?.generationConfig ?? body?.generation_config
+    const thinking = generation?.thinkingConfig ?? generation?.thinking_config
+    raw = thinking?.thinkingLevel ?? thinking?.thinking_level ?? null
+  } else {
+    const reasoning = body?.reasoning
+    raw = body?.reasoning_effort ?? (reasoning && typeof reasoning === 'object' ? reasoning.effort : null) ?? null
+  }
+  const level = normalizeEffortLevel(raw)
+  return typeof level === 'string' ? level : null
+}
+
 /**
  * Clients that split a tiered slug into base model + effort send only the base
- * name. Resolve it back to the single configured tier when that is unambiguous,
- * so `gemini-4-hydrogen` routes to `gemini-4-hydrogen-low` when only that tier
- * is enabled.
+ * name and carry the tier in `thinkingLevel` / `reasoning_effort`. Resolve it
+ * back to the matching configured tier, e.g. `gemini-4-hydrogen` + `high`
+ * routes to `gemini-4-hydrogen-high`.
  */
-function resolveModelAlias(config, requested) {
-  const configured = configuredModels(config)
+function resolveModelAlias(config, requested, effort = null, models = null) {
+  const configured = Array.isArray(models) && models.length ? models : configuredModels(config)
   if (configured.includes(requested)) return requested
+
   const matches = configured.filter((model) => EFFORT_SUFFIXES.some((suffix) => model === `${requested}${suffix}`))
-  return matches.length === 1 ? matches[0] : requested
+  if (!matches.length) return requested
+
+  if (effort) {
+    const exact = `${requested}-${effort}`
+    if (configured.includes(exact)) return exact
+  }
+  if (matches.length === 1) return matches[0]
+
+  // Without an explicit tier, medium is the documented default for tiered
+  // Gemini models. Fall back through the cheaper/lower tiers when it is absent.
+  for (const suffix of ['-medium', '-low', '-high', '-xhigh', '-max', '-none']) {
+    const candidate = `${requested}${suffix}`
+    if (configured.includes(candidate)) return candidate
+  }
+  return requested
 }
 
 function assertModel(config, model) {
@@ -260,11 +298,19 @@ function normalizedModelValue(value) {
   return value.startsWith('models/') ? value.slice('models/'.length) : value
 }
 
-function applyGeminiPathModel(body, model) {
+function applyGeminiPathModel(body, model, requested = null) {
   if (body && typeof body === 'object' && !Array.isArray(body)) {
     const current = normalizedModelValue(body.model)
-    if (current != null && current !== model) {
-      throw fail('model_mismatch', 'body.model does not match the model path', { status: 400 })
+    if (current != null && current !== model && current !== requested) {
+      // AGY clients keep their default tier in body.model (e.g. `-low`) while
+      // the real tier arrives separately as thinkingLevel. Accept the request
+      // as long as it targets the same base model; the resolved tier wins.
+      const sameBase =
+        modelBase(current) === modelBase(model) ||
+        (typeof requested === 'string' && modelBase(current) === modelBase(requested))
+      if (!sameBase) {
+        throw fail('model_mismatch', 'body.model does not match the model path', { status: 400 })
+      }
     }
     return { ...body, model }
   }
@@ -300,13 +346,14 @@ function publicSessionHeaders(sessionId, requestId) {
   }
 }
 
-function parseTurn({ body, config, model, protocol }) {
+function parseTurn({ body, config, model, protocol, logger }) {
   const turn = protocol === 'gemini' ? parseGemini(body, config, model) : parseOpenAI(body, config)
   assertModel(config, turn.model)
   if (turn.model !== model) {
     throw fail('model_mismatch', 'request model does not match the selected route', { status: 400 })
   }
   if (config.generationControls === 'reject') assertNoUnbridgedGeneration(turn)
+  for (const warning of turn.toolWarnings || []) logger?.('agy tool policy', warning)
   return turn
 }
 
@@ -395,6 +442,16 @@ export function createAgyForwarder({
     if (!models.includes(model)) {
       throw fail('model_not_found', `model ${model} is not enabled on this gateway`, { status: 404 })
     }
+  }
+
+  async function resolveRequestedModel(requested, effort, requestOptions = {}) {
+    const configured = configuredModels(config)
+    if (configured.length) return resolveModelAlias(config, requested, effort, configured)
+    let models = []
+    try {
+      models = await availableModels(requestOptions)
+    } catch {}
+    return resolveModelAlias(config, requested, effort, models)
   }
 
   async function recordUsage(detail, requestOptions = {}) {
@@ -535,13 +592,14 @@ export function createAgyForwarder({
     notifyInboundBody(requestOptions, body)
     const stream = body?.stream === true
     const requested = typeof body?.model === 'string' ? body.model : config.model
-    const model = resolveModelAlias(config, requested)
+    const model = await resolveRequestedModel(requested, requestEffort('openai', body), requestOptions)
     await assertAvailableModel(model, requestOptions)
     const turn = parseTurn({
       body: requested === model ? body : { ...body, model },
       config,
       model,
       protocol: 'openai',
+      logger,
     })
     const sessionKey = resolveSessionKey({
       config,
@@ -697,14 +755,16 @@ export function createAgyForwarder({
   async function handleGemini(req, res, auth, match, url, requestOptions) {
     const requestId = randomId('response')
     const controller = requestAbort(req, res)
-    const model = resolveModelAlias(config, decodeModelSegment(match[2]))
     const operation = match[3]
     const stream = operation === 'streamGenerateContent'
     const geminiSse = url.searchParams.get('alt') === 'sse'
+    const requested = decodeModelSegment(match[2])
+    const rawBody = await readJson(req, config.maxRequestBytes)
+    notifyInboundBody(requestOptions, rawBody)
+    const model = await resolveRequestedModel(requested, requestEffort('gemini', rawBody), requestOptions)
     await assertAvailableModel(model, requestOptions)
-    const body = applyGeminiPathModel(await readJson(req, config.maxRequestBytes), model)
-    notifyInboundBody(requestOptions, body)
-    const turn = parseTurn({ body, config, model, protocol: 'gemini' })
+    const body = applyGeminiPathModel(rawBody, model, requested)
+    const turn = parseTurn({ body, config, model, protocol: 'gemini', logger })
     const sessionKey = resolveSessionKey({
       config,
       body,
@@ -842,7 +902,7 @@ export function createAgyForwarder({
       }
       const modelGet = GEMINI_MODEL_RE.exec(url.pathname)
       if (req.method === 'GET' && modelGet) {
-        const model = resolveModelAlias(config, decodeModelSegment(modelGet[2]))
+        const model = await resolveRequestedModel(decodeModelSegment(modelGet[2]), null, requestOptions)
         await assertAvailableModel(model, requestOptions)
         return sendJson(res, 200, googleModelEntry(model))
       }

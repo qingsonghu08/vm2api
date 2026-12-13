@@ -49,6 +49,50 @@ test('Gemini function schemas become JSON Schema that an MCP client can validate
   })
 })
 
+test('built-in Gemini tools are dropped instead of failing the whole request', () => {
+  const mixed = parseGemini(
+    {
+      contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+      tools: [
+        { functionDeclarations: [{ name: 'lookup', parameters: { type: 'object' } }] },
+        { google_search: {} },
+      ],
+    },
+    config,
+    'gemini-test',
+  )
+  assert.deepEqual(
+    mixed.tools.map((tool) => tool.name),
+    ['lookup'],
+  )
+  assert.equal(mixed.toolWarnings.length, 1)
+  assert.match(mixed.toolWarnings[0], /google_search/)
+
+  const builtinOnly = parseGemini(
+    {
+      contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+      tools: [{ googleSearch: {} }, { urlContext: {} }],
+    },
+    config,
+    'gemini-test',
+  )
+  assert.deepEqual(builtinOnly.tools, [])
+  assert.equal(builtinOnly.toolWarnings.length, 2)
+
+  assert.throws(
+    () =>
+      parseGemini(
+        {
+          contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+          tools: [{ unknown_tool: {} }],
+        },
+        config,
+        'gemini-test',
+      ),
+    /only functionDeclarations/,
+  )
+})
+
 test('prompt rendering replays full history for cold sessions and only the new text for resident turns', () => {
   const turn = parseOpenAI(
     {
