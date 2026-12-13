@@ -206,6 +206,143 @@ test('onUsage receives cache and thinking values from agy', async (t) => {
   assert.equal(observed.thinking, 5)
 })
 
+test('resident usage frames are diffed before billing and downstream encoding', async (t) => {
+  const previous = process.env.FAKE_AGY_USAGE_SEQUENCE_JSON
+  process.env.FAKE_AGY_USAGE_SEQUENCE_JSON = JSON.stringify([
+    { input_tokens: 20000, cache_read_tokens: 0, output_tokens: 100 },
+    { input_tokens: 37495, cache_read_tokens: 8000, output_tokens: 180 },
+    { input_tokens: 39701, cache_read_tokens: 24741, output_tokens: 231 },
+  ])
+  t.after(() => {
+    if (previous === undefined) delete process.env.FAKE_AGY_USAGE_SEQUENCE_JSON
+    else process.env.FAKE_AGY_USAGE_SEQUENCE_JSON = previous
+  })
+  const observed = []
+  const { base } = await createHarness(
+    t,
+    { AGY_PROCESS_MODE: 'resident' },
+    {
+      onUsage: (detail) => {
+        observed.push(detail.usage)
+      },
+    },
+  )
+  const headers = { 'x-vm2api-session-id': 'usage-cumulative' }
+  const messages = [{ role: 'user', content: 'hello mode=text' }]
+  const responses = []
+  for (let turn = 0; turn < 3; turn += 1) {
+    const response = await postJson(base, '/v1/chat/completions', { model: 'gemini-test', messages }, headers)
+    assert.equal(response.status, 200)
+    const json = await response.json()
+    responses.push(json)
+    messages.push({ role: 'assistant', content: json.choices[0].message.content })
+    messages.push({ role: 'user', content: `turn ${turn + 1}` })
+  }
+  await waitFor(() => observed.length === 3, 1_000)
+  assert.equal(new Set(responses.map((json) => pidOf(json.choices[0].message.content))).size, 1)
+  assert.deepEqual(
+    observed.map((usage) => [usage.uncachedInput, usage.cacheRead, usage.output]),
+    [
+      [20000, 0, 100],
+      [17495, 8000, 80],
+      [2206, 16741, 51],
+    ],
+  )
+  assert.deepEqual(responses[2].usage, {
+    prompt_tokens: 18947,
+    completion_tokens: 51,
+    total_tokens: 18998,
+    prompt_tokens_details: { cached_tokens: 16741 },
+  })
+})
+
+test('a tool continuation commits usage only on the final SUCCESS result', async (t) => {
+  const previous = process.env.FAKE_AGY_USAGE_SEQUENCE_JSON
+  process.env.FAKE_AGY_USAGE_SEQUENCE_JSON = JSON.stringify([
+    { input_tokens: 1000, output_tokens: 10 },
+    { input_tokens: 3000, output_tokens: 30 },
+    { input_tokens: 3500, output_tokens: 35 },
+  ])
+  t.after(() => {
+    if (previous === undefined) delete process.env.FAKE_AGY_USAGE_SEQUENCE_JSON
+    else process.env.FAKE_AGY_USAGE_SEQUENCE_JSON = previous
+  })
+  const observed = []
+  const { base } = await createHarness(
+    t,
+    { AGY_PROCESS_MODE: 'resident' },
+    {
+      onUsage: (detail) => {
+        if (detail.usage) observed.push(detail.usage)
+      },
+    },
+  )
+  const headers = { 'x-vm2api-session-id': 'usage-tools' }
+  const declared = [tool('lookup')]
+  const firstMessages = [{ role: 'user', content: 'hello mode=text' }]
+  const first = await (
+    await postJson(base, '/v1/chat/completions', { model: 'gemini-test', messages: firstMessages }, headers)
+  ).json()
+  assert.equal(first.usage.prompt_tokens, 1000)
+
+  const toolMessages = [
+    ...firstMessages,
+    { role: 'assistant', content: first.choices[0].message.content },
+    { role: 'user', content: 'tool mode=tool' },
+  ]
+  const pending = await (
+    await postJson(
+      base,
+      '/v1/chat/completions',
+      { model: 'gemini-test', messages: toolMessages, tools: declared },
+      headers,
+    )
+  ).json()
+  const call = pending.choices[0].message.tool_calls[0]
+  assert.ok(call)
+
+  const completedMessages = [
+    ...toolMessages,
+    { role: 'assistant', content: pending.choices[0].message.content || '', tool_calls: [call] },
+    { role: 'tool', tool_call_id: call.id, content: 'pong' },
+  ]
+  const completed = await (
+    await postJson(
+      base,
+      '/v1/chat/completions',
+      { model: 'gemini-test', messages: completedMessages, tools: declared },
+      headers,
+    )
+  ).json()
+  assert.match(completed.choices[0].message.content, /tool-result:pong/)
+
+  const afterTools = await postJson(
+    base,
+    '/v1/chat/completions',
+    {
+      model: 'gemini-test',
+      messages: [
+        ...completedMessages,
+        { role: 'assistant', content: completed.choices[0].message.content },
+        { role: 'user', content: 'after tools' },
+      ],
+    },
+    headers,
+  )
+  assert.equal(afterTools.status, 200)
+  await afterTools.json()
+
+  await waitFor(() => observed.length === 3, 1_000)
+  assert.deepEqual(
+    observed.map((usage) => [usage.uncachedInput, usage.output]),
+    [
+      [1000, 10],
+      [2000, 20],
+      [500, 5],
+    ],
+  )
+})
+
 test('a base model name falls back to the single configured effort tier', async (t) => {
   const { base } = await createHarness(t, { AGY_MODELS: 'gemini-test-low' })
   const response = await postJson(base, '/v1beta/models/gemini-test:generateContent', {

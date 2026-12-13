@@ -125,3 +125,26 @@ test('request logs use the same uncached-input and thinking totals as billing', 
     total_tokens: 115,
   })
 })
+
+test('AGY output_tokens already includes thinking and is billed once', () => {
+  const usage = usageFromAgy({
+    input_tokens: 60,
+    cache_read_tokens: 40,
+    output_tokens: 15,
+    thinking_tokens: 5,
+  })
+  assert.deepEqual(agyUsageRecord(usage), {
+    input_tokens: 60,
+    output_tokens: 15,
+    cache_read_input_tokens: 40,
+    cache_creation_input_tokens: 0,
+  })
+  assert.deepEqual(agyRequestLogUsage(usage), {
+    input_tokens: 60,
+    output_tokens: 15,
+    cache_read_tokens: 40,
+    cache_creation_tokens: 0,
+    thinking_tokens: 5,
+    total_tokens: 115,
+  })
+})

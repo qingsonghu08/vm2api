@@ -6,9 +6,14 @@ export function isAgySelectedKey(req) {
 
 export function agyUsageRecord(usage) {
   if (!usage) return null
+  const completion = Number(usage.completion)
   return {
     input_tokens: Number(usage.uncachedInput ?? usage.input) || 0,
-    output_tokens: (Number(usage.output) || 0) + (Number(usage.thinking) || 0),
+    // Normalized usage carries the complete completion (including thinking).
+    // Older/raw callers without it keep the add-the-components behavior.
+    output_tokens: Number.isFinite(completion)
+      ? completion
+      : (Number(usage.output) || 0) + (Number(usage.thinking) || 0),
     cache_read_input_tokens: Number(usage.cacheRead) || 0,
     cache_creation_input_tokens: Number(usage.cacheWrite) || 0,
   }

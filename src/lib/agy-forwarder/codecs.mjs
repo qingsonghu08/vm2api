@@ -516,65 +516,187 @@ export function trailingToolResults(turn) {
 
 /* ---------------------------------------------------------------- Responses */
 
-export function usageFromAgy(raw) {
-  if (!isPlainObject(raw)) return null
-  const pickEntry = (...keys) => {
-    for (const key of keys) {
-      const value = raw[key]
-      if (Number.isSafeInteger(value) && value >= 0) return { key, value }
-    }
-    return null
+const AGY_USAGE_FIELDS = ['uncachedInput', 'cacheRead', 'cacheWrite', 'output', 'thinking']
+
+function usageEntry(raw, keys) {
+  for (const key of keys) {
+    const value = raw[key]
+    if (Number.isSafeInteger(value) && value >= 0) return { key, value }
   }
-  const pick = (...keys) => pickEntry(...keys)?.value ?? null
-  const inputEntry = pickEntry('input_tokens', 'inputTokens', 'promptTokenCount', 'prompt_tokens')
-  const input = inputEntry?.value ?? null
-  const output = pick('output_tokens', 'outputTokens', 'candidatesTokenCount', 'completion_tokens')
-  const total = pick('total_tokens', 'totalTokens', 'totalTokenCount')
-  const cacheRead = pick('cache_read_tokens', 'cacheReadTokens', 'cache_read_input_tokens', 'cachedContentTokenCount')
-  const cacheWrite = pick(
+  return null
+}
+
+/**
+ * Reads one raw agy usage frame as a cumulative process snapshot. A resident
+ * agy child reports counters for its whole lifetime, so the frame must be
+ * diffed against the previous frame from the same process before it is used
+ * for billing or exposed to a downstream client.
+ *
+ * `present` distinguishes an explicit zero from a field the frame omitted. A
+ * missing optional counter must not reset the cursor to zero.
+ */
+export function agyUsageSnapshot(raw) {
+  if (!isPlainObject(raw)) return null
+  const inputEntry = usageEntry(raw, ['input_tokens', 'inputTokens', 'promptTokenCount', 'prompt_tokens'])
+  const outputEntry = usageEntry(raw, ['output_tokens', 'outputTokens', 'candidatesTokenCount', 'completion_tokens'])
+  const cacheReadEntry = usageEntry(raw, [
+    'cache_read_tokens',
+    'cacheReadTokens',
+    'cache_read_input_tokens',
+    'cachedContentTokenCount',
+  ])
+  const cacheWriteEntry = usageEntry(raw, [
     'cache_creation_tokens',
     'cache_creation_input_tokens',
     'cacheWriteTokens',
     'cache_write_tokens',
-  )
-  const thinking = pick('thinking_tokens', 'thinkingTokens', 'thoughtsTokenCount')
-  if (input == null && output == null && total == null) return null
+  ])
+  const thinkingEntry = usageEntry(raw, ['thinking_tokens', 'thinkingTokens', 'thoughtsTokenCount'])
+  if (!inputEntry && !outputEntry && !cacheReadEntry && !cacheWriteEntry && !thinkingEntry) return null
+
+  const input = inputEntry?.value ?? null
+  const cacheRead = cacheReadEntry?.value ?? null
+  const cacheWrite = cacheWriteEntry?.value ?? null
+  const output = outputEntry?.value ?? null
+  const thinking = thinkingEntry?.value ?? null
   // Gemini/OpenAI prompt counts include cached tokens. Anthropic-style
   // input_tokens is the uncached remainder, so subtracting again would
   // under-bill the request.
   const inputIncludesCache = inputEntry?.key === 'promptTokenCount' || inputEntry?.key === 'prompt_tokens'
+  const uncachedInput = inputIncludesCache
+    ? input == null
+      ? null
+      : Math.max(0, input - (cacheRead ?? 0) - (cacheWrite ?? 0))
+    : input
+
   return {
-    input: input ?? 0,
-    output: output ?? 0,
-    total: total ?? (input ?? 0) + (output ?? 0) + (thinking ?? 0),
-    cacheRead: cacheRead ?? 0,
-    cacheWrite: cacheWrite ?? 0,
-    thinking: thinking ?? 0,
-    inputIncludesCache,
-    uncachedInput: inputIncludesCache ? Math.max(0, (input ?? 0) - (cacheRead ?? 0) - (cacheWrite ?? 0)) : (input ?? 0),
+    values: {
+      uncachedInput: uncachedInput ?? 0,
+      cacheRead: cacheRead ?? 0,
+      cacheWrite: cacheWrite ?? 0,
+      output: output ?? 0,
+      thinking: thinking ?? 0,
+    },
+    present: {
+      uncachedInput: uncachedInput != null,
+      cacheRead: cacheRead != null,
+      cacheWrite: cacheWrite != null,
+      output: output != null,
+      thinking: thinking != null,
+    },
+    // AGY's output_tokens is the complete completion and already includes
+    // thinking_tokens. Gemini's candidatesTokenCount is text-only, so the two
+    // need different downstream composition rules.
+    thinkingIncludedInOutput: outputEntry?.key !== 'candidatesTokenCount',
   }
+}
+
+/**
+ * Converts one counter set into the normalized per-turn shape. `prompt`
+ * always includes cached tokens; `completion` always includes thinking.
+ */
+export function composeAgyUsage(values, thinkingIncludedInOutput = true) {
+  const int = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : 0)
+  const uncachedInput = int(values?.uncachedInput)
+  const cacheRead = int(values?.cacheRead)
+  const cacheWrite = int(values?.cacheWrite)
+  const output = int(values?.output)
+  const thinking = int(values?.thinking)
+  // An inclusive frame cannot report more thinking than completion tokens. If
+  // that happens, fall back to the Gemini-style split instead of double
+  // counting or producing negative candidates.
+  const inclusive = thinkingIncludedInOutput !== false && output >= thinking
+  const prompt = uncachedInput + cacheRead + cacheWrite
+  const completion = inclusive ? output : output + thinking
+  return {
+    uncachedInput,
+    cacheRead,
+    cacheWrite,
+    output,
+    thinking,
+    prompt,
+    completion,
+    // `input` is kept as the full prompt for existing callers; billing uses
+    // `uncachedInput` and must not subtract cache a second time.
+    input: prompt,
+    total: prompt + completion,
+    thinkingIncludedInOutput: inclusive,
+  }
+}
+
+/**
+ * Diffs a cumulative snapshot against the last committed cursor. A counter
+ * that moves backwards is treated as a per-field reset, not as a whole-process
+ * restart: resetting every field because one cache counter dipped would
+ * re-bill the entire prompt.
+ */
+export function diffAgyUsage(snapshot, cursor = null) {
+  const values = {}
+  const next = isPlainObject(cursor) ? { ...cursor } : {}
+  for (const field of AGY_USAGE_FIELDS) {
+    if (!snapshot.present[field]) {
+      values[field] = 0
+      continue
+    }
+    const current = snapshot.values[field]
+    const previous = Number.isSafeInteger(next[field]) && next[field] >= 0 ? next[field] : null
+    values[field] = previous == null || current < previous ? current : current - previous
+    next[field] = current
+  }
+  return { values, cursor: next }
+}
+
+/**
+ * Parses and diffs a frame. Returns null when the frame carries no usage at
+ * all, so the caller can keep its existing cursor untouched.
+ */
+export function consumeAgyUsage(raw, cursor = null) {
+  const snapshot = agyUsageSnapshot(raw)
+  if (!snapshot) return null
+  const diff = diffAgyUsage(snapshot, cursor)
+  return {
+    usage: composeAgyUsage(diff.values, snapshot.thinkingIncludedInOutput),
+    cursor: diff.cursor,
+  }
+}
+
+/** Normalizes a single, already per-turn usage frame (tests and one-shot use). */
+export function usageFromAgy(raw) {
+  const snapshot = agyUsageSnapshot(raw)
+  if (!snapshot) return null
+  return composeAgyUsage(snapshot.values, snapshot.thinkingIncludedInOutput)
 }
 
 export function openAIUsage(usage) {
   if (!usage) return undefined
+  const prompt = Number.isSafeInteger(usage.prompt) ? usage.prompt : Number(usage.input) || 0
+  const completion = Number.isSafeInteger(usage.completion) ? usage.completion : Number(usage.output) || 0
   const out = {
-    prompt_tokens: usage.input,
-    completion_tokens: usage.output,
-    total_tokens: usage.total,
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: Number.isSafeInteger(usage.total) ? usage.total : prompt + completion,
   }
   if (usage.cacheRead > 0) out.prompt_tokens_details = { cached_tokens: usage.cacheRead }
+  if (usage.thinking > 0) out.completion_tokens_details = { reasoning_tokens: usage.thinking }
   return out
 }
 
 export function geminiUsage(usage) {
   if (!usage) return undefined
+  const prompt = Number.isSafeInteger(usage.prompt) ? usage.prompt : Number(usage.input) || 0
+  const completion = Number.isSafeInteger(usage.completion)
+    ? usage.completion
+    : (Number(usage.output) || 0) + (Number(usage.thinking) || 0)
+  const thinking = Number(usage.thinking) || 0
   const out = {
-    promptTokenCount: usage.input,
-    candidatesTokenCount: usage.output,
-    totalTokenCount: usage.total,
+    promptTokenCount: prompt,
+    // Gemini expects candidates and thoughts to be separate additive
+    // components. AGY's output already contains thinking, so split it here.
+    candidatesTokenCount: Math.max(0, completion - thinking),
+    totalTokenCount: Number.isSafeInteger(usage.total) ? usage.total : prompt + completion,
   }
   if (usage.cacheRead > 0) out.cachedContentTokenCount = usage.cacheRead
-  if (usage.thinking > 0) out.thoughtsTokenCount = usage.thinking
+  if (thinking > 0) out.thoughtsTokenCount = thinking
   return out
 }
 

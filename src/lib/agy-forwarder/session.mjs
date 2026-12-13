@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import path from 'node:path'
 
 import { AgyProcess, bridgeToolDirectory } from './agy.mjs'
+import { consumeAgyUsage } from './codecs.mjs'
 import { McpBridge } from './mcp.mjs'
 import { fail, deferred, randomId, sleep, isPlainObject } from './util.mjs'
 import { chainContinues } from './session-key.mjs'
@@ -103,6 +104,10 @@ export class Session {
     // refreshed after every completed turn and compared on the next acquire.
     this.lastAssistantItems = []
     this.lastAssistantHash = ''
+    // Cumulative usage counters reported by this resident process. The cursor
+    // belongs to the Session instance: a rebuilt process starts a fresh one,
+    // so a smaller first frame is a new baseline, not a counter regression.
+    this.usageCursor = null
     // True once the current turn's prompt or tool results reached agy. A
     // client-side validation failure before that point leaves the session
     // reusable; any later failure must retire it.
@@ -195,6 +200,19 @@ export class Session {
 
   setStickyTtl(ttlMs) {
     if (Number.isSafeInteger(ttlMs) && ttlMs > 0) this.stickyTtlMs = ttlMs
+  }
+
+  /**
+   * Converts the cumulative usage frame from the resident process into this
+   * turn's usage. Callers must invoke this only after a successful final
+   * result and before releasing the lease, so concurrent turns cannot
+   * interleave cursor updates.
+   */
+  consumeUsage(raw) {
+    const consumed = consumeAgyUsage(raw, this.usageCursor)
+    if (!consumed) return null
+    this.usageCursor = consumed.cursor
+    return consumed.usage
   }
 
   /**

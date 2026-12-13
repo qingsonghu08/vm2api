@@ -127,20 +127,35 @@ function text(delta) {
   emit({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'ACTIVE', text_delta: delta } })
 }
 
-function success(extra = {}) {
-  let usage = { input_tokens: 3, output_tokens: 4, total_tokens: 7 }
+let usageIndex = 0
+
+function nextUsage() {
+  if (process.env.FAKE_AGY_USAGE_SEQUENCE_JSON) {
+    try {
+      const sequence = JSON.parse(process.env.FAKE_AGY_USAGE_SEQUENCE_JSON)
+      if (Array.isArray(sequence) && sequence.length > 0) {
+        const usage = sequence[Math.min(usageIndex, sequence.length - 1)]
+        usageIndex += 1
+        if (usage && typeof usage === 'object') return usage
+      }
+    } catch {}
+  }
   if (process.env.FAKE_AGY_USAGE_JSON) {
     try {
       const parsed = JSON.parse(process.env.FAKE_AGY_USAGE_JSON)
-      if (parsed && typeof parsed === 'object') usage = parsed
+      if (parsed && typeof parsed === 'object') return parsed
     } catch {}
   }
+  return { input_tokens: 3, output_tokens: 4, total_tokens: 7 }
+}
+
+function success(extra = {}) {
   emit({
     event: 'result',
     result: {
       status: 'SUCCESS',
       conversation_id: conversationId,
-      usage,
+      usage: nextUsage(),
       ...extra,
     },
   })

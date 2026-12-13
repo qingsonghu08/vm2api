@@ -15,7 +15,6 @@ import {
   renderPrompt,
   sseEvent,
   trailingToolResults,
-  usageFromAgy,
 } from './codecs.mjs'
 import { SessionPool } from './session.mjs'
 import { reapOrphanedAgySessions } from './agy.mjs'
@@ -513,7 +512,7 @@ export function createAgyForwarder({
       return {
         type: 'result',
         text: text.join(''),
-        usage: usageFromAgy(result.result.usage),
+        usage: session.consumeUsage(result.result.usage),
         status: result.result.status,
         sessionId: sessionKey.sessionId,
       }
