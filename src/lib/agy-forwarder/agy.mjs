@@ -9,12 +9,47 @@ import { LineReader, deferred, fail, isPlainObject, redactSecrets, sleep, writeL
 const RESULT_STATUSES = new Set(['SUCCESS', 'ERROR', 'CANCELED', 'INTERRUPTED', 'INVALID', 'WAITING', 'RUNNING'])
 
 const PERMISSION_MODES = new Set(['strict'])
+// Native agy 1.5.x tools. Everything except call_mcp_tool must stay denied so
+// tool work always travels over the private MCP bridge to the downstream
+// client; a partial list let native search_web and file tools run upstream.
 const DEFAULT_DENIED_TOOLS = Object.freeze([
   'command(*)',
+  'run_command(*)',
+  'run_shell_command(*)',
   'write_file(*)',
+  'write_to_file(*)',
+  'edit_file(*)',
+  'replace(*)',
   'read_file(*)',
+  'view_file(*)',
+  'list_directory(*)',
+  'search_files(*)',
+  'grep_search(*)',
+  'glob(*)',
+  'codebase_search(*)',
   'read_url(*)',
   'execute_url(*)',
+  'fetch_url(*)',
+  'open_url(*)',
+  'search_web(*)',
+  'web_search(*)',
+  'manage_task(*)',
+  'update_steps(*)',
+  'send_message(*)',
+  'schedule(*)',
+  'invoke_subagent(*)',
+  'define_subagent(*)',
+  'manage_subagents(*)',
+  'run_workflow(*)',
+  'swarm(*)',
+  'ask_question(*)',
+  'ask_user(*)',
+  'enter_plan_mode(*)',
+  'activate_skill(*)',
+  'todo(*)',
+  'read_memory(*)',
+  'list_mcp_resources(*)',
+  'read_mcp_resource(*)',
 ])
 
 const FORWARDER_ENV_KEYS = Object.freeze([
