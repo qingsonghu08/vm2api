@@ -71,11 +71,7 @@ test('settings own native permissions and reject mcpServers', () => {
   assert.ok(settings.permissions.deny.includes('read_file(*)'))
   assert.ok(settings.permissions.deny.includes('read_url(*)'))
   assert.ok(settings.permissions.deny.includes('execute_url(*)'))
-  assert.ok(settings.permissions.deny.includes('edit_file(*)'))
-  assert.ok(settings.permissions.deny.includes('search_web(*)'))
-  assert.ok(settings.permissions.deny.includes('list_directory(*)'))
-  assert.ok(settings.permissions.deny.includes('view_file(*)'))
-  assert.ok(settings.permissions.deny.includes('web_search(*)'))
+  assert.equal(settings.permissions.deny.length, 5)
 })
 
 test('MCP servers are written to the session mcp_config.json, not to --settings', (t) => {

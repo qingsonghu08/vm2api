@@ -409,17 +409,23 @@ export class Session {
     if (this.isBridgeToolDescriptorRead(payload)) return true
     const inspected = inspectToolPayload(payload)
     if (inspected.servers.some((server) => String(server).trim().toLowerCase() === 'vm2api')) return true
-    const rawNames = inspected.names.map((value) => value.trim()).filter(Boolean)
     const declared = this.bridge?.toolNames instanceof Set ? this.bridge.toolNames : new Set()
-    for (const raw of rawNames) {
-      if (declared.has(raw)) return true
-      for (const name of declared) {
+    for (const raw of inspected.names) {
+      const name = raw.trim()
+      if (!name) continue
+      // call_mcp_tool is the only meta-tool that reaches an MCP server, and the
+      // private bridge is the only configured server unless the operator opts
+      // into more. A bare tool name is NOT bridge evidence: agy's native tools
+      // share names with downstream declarations (search_web, read_file, ...),
+      // and treating those as bridge activity let native tools run upstream.
+      if (name === 'call_mcp_tool') return true
+      for (const tool of declared) {
         if (
-          raw === `mcp__vm2api__${name}` ||
-          raw === `mcp_vm2api_${name}` ||
-          raw === `mcp__vm2api.${name}` ||
-          raw === `vm2api__${name}` ||
-          raw === `vm2api:${name}`
+          name === `mcp__vm2api__${tool}` ||
+          name === `mcp_vm2api_${tool}` ||
+          name === `mcp__vm2api.${tool}` ||
+          name === `vm2api__${tool}` ||
+          name === `vm2api:${tool}`
         ) {
           return true
         }
