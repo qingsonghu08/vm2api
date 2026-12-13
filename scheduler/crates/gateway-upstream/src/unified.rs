@@ -41,7 +41,7 @@ use crate::log_fields::{
     api_key_kind_for_log, compute_model_mismatch, extract_device_id_from_body,
     extract_session_id_from_anthropic_body, extract_session_id_from_metadata,
     extract_upstream_error_type, flat_stop_reason_to_log, group_id_for_log,
-    normalize_reasoning_effort, reasoning_effort_of_inbound,
+    latest_responses_input_effort, normalize_reasoning_effort, reasoning_effort_of_inbound,
     resolve_anthropic_logged_reasoning_effort, resolve_codex_logged_reasoning_effort,
     resolve_gemini_logged_reasoning_effort, session_id_for_log,
 };
@@ -11759,8 +11759,15 @@ impl FailoverRunner {
                         .as_deref()
                         .or(envelope.body.prompt_cache_key.as_deref()),
                 );
-                let reasoning_effort =
-                    resolve_codex_logged_reasoning_effort(envelope.body.reasoning.as_ref(), None);
+                // Codex CLI steers the turn through `input[]` configuration_update
+                // items; the outbound top-level `reasoning` is only the cache-stable
+                // baseline. Log the effective update so panels do not report a
+                // stale effort when the two disagree.
+                let reasoning_effort = latest_responses_input_effort(&envelope.body.input)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        resolve_codex_logged_reasoning_effort(envelope.body.reasoning.as_ref(), None)
+                    });
                 let has_tools = !draft.tools().is_empty() || !envelope.body.tools.is_empty();
                 let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::to_value(&envelope.body).ok(),
@@ -12126,11 +12133,19 @@ impl FailoverRunner {
                                 reasoning_effort, ..
                             } => normalize_reasoning_effort(reasoning_effort.as_deref())
                                 .map(str::to_owned),
-                            OpenAiApiDirectPayload::Responses { reasoning, .. } => {
-                                resolve_codex_logged_reasoning_effort(reasoning.as_ref(), None)
+                            OpenAiApiDirectPayload::Responses { reasoning, input, .. } => {
+                                latest_responses_input_effort(input)
+                                    .map(str::to_owned)
+                                    .or_else(|| {
+                                        resolve_codex_logged_reasoning_effort(reasoning.as_ref(), None)
+                                    })
                             }
                             OpenAiApiDirectPayload::StandardResponses(sr) => {
-                                resolve_codex_logged_reasoning_effort(sr.reasoning.as_ref(), None)
+                                latest_responses_input_effort(&sr.input)
+                                    .map(str::to_owned)
+                                    .or_else(|| {
+                                        resolve_codex_logged_reasoning_effort(sr.reasoning.as_ref(), None)
+                                    })
                             }
                         };
                         let body_bytes =
@@ -12216,11 +12231,19 @@ impl FailoverRunner {
                                 reasoning_effort, ..
                             } => normalize_reasoning_effort(reasoning_effort.as_deref())
                                 .map(str::to_owned),
-                            OpenAiApiDirectPayload::Responses { reasoning, .. } => {
-                                resolve_codex_logged_reasoning_effort(reasoning.as_ref(), None)
+                            OpenAiApiDirectPayload::Responses { reasoning, input, .. } => {
+                                latest_responses_input_effort(input)
+                                    .map(str::to_owned)
+                                    .or_else(|| {
+                                        resolve_codex_logged_reasoning_effort(reasoning.as_ref(), None)
+                                    })
                             }
                             OpenAiApiDirectPayload::StandardResponses(sr) => {
-                                resolve_codex_logged_reasoning_effort(sr.reasoning.as_ref(), None)
+                                latest_responses_input_effort(&sr.input)
+                                    .map(str::to_owned)
+                                    .or_else(|| {
+                                        resolve_codex_logged_reasoning_effort(sr.reasoning.as_ref(), None)
+                                    })
                             }
                         };
                         let body_bytes =

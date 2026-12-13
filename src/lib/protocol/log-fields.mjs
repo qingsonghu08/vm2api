@@ -98,7 +98,32 @@ export function reasoningEffortOf(inbound) {
       }
     }
   }
+  // Codex CLI keeps the top-level effort fixed for prompt cache reuse and steers
+  // each turn through the last `configuration_update` item in `input[]`. That
+  // update is the effort actually in force for this turn, so it wins over both
+  // the top-level baseline and any message-level control.
+  const updates = configurationUpdateEfforts(inbound)
+  if (updates.length > 0) raw = updates[updates.length - 1].effort
   return normalizeReasoningEffort(raw)
+}
+
+/**
+ * Collect the recognized effort values carried by Responses
+ * `input[]` `configuration_update` items, in order. Used both to resolve the
+ * effective turn effort and to keep debug snapshots explanatory when the full
+ * body is truncated before the latest update.
+ */
+export function configurationUpdateEfforts(inbound, limit = 32) {
+  const items = inbound?.input
+  if (!Array.isArray(items)) return []
+  const out = []
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    if (!item || typeof item !== 'object' || item.type !== 'configuration_update') continue
+    const effort = normalizeReasoningEffort(item.reasoning?.effort)
+    if (effort) out.push({ index: i, effort })
+  }
+  return out.length > limit ? out.slice(-limit) : out
 }
 
 function hasExplicitInboundThinkingConfig(inbound) {

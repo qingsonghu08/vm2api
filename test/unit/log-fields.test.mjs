@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  configurationUpdateEfforts,
   correlationIdForLog,
   effortFromModelName,
   extractProviderCorrelation,
@@ -41,6 +42,45 @@ test('reasoningEffortOf prefers the last message-level output_config.effort', ()
     reasoningEffortOf({ output_config: { effort: 'high' }, messages: [{ role: 'user', content: 'hi' }] }),
     'high',
   )
+})
+
+test('reasoningEffortOf resolves the last Responses configuration_update as the effective turn effort', () => {
+  const inbound = {
+    reasoning: { effort: 'low' },
+    output_config: { effort: 'low' },
+    input: [
+      { type: 'message', role: 'user', content: 'first' },
+      { type: 'configuration_update', reasoning: { effort: 'low' } },
+      { type: 'configuration_update', reasoning: { effort: 'high' } },
+      { type: 'message', role: 'user', content: 'again' },
+    ],
+  }
+  assert.equal(reasoningEffortOf(inbound), 'high')
+  assert.deepEqual(configurationUpdateEfforts(inbound), [
+    { index: 1, effort: 'low' },
+    { index: 2, effort: 'high' },
+  ])
+  // Truncated / trailing empty updates must not shadow the active value.
+  assert.equal(
+    reasoningEffortOf({
+      reasoning: { effort: 'low' },
+      input: [
+        { type: 'configuration_update', reasoning: { effort: 'high' } },
+        { type: 'configuration_update', reasoning: { effort: '' } },
+        { type: 'configuration_update', reasoning: {} },
+      ],
+    }),
+    'high',
+  )
+  // Unknown update values are ignored rather than logged as a closed-set value.
+  assert.equal(
+    reasoningEffortOf({
+      reasoning: { effort: 'medium' },
+      input: [{ type: 'configuration_update', reasoning: { effort: 'turbo' } }],
+    }),
+    'medium',
+  )
+  assert.deepEqual(configurationUpdateEfforts({ input: 'not-an-array' }), [])
 })
 
 test('sessionIdForLog trims, caps at 200 chars, and maps empty to null', () => {

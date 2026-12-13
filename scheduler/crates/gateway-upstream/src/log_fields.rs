@@ -284,6 +284,14 @@ fn last_message_output_config_effort(messages: &[Value]) -> Option<&'static str>
 /// (`reasoningEffortOf` parity in `src/lib/protocol/log-fields.mjs:81-102`).
 pub fn reasoning_effort_of_inbound(inbound: &Value) -> Option<&'static str> {
     let obj = inbound.as_object()?;
+    // Codex CLI keeps the top-level effort fixed for prompt-cache reuse and
+    // steers each turn through the last `configuration_update` input item. That
+    // update is what actually takes effect, so it outranks every other field.
+    if let Some(input) = obj.get("input").and_then(Value::as_array) {
+        if let Some(effort) = latest_responses_input_effort(input) {
+            return Some(effort);
+        }
+    }
     if let Some(msgs) = obj.get("messages").and_then(Value::as_array) {
         if let Some(msg_effort) = last_message_output_config_effort(msgs) {
             return Some(msg_effort);
@@ -308,6 +316,27 @@ pub fn reasoning_effort_of_inbound(inbound: &Value) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// Last recognized effort carried by a Responses `input[]` `configuration_update`.
+/// Updates accumulate across turns, so only the final non-empty value describes
+/// the current turn; trailing empty or unknown values never shadow it.
+pub fn latest_responses_input_effort(input: &[Value]) -> Option<&'static str> {
+    let mut latest = None;
+    for item in input {
+        if item.get("type").and_then(Value::as_str) != Some("configuration_update") {
+            continue;
+        }
+        if let Some(effort) = item
+            .get("reasoning")
+            .and_then(|r| r.get("effort"))
+            .and_then(Value::as_str)
+            .and_then(|raw| normalize_reasoning_effort(Some(raw)))
+        {
+            latest = Some(effort);
+        }
+    }
+    latest
 }
 
 /// Returns true if a Claude model supports the `output_config.effort` parameter
@@ -894,6 +923,39 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn codex_configuration_update_effort_is_the_effective_turn_effort() {
+        let inbound = json!({
+            "reasoning": {"effort": "low"},
+            "input": [
+                {"type": "message", "role": "user", "content": "first"},
+                {"type": "configuration_update", "reasoning": {"effort": "low"}},
+                {"type": "configuration_update", "reasoning": {"effort": "high"}},
+                {"type": "message", "role": "user", "content": "again"}
+            ]
+        });
+        assert_eq!(reasoning_effort_of_inbound(&inbound), Some("high"));
+        assert_eq!(
+            latest_responses_input_effort(inbound["input"].as_array().unwrap()),
+            Some("high")
+        );
+        let trailing_empty = json!({
+            "reasoning": {"effort": "low"},
+            "input": [
+                {"type": "configuration_update", "reasoning": {"effort": "high"}},
+                {"type": "configuration_update", "reasoning": {"effort": ""}},
+                {"type": "configuration_update", "reasoning": {}}
+            ]
+        });
+        assert_eq!(reasoning_effort_of_inbound(&trailing_empty), Some("high"));
+
+        let unknown = json!({
+            "reasoning": {"effort": "medium"},
+            "input": [{"type": "configuration_update", "reasoning": {"effort": "turbo"}}]
+        });
+        assert_eq!(reasoning_effort_of_inbound(&unknown), Some("medium"));
     }
 
     #[test]

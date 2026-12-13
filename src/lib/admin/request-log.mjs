@@ -40,7 +40,13 @@ import { cacheHitStats } from './cache-metrics.mjs'
 import { classifyRequestError, collectErrors, ingressAuthSql, resolveMutedErrorClasses } from './error-class.mjs'
 import { advisorUsageFromIterations, costColumnsFromUsage, normalizeUsage } from './pricing.mjs'
 import { disjointOpenaiUsage } from '../protocol/openai-usage.mjs'
-import { REASONING_EFFORTS, isStickySelectionReason, modelMismatch, sessionIdForLog } from '../protocol/log-fields.mjs'
+import {
+  REASONING_EFFORTS,
+  configurationUpdateEfforts,
+  isStickySelectionReason,
+  modelMismatch,
+  sessionIdForLog,
+} from '../protocol/log-fields.mjs'
 
 /** Persist the token a client actually sent — only for failed ingress auth. */
 export function presentedApiKeyForLog(token) {
@@ -808,6 +814,11 @@ export class RequestLogStore {
                 maxTotalChars: 2048,
               })
             : null,
+        // Truncated snapshots can cut off the latest configuration_update, which
+        // made high-effort turns look like the stale low baseline. Keep the
+        // compact update sequence alongside the snapshot.
+        reasoning_effort_updates:
+          !extra.classifier && extra.inbound_body != null ? configurationUpdateEfforts(extra.inbound_body) : null,
         inbound_body: !extra.classifier && extra.inbound_body != null ? { _omitted: 'high_concurrency' } : null,
         hop_meta: extra.hop_meta || null,
         batch_member: extra.batch_member || null,
@@ -847,6 +858,8 @@ export class RequestLogStore {
       inbound_summary: inboundSummary,
       request_body_snapshot:
         !extra.classifier && extra.inbound_body != null ? sanitizeRequestBodySnapshot(extra.inbound_body) : null,
+      reasoning_effort_updates:
+        !extra.classifier && extra.inbound_body != null ? configurationUpdateEfforts(extra.inbound_body) : null,
       inbound_body:
         !extra.classifier && extra.inbound_body != null ? clampBody(extra.inbound_body, this.maxDebugBodyChars) : null,
       hop_meta: extra.hop_meta || null,
