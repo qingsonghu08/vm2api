@@ -200,6 +200,19 @@ same `agy` process for that turn; resident mode may reuse it for later turns
 too. A batch must answer every call in that batch exactly once. Unknown,
 duplicate, incomplete, or stale results fail closed.
 
+A continuation may also carry the next user prompt in the same request:
+official agy can append `functionResponse` and a new user text inside one
+`content`. The forwarder still submits the results to the parked call and adds
+that text as a second MCP text block on the last result of the batch (32 KiB
+cap). This reaches the live turn; it is not a new user turn, so the upstream
+transcript keeps its original turn count.
+
+Continuation failures happen before any output, so the gateway has not
+committed a `200` yet. Missing or mismatched results return HTTP `409` with a
+JSON body (OpenAI `tool_results_required`, Gemini
+`error.details.reason=tool_results_required`), and the parked turn stays
+resumable so the client can send the right results afterwards.
+
 The session namespace includes the API token, model, and logical conversation
 ID. Two API tokens cannot share a resident `agy` process even if they send the
 same session header.
