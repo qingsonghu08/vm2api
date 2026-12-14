@@ -198,6 +198,34 @@ function isThinkingDisabledInput(rawBody, parsedIr = null, explicitThinkingDisab
   return false
 }
 
+export function shouldUseGeminiWireForImageOutput({
+  target,
+  supportsGeminiWire,
+  inboundProtocol,
+  passthroughInput,
+  resolved,
+  parsedIr,
+}) {
+  if (target !== 'antigravity' || !supportsGeminiWire) return false
+  if (inboundProtocol !== 'openai-responses' && inboundProtocol !== 'openai-chat') return false
+  if (isGeminiDedicatedImageModel(resolved?.upstreamModel) || isGeminiDedicatedImageModel(resolved?.publicId)) {
+    return true
+  }
+  if (
+    Array.isArray(passthroughInput?.tools) &&
+    passthroughInput.tools.some((t) => t && typeof t === 'object' && t.type === 'image_generation')
+  ) {
+    return true
+  }
+  if (
+    Array.isArray(parsedIr?.generationConfig?.responseModalities) &&
+    parsedIr.generationConfig.responseModalities.some((m) => String(m || '').toUpperCase() === 'IMAGE')
+  ) {
+    return true
+  }
+  return false
+}
+
 function hasBodyExplicitThinkingOrEffort(outboundBody, wireProtocol, parsedIr = null) {
   const body = outboundBody && typeof outboundBody === 'object' ? outboundBody : null
   if (!body) return false
@@ -6329,6 +6357,14 @@ export function createGeminiScheduler({
             let outboundBody = null
             let outboundBodyMeta = null
             const passthroughInput = canonicalized?.body || effectiveRawInboundBody
+            const requiresGeminiWireForImageOutput = shouldUseGeminiWireForImageOutput({
+              target,
+              supportsGeminiWire,
+              inboundProtocol,
+              passthroughInput,
+              resolved,
+              parsedIr,
+            })
 
             if (
               target === 'antigravity' &&
@@ -6362,6 +6398,7 @@ export function createGeminiScheduler({
               target === 'antigravity' &&
               inboundProtocol === 'openai-responses' &&
               supportsOpenAIResponsesWire &&
+              !requiresGeminiWireForImageOutput &&
               passthroughInput &&
               typeof passthroughInput === 'object' &&
               !Array.isArray(passthroughInput) &&
@@ -6391,6 +6428,7 @@ export function createGeminiScheduler({
               target === 'antigravity' &&
               inboundProtocol === 'openai-chat' &&
               supportsOpenAIChatWire &&
+              !requiresGeminiWireForImageOutput &&
               passthroughInput &&
               typeof passthroughInput === 'object' &&
               !Array.isArray(passthroughInput) &&
@@ -7838,7 +7876,7 @@ export function createGeminiScheduler({
     async images({
       kind = 'generations',
       body,
-      model = 'gemini-3.1-flash-image',
+      model = DEFAULT_GEMINI_IMAGE_MODEL,
       requestId = `gem_img_${crypto.randomBytes(12).toString('hex')}`,
       ownerScope = PLATFORM_SCOPE,
       allowedEnvIds = null,
@@ -7903,7 +7941,9 @@ export function createGeminiScheduler({
         const dedicatedImageModel = isGeminiDedicatedImageModel(canonicalImageModel)
         const policyAllowsImageModel =
           isGeminiModelEnabled(activeModelPolicy, effectiveModel) ||
-          (dedicatedImageModel && isGeminiModelEnabled(activeModelPolicy, DEFAULT_GEMINI_IMAGE_MODEL))
+          (dedicatedImageModel &&
+            (isGeminiModelEnabled(activeModelPolicy, DEFAULT_GEMINI_IMAGE_MODEL) ||
+              isGeminiModelEnabled(activeModelPolicy, 'gemini-3.1-flash-image')))
         if (isBlockedUpstreamGeminiModel(effectiveModel) || !policyAllowsImageModel) {
           throw fail(404, 'gemini_model_unavailable', `Gemini model '${effectiveModel}' is disabled by model policy.`)
         }
@@ -7983,11 +8023,17 @@ export function createGeminiScheduler({
             aliasMap: policyAliasMap,
           })
           if (!resolved && dedicatedImageModel && enabledModels.length > 0) {
-            const baseImgResolved = resolveUpstreamModel(DEFAULT_GEMINI_IMAGE_MODEL, enabledModels, {
-              allowUnprefixedNonGemini: true,
-              catalogIndex: account.catalogIndex,
-              aliasMap: policyAliasMap,
-            })
+            const baseImgResolved =
+              resolveUpstreamModel(DEFAULT_GEMINI_IMAGE_MODEL, enabledModels, {
+                allowUnprefixedNonGemini: true,
+                catalogIndex: account.catalogIndex,
+                aliasMap: policyAliasMap,
+              }) ||
+              resolveUpstreamModel('gemini-3.1-flash-image', enabledModels, {
+                allowUnprefixedNonGemini: true,
+                catalogIndex: account.catalogIndex,
+                aliasMap: policyAliasMap,
+              })
             if (baseImgResolved) {
               resolved = {
                 ...baseImgResolved,

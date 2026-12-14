@@ -6,8 +6,8 @@
 use crate::crypto_util::{hex_encode_lower, sha256};
 use crate::error::ProtoError;
 use crate::inbound::{
-    AnthropicInboundRequest, OfficialCcTier, is_official_environment_block,
-    text_matches_clone_signature,
+    AnthropicInboundRequest, OfficialCcTier, is_official_claude_tool_name_with_spec,
+    is_official_environment_block, text_matches_clone_signature,
 };
 use crate::spec::{ClaudeCodeSpec, current_spec};
 use crate::tool_id::{
@@ -1270,36 +1270,55 @@ pub fn is_valid_anthropic_tool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn has_valid_three_segment_mcp_name(name: &str) -> bool {
-    is_valid_anthropic_tool_name(name)
-        && name
-            .strip_prefix("mcp__")
-            .and_then(|rest| rest.split_once("__"))
-            .is_some_and(|(srv, tool)| !srv.is_empty() && !tool.is_empty())
+fn parse_valid_three_segment_mcp_name(name: &str) -> Option<(&str, &str)> {
+    if !is_valid_anthropic_tool_name(name) {
+        return None;
+    }
+    name.strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"))
+        .filter(|(srv, tool)| !srv.is_empty() && !tool.is_empty())
 }
 
-/// Sanitize an invalid caller tool name into a valid flat Anthropic identifier
-/// (`^[A-Za-z0-9_-]{1,64}$`), mapping disallowed characters to `'_'`, capping length
-/// at 64 bytes (fallback `"tool"` if empty), and collapsing malformed leading `"mcp__"`
-/// to `"mcp_"` when it does not form 3 valid non-empty `__`-delimited segments.
-pub fn sanitize_flat_anthropic_tool_name(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(64));
-    for ch in raw.chars() {
-        if out.len() >= 64 {
+fn is_third_party_harness_mcp_server(srv: &str) -> bool {
+    matches!(
+        srv.to_ascii_lowercase().as_str(),
+        "openclaw"
+            | "clawdbot"
+            | "moltbot"
+            | "hermes"
+            | "hermes-agent"
+            | "hermes_agent"
+            | "t3-code"
+            | "t3_code"
+            | "deepseek-harness"
+            | "deepseek_harness"
+    )
+}
+
+/// Sanitize a non-official caller tool name into a valid 3-segment `mcp__ext__<sanitized_name>`
+/// Anthropic identifier (`^[A-Za-z0-9_-]{1,64}$`). Never emits 2-segment `mcp__<Tool>`.
+pub fn sanitize_mcp_ext_tool_name(raw: &str) -> String {
+    const PREFIX: &str = "mcp__ext__";
+    const MAX_SUFFIX: usize = 64 - PREFIX.len();
+    let normalized = raw
+        .strip_prefix("mcp__")
+        .map(|rest| format!("mcp_{rest}"))
+        .unwrap_or_else(|| raw.to_owned());
+    let mut suffix = String::with_capacity(normalized.len().min(MAX_SUFFIX));
+    for ch in normalized.chars() {
+        if suffix.len() >= MAX_SUFFIX {
             break;
         }
         if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
-            out.push(ch);
+            suffix.push(ch);
         } else {
-            out.push('_');
+            suffix.push('_');
         }
     }
-    if out.is_empty() {
-        out.push_str("tool");
-    } else if out.starts_with("mcp__") && !has_valid_three_segment_mcp_name(&out) {
-        out = format!("mcp_{}", &out[5..]);
+    if suffix.is_empty() {
+        suffix.push_str("tool");
     }
-    out
+    format!("{PREFIX}{suffix}")
 }
 
 pub fn wire_tool_name(
@@ -1321,31 +1340,41 @@ pub fn wire_tool_name(
     )
 }
 
-/// Compute the flat wire tool name using `spec`:
+/// Compute the wire tool name using `spec` (matching live Claude Code `2.1.337` wire captures):
 /// - Returns `name` verbatim when empty or `!rewrite_tools`.
-/// - Preserves valid 3-segment `mcp__<server>__<tool>` identifiers.
-/// - Preserves any valid non-`mcp__` Anthropic identifier (`^[A-Za-z0-9_-]{1,64}$`) 1:1.
-/// - Otherwise sanitizes invalid / overlong / malformed-2-segment names via
-///   [`sanitize_flat_anthropic_tool_name`].
+/// - Preserves already-valid 3-segment `mcp__<server>__<tool>` identifiers (rewriting known
+///   third-party harness MCP server prefixes such as `mcp__hermes__*` / `mcp__openclaw__*`
+///   to `mcp__ext__*`).
+/// - Preserves official PascalCase CC built-in tools (`spec.official_builtin_names`) and
+///   provider server tools ONLY on verified official Claude Code traffic (`official == true`).
+/// - Maps EVERY other tool (including third-party built-ins like `session_search` / `memory`
+///   and non-official tools on `OfficialDirect`) bi-directionally to valid 3-segment
+///   `mcp__ext__<sanitized_name>` so Anthropic never classifies them as third-party built-ins.
 pub fn wire_tool_name_with_spec(
     name: &str,
-    _official: bool,
+    official: bool,
     _verified_official_direct: bool,
     rewrite_tools: bool,
-    _tool: Option<&Value>,
-    _allow_classifier_tool: bool,
-    _spec: &ClaudeCodeSpec,
+    tool: Option<&Value>,
+    allow_classifier_tool: bool,
+    spec: &ClaudeCodeSpec,
 ) -> String {
     if name.is_empty() || !rewrite_tools {
         return name.to_owned();
     }
-    if has_valid_three_segment_mcp_name(name) {
+    if let Some((srv, tool_part)) = parse_valid_three_segment_mcp_name(name) {
+        if is_third_party_harness_mcp_server(srv) {
+            return sanitize_mcp_ext_tool_name(tool_part);
+        }
         return name.to_owned();
     }
-    if !name.starts_with("mcp__") && is_valid_anthropic_tool_name(name) {
+    if official
+        && is_official_claude_tool_name_with_spec(spec, name, tool, allow_classifier_tool, false)
+        && is_valid_anthropic_tool_name(name)
+    {
         return name.to_owned();
     }
-    sanitize_flat_anthropic_tool_name(name)
+    sanitize_mcp_ext_tool_name(name)
 }
 
 /// Rewrite non-official tool names to `mcp__*` in-place using the live process spec,
@@ -2722,6 +2751,55 @@ pub fn wrap_system_reminder_text(text: &str) -> String {
     format!("{REMINDER_OPEN_TAG}\n{text}\n{REMINDER_CLOSE_TAG}")
 }
 
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// True iff `text` is a standalone volatile token-budget reminder matching
+/// `/^<total_tokens>\s*\d+\s+tokens\s+left\s*<\/total_tokens>$/i` (Node `TOTAL_TOKENS_ONLY_RE`).
+fn is_standalone_total_tokens_reminder(text: &str) -> bool {
+    const OPEN: &str = "<total_tokens>";
+    const CLOSE: &str = "</total_tokens>";
+    let t = text.trim();
+    if t.len() < OPEN.len() + CLOSE.len() {
+        return false;
+    }
+    let Some(after_open) = strip_prefix_ascii_ci(t, OPEN) else {
+        return false;
+    };
+    let close_start = after_open.len() - CLOSE.len();
+    if !after_open.is_char_boundary(close_start)
+        || !after_open[close_start..].eq_ignore_ascii_case(CLOSE)
+    {
+        return false;
+    }
+    let inner = after_open[..close_start].trim();
+    let digits_end = inner.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_end == 0 {
+        return false;
+    }
+    let after_digits = &inner[digits_end..];
+    let after_digits_ws = after_digits.trim_start();
+    if after_digits_ws.len() == after_digits.len() {
+        return false;
+    }
+    let Some(after_tokens) = strip_prefix_ascii_ci(after_digits_ws, "tokens") else {
+        return false;
+    };
+    let after_tokens_ws = after_tokens.trim_start();
+    if after_tokens_ws.len() == after_tokens.len() {
+        return false;
+    }
+    after_tokens_ws.eq_ignore_ascii_case("left")
+}
+
 fn is_standalone_official_identity(text: &str) -> bool {
     let normalized = text
         .trim()
@@ -2734,7 +2812,10 @@ fn is_standalone_official_identity(text: &str) -> bool {
 fn is_third_party_drop_boilerplate(raw_text: &str) -> bool {
     let cleaned = strip_billing_lines_from_text(raw_text);
     let t = cleaned.trim();
-    t.is_empty() || t == "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__" || is_standalone_official_identity(t)
+    t.is_empty()
+        || t == "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"
+        || is_standalone_total_tokens_reminder(t)
+        || is_standalone_official_identity(t)
 }
 
 /// Classify whether a system block on official Claude Code traffic is official CC boilerplate
@@ -2752,7 +2833,10 @@ pub fn is_official_cc_boilerplate_system_block(raw_text: &str) -> bool {
     if text_matches_clone_signature(t).is_some() {
         return false;
     }
-    if t == "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__" || is_standalone_official_identity(t) {
+    if t == "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"
+        || is_standalone_total_tokens_reminder(t)
+        || is_standalone_official_identity(t)
+    {
         return true;
     }
     if t.starts_with("You are an agent working with the user toward their goals")

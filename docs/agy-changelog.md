@@ -10,6 +10,42 @@
 - “测试通过”只代表当次自动化覆盖，不能替代账号级真实上游验证。
 - 涉及默认值、环境变量或密钥路由的变更，要同时更新 `docs/agy-forwarder.md`。
 
+## 2026-12-14 - 官方 dev 同步与 AGY 工具轮修复
+
+### 官方更新合并
+
+- 将官方 `origin/dev`（`2.0.202`）合并到 `vm-dev`，仓库版本更新为 `2.0.202.1`。
+  本次官方更新主要涉及 Anthropic 工具桥接、Gemini 原生路由、SSE 保活、图片输出、
+  缓存断点与集群镜像清理；未覆盖 AGY 转发、原生桥、会话池和面板定制。
+- 合并冲突只有 `VERSION`，按本地版本规则取官方版本并递增末位。
+
+### 工具发现与缓存
+
+- 在工具集首次出现或变化时，向 AGY 注入一次 `call_mcp_tool` 使用指引，明确
+  `server_name` 必须为 `vm2api`，并列出工具名和参数。稳定会话不再重复注入，
+  保持 prompt 前缀逐字节不变，避免破坏上游隐式缓存。
+- 指引覆盖 `delta` 与 `replay` 两种模式；工具超过 40 个时退化为工具名列表，
+  控制提示词体积。修复前同场景冷启动需要三次推理，修复后首个 planner 直接调用
+  桥接工具，工具轮未缓存 token 约下降三分之一。
+
+### 工具轮结算与诊断
+
+- 每个响应段记录 `stage`（`settled`、`pending_tool`、`missing_usage`、`failed`）、
+  匿名 `turn_id` 和 `segment`，通过 usage、timing、`stop_reason=tool_calls` 与
+  `error_details` 落库；未修改 usage 游标和计费逻辑。
+- 原生桥拒绝事件时携带工具名、轮次、段号和声明信息，并在错误详情中标明来源；
+  指向非 `vm2api` MCP server 的 `call_mcp_tool` 不再被误判为桥事件。
+- 修正“agy native tools are disabled”的误导文案，并在日志面板补充
+  `tool_calls` 的中文展示。
+
+### 本轮验证
+
+- `node --test src/lib/agy-forwarder/test/*.test.mjs`：119 项，112 通过，
+  7 项真实账号测试跳过，0 失败。
+- Web 日志展示测试 73 项通过；真实回归使用临时实例和登录态副本，未影响现有服务。
+- 真实工具轮：首个 planner 10,640 未缓存并直接调用 `call_mcp_tool`；第二段
+  2,209 未缓存 + 8,591 缓存；未再出现 `read_file` 误拒绝。
+
 ## 2026-12-12 - 官方 dev 同步、进程清理与 usage 面板修复
 
 ### 官方更新合并

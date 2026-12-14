@@ -2231,7 +2231,7 @@ async function recoverGeminiEligibility(env, check, observation, runtime, slotPr
   const { id, proxyId, proxyUrl, egressOptions, callHost, checkStartedAtMs, pool, ownerUserId } = check
   const proof = confirmedGeminiEligibility(env, checkStartedAtMs)
   if (!proof || !env.inference_binding || !Array.isArray(env.models)) return false
-  const model = env.models.find((m) => modelName(m) && !isBlockedUpstreamGeminiModel(m) && !m.includes('image'))
+  const model = env.models.find((m) => modelName(m) && !isBlockedUpstreamGeminiModel(m) && !m.includes('image') && !m.includes('nano-banana'))
   if (!model) return false
   const report = await observation
   const verdict = report?.verdict
@@ -9391,7 +9391,7 @@ export function createGeminiPublicHandler({
       headers: req.headers,
       poolId: poolAccess.effectivePool?.id || '',
       apiKeyId: req.apiKeyRecord?.id || '',
-      requestedModel: requested?.model || '',
+      requestedModel: targetModel || requested?.model || '',
     })
     // Requests rejected before dispatch keep the inbound identity; dispatch replaces it
     // when a tool continuation resumes another scheduler session.

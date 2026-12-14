@@ -3273,6 +3273,7 @@ fn is_real_gemini_thought_signature(sig: &VendorSignature) -> bool {
 
 #[derive(Debug, Default)]
 pub struct AnthropicStreamEncoder {
+    use_noop_delta_keepalive: bool,
     message_id: String,
     model: String,
     service_tier: Option<CompactString>,
@@ -3356,6 +3357,12 @@ fn build_anthropic_usage_object(
 }
 
 impl AnthropicStreamEncoder {
+    pub fn with_user_agent(mut self, user_agent: &str) -> Self {
+        self.use_noop_delta_keepalive =
+            crate::keepalive::should_use_claude_code_noop_delta_keepalive(user_agent);
+        self
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -4052,7 +4059,34 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
     }
 
     fn keepalive(&mut self, out: &mut BytesMut) {
-        out.extend_from_slice(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        if self.stopped || self.errored {
+            return;
+        }
+        if !self.started_message && !self.message_id.is_empty() {
+            self.ensure_message_start(out);
+        }
+        if self.use_noop_delta_keepalive {
+            if let Some(block) = self
+                .upstream_to_client
+                .values()
+                .filter(|block| block.open)
+                .max_by_key(|block| block.client_index)
+            {
+                let delta_type = match block.kind {
+                    AnthropicBlockKind::Thinking => "thinking_delta",
+                    AnthropicBlockKind::Text => "text_delta",
+                    AnthropicBlockKind::ToolUse => "input_json_delta",
+                };
+                if let Some(frame) = crate::keepalive::build_claude_code_noop_delta_keepalive(
+                    block.client_index as usize,
+                    delta_type,
+                ) {
+                    out.extend_from_slice(&frame);
+                    return;
+                }
+            }
+        }
+        out.extend_from_slice(&crate::keepalive::build_ping_keepalive());
     }
 }
 
@@ -5496,6 +5530,98 @@ mod tests {
             _ => false,
         });
         assert!(has_loaded);
+    }
+
+    #[test]
+    fn anthropic_keepalive_tracks_only_open_client_blocks() {
+        let heartbeat = |encoder: &mut AnthropicStreamEncoder| {
+            let mut out = BytesMut::new();
+            encoder.keepalive(&mut out);
+            out.freeze()
+        };
+        let ping = crate::build_ping_keepalive();
+        for (ua, noop) in [
+            ("ordinary-client", false),
+            ("claude-cli/2.1.192", false),
+            ("claude-cli/2.1.193", true),
+            ("claude-cli/2.1.346", true),
+        ] {
+            let mut encoder = AnthropicStreamEncoder::new().with_user_agent(ua);
+            let mut out = BytesMut::new();
+            encoder
+                .encode(FlatStreamEvent::ThinkingStart { index: 5 }, &mut out)
+                .unwrap();
+            assert!(out.is_empty());
+            assert_eq!(heartbeat(&mut encoder), ping);
+            let events = [
+                (
+                    FlatStreamEvent::ThinkingDelta {
+                        index: 5,
+                        text: "think".into(),
+                    },
+                    "thinking_delta",
+                ),
+                (
+                    FlatStreamEvent::TextDelta {
+                        index: 6,
+                        text: "answer".into(),
+                    },
+                    "text_delta",
+                ),
+                (
+                    FlatStreamEvent::ToolCallStart {
+                        index: 7,
+                        call_id: "toolu_test".into(),
+                        name: "Read".into(),
+                        signature: None,
+                    },
+                    "input_json_delta",
+                ),
+            ];
+            for (index, (event, kind)) in events.into_iter().enumerate() {
+                encoder.encode(event, &mut out).unwrap();
+                let expected = if noop {
+                    crate::build_claude_code_noop_delta_keepalive(index, kind).unwrap()
+                } else {
+                    ping.clone()
+                };
+                assert_eq!(heartbeat(&mut encoder), expected, "{ua} {kind}");
+            }
+            encoder
+                .encode(
+                    FlatStreamEvent::ToolCallEnd {
+                        index: 7,
+                        call_id: None,
+                    },
+                    &mut out,
+                )
+                .unwrap();
+            assert_eq!(heartbeat(&mut encoder), ping);
+            encoder
+                .encode(
+                    FlatStreamEvent::Stop {
+                        reason: FlatStopReason::EndTurn,
+                        stop_sequence: None,
+                    },
+                    &mut out,
+                )
+                .unwrap();
+            assert!(heartbeat(&mut encoder).is_empty());
+            let mut failed = AnthropicStreamEncoder::new().with_user_agent(ua);
+            failed
+                .encode(
+                    FlatStreamEvent::Error(CanonicalStreamError {
+                        code: "overloaded_error".into(),
+                        message: "busy".into(),
+                        status: 529,
+                        retryable: true,
+                        is_context_length_exceeded: false,
+                    }),
+                    &mut out,
+                )
+                .unwrap();
+            assert!(heartbeat(&mut failed).is_empty());
+        }
     }
 
     #[test]
@@ -7140,6 +7266,63 @@ mod tests {
                 (VendorProto::Gemini, Some("gem-acct-1"), gem_sig),
                 (VendorProto::Anthropic, Some("anth-acct-1"), anth_sig),
             ]
+        );
+    }
+
+    #[test]
+    fn anthropic_stream_encoder_keepalive_emits_message_start_before_ping_once_started() {
+        let mut enc = AnthropicStreamEncoder::new();
+        let mut before_start = BytesMut::new();
+        enc.keepalive(&mut before_start);
+        assert_eq!(
+            std::str::from_utf8(&before_start).unwrap(),
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+        );
+
+        let mut start_buf = BytesMut::new();
+        enc.encode(
+            FlatStreamEvent::MessageStart {
+                message_id: "msg_ka_01".to_owned(),
+                model: "claude-opus-4-6".to_owned(),
+                role: FlatRole::Assistant,
+            },
+            &mut start_buf,
+        )
+        .unwrap();
+        enc.encode(
+            FlatStreamEvent::Usage(FlatUsage {
+                input_tokens: Some(42),
+                output_tokens: Some(0),
+                ..Default::default()
+            }),
+            &mut start_buf,
+        )
+        .unwrap();
+        assert!(start_buf.is_empty(), "message_start initially deferred");
+
+        let mut first_ka = BytesMut::new();
+        enc.keepalive(&mut first_ka);
+        let first_str = std::str::from_utf8(&first_ka).unwrap();
+        let ms_pos = first_str
+            .find("event: message_start\n")
+            .expect("first keepalive after MessageStart must emit message_start");
+        let ping_pos = first_str
+            .find("event: ping\n")
+            .expect("keepalive must emit ping");
+        assert!(
+            ms_pos < ping_pos,
+            "message_start must precede ping: {first_str}"
+        );
+        assert!(
+            first_str.contains("\"input_tokens\":42"),
+            "initial usage must be preserved in message_start: {first_str}"
+        );
+
+        let mut second_ka = BytesMut::new();
+        enc.keepalive(&mut second_ka);
+        assert_eq!(
+            std::str::from_utf8(&second_ka).unwrap(),
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n"
         );
     }
 }
