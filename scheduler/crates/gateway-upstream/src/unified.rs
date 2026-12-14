@@ -5062,12 +5062,14 @@ fn run_sanitizer_with_prefix_cache(
         | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => {
             CodexPreSanitizer::default().sanitize(draft, slot_ctx)?;
         }
-        TargetChannel::GeminiCrag | TargetChannel::ApiDirect(WireProtocol::Gemini) => {
+        TargetChannel::GeminiCrag
+        | TargetChannel::GoogleAiPlan
+        | TargetChannel::ApiDirect(WireProtocol::Gemini) => {
+            // `GeminiCrag` runs full CRAGGemini WAF + 46B tool bridge; `GoogleAiPlan` runs
+            // `GeminiWafPreSanitizer` with Interactions-safe settings (system_instruction kept
+            // in-place, `thought.signature` preserved, 64B tool bridge); `ApiDirect(Gemini)`
+            // stays 100% hard-exempt inside `GeminiWafPreSanitizer::sanitize`.
             GeminiWafPreSanitizer::new(gemini_cfg.clone()).sanitize(draft, slot_ctx)?;
-        }
-        TargetChannel::GoogleAiPlan => {
-            // Official Google AI Plan forwarding does not apply CRAGGemini Antigravity WAF
-            // scrubbing; system prompt rewriting happens cleanly inside GoogleInteractionsBuilder.
         }
     }
 
@@ -15634,9 +15636,9 @@ mod tests {
         );
         assert!(fixed_c1);
         assert_eq!(spec_c1.mode, crate::crag_uds::CragPromptSpecMode::Official);
-        assert!(!spec_c1.sections.core_prompt);
-        assert!(!spec_c1.sections.behavior_guidance);
-        assert!(!spec_c1.sections.environment.enabled);
+        assert!(spec_c1.sections.core_prompt);
+        assert!(spec_c1.sections.behavior_guidance);
+        assert!(spec_c1.sections.environment.enabled);
 
         let ctx_c2 = crate::failover::AnthropicRequestContext {
             slot_persona_preset: Some(CompactString::const_new("official_full")),
@@ -21915,8 +21917,18 @@ mod tests {
             assert_eq!(env["body"]["crag_persona_preset"], "official_full");
             assert_eq!(env["body"]["crag_prompt_spec"], env["prompt_spec"]);
             assert_eq!(env["body"]["messages"].as_array().unwrap().len(), 51);
-            let msg0_txt = env["body"]["messages"][0]["content"][0]["text"]
-                .as_str()
+            let msg0_blocks = env["body"]["messages"][0]["content"].as_array().unwrap();
+            assert!(
+                !msg0_blocks[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("<system-reminder>"),
+                "user body must precede relocated system reminder"
+            );
+            let msg0_txt = msg0_blocks
+                .last()
+                .and_then(|b| b.get("text"))
+                .and_then(Value::as_str)
                 .unwrap();
             assert!(msg0_txt.contains("Project custom rule: keep functions small."));
             assert!(!msg0_txt.contains("Anthropic's official CLI"));
@@ -22117,7 +22129,46 @@ mod tests {
             assert!(mock_json.get("crag_env").is_none());
         }
 
+        // `persona_preset=official` now emits full 4-block CC 2.1.337 `system[]` by default
+        // (matching `-strict-v337`).
         fleet.vms.lock().unwrap()[0].persona_preset = Some("official".to_owned());
+        {
+            let out_off = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::const_new("req-http-mock-official-4blk"),
+                    method: "POST".to_owned(),
+                    path: "/v1/messages".to_owned(),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    headers: HeaderMap::new(),
+                    raw_body: Bytes::from(
+                        serde_json::to_vec(&json!({
+                            "model": "claude-sonnet-5-5",
+                            "stream": false,
+                            "max_tokens": 32,
+                            "messages": [{"role": "user", "content": "Hi"}],
+                        }))
+                        .unwrap(),
+                    ),
+                    api_key: api_key.clone(),
+                    client_ip: None,
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(out_off, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK),
+                "official 4-block HTTP mock must succeed"
+            );
+            let bodies = captured_mock_http.lock().unwrap();
+            assert_eq!(bodies.len(), 2);
+            let wire: Value = serde_json::from_slice(bodies.last().unwrap()).unwrap();
+            assert_eq!(wire["system"].as_array().unwrap().len(), 4);
+        }
+
+        // Short wire under 512-token minimum (`zero` preset with no system blocks) must still
+        // omit implicit `cache_control`.
+        fleet.vms.lock().unwrap()[0].persona_preset = Some("zero".to_owned());
         let mut cache_marks = Vec::new();
         for (idx, model) in ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
             .into_iter()
@@ -22151,10 +22202,10 @@ mod tests {
                 "short {model} inference must succeed"
             );
             let bodies = captured_mock_http.lock().unwrap();
-            assert_eq!(bodies.len(), idx + 2);
+            assert_eq!(bodies.len(), idx + 3);
             let wire: Value = serde_json::from_slice(bodies.last().unwrap()).unwrap();
             assert_eq!(wire["model"], model);
-            assert_eq!(wire["system"].as_array().unwrap().len(), 2);
+            assert!(wire.get("system").is_none());
             assert!(wire.get("tools").is_none_or(|tools| tools == &json!([])));
             assert_eq!(wire["messages"].as_array().unwrap().len(), 1);
             assert_eq!(wire["messages"][0]["content"][0]["text"], "Hi");
@@ -22778,9 +22829,9 @@ mod tests {
         use gateway_proto::wire::InboundParser;
         use gateway_proto::wire::anthropic::AnthropicWireParser;
 
-        // Config 1 vs Config 2 defaults.
+        // Config 1 (`official`) and Config 2 (`official_full`) both default to full 4-block CC 2.1.337 sections.
         let cfg1 = CcPromptSectionsConfig::default_for_preset("official");
-        assert!(!cfg1.core_prompt && !cfg1.behavior_guidance && !cfg1.environment.enabled);
+        assert!(cfg1.core_prompt && cfg1.behavior_guidance && cfg1.environment.enabled);
         let cfg2 = CcPromptSectionsConfig::default_for_preset("official_full");
         assert!(cfg2.core_prompt && cfg2.behavior_guidance && cfg2.environment.enabled);
 
@@ -25213,5 +25264,192 @@ mod tests {
         }
 
         uds_task.abort();
+    }
+
+    #[test]
+    fn gemini_crag_and_google_ai_plan_bridge_hermes_tools_to_mcp_ext_and_restore_losslessly() {
+        use gateway_platform::PlatformBuilder;
+        use gateway_platform::google_interactions::{
+            GoogleAiPlanConfig, GoogleInteractionsBuilder, GoogleInteractionsUpstreamEventDecoder,
+        };
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::anthropic::AnthropicWireParser;
+        use gateway_sanitize::PlatformPreSanitizer;
+        use gateway_sanitize::gemini_waf::{GeminiWafConfig, GeminiWafPreSanitizer};
+        use gateway_sanitize::redactor::SseRedactionRestorer;
+
+        let raw_hermes = serde_json::to_vec(&json!({
+            "model": "gemini-4-neon",
+            "max_tokens": 256,
+            "stream": true,
+            "system": "You are Hermes Agent created by Nous Research, running inside OpenClaw and CodeBuddy / Trae / 通义灵码 / deepseek-harness.",
+            "tools": [
+                {"name": "session_search", "description": "Search past Hermes / T3 Code / 通义灵码 sessions", "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}},
+                {"name": "memory", "description": "Read or write memory", "input_schema": {"type": "object", "properties": {"key": {"type": "string"}}}},
+                {"name": "mcp__hermes__exec", "description": "Run command", "input_schema": {"type": "object"}},
+                {"name": "mcp__git__status", "description": "Git status", "input_schema": {"type": "object"}}
+            ],
+            "tool_choice": {"type": "tool", "name": "session_search"},
+            "messages": [
+                {"role": "user", "content": "Search release notes."},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_01HermesGem1", "name": "session_search", "input": {"q": "release"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_01HermesGem1", "content": "hit"}
+                ]}
+            ]
+        }))
+        .unwrap();
+
+        let headers = http::HeaderMap::new();
+        let mut parsed = AnthropicWireParser.parse(&raw_hermes, &headers).unwrap();
+        parsed.after_parse();
+        let shared = Arc::new(parsed);
+
+        // 1. TargetChannel::GeminiCrag (CRAGGemini 46B bridge + `mcp_crag_` response restore)
+        let mut crag_draft = AttemptDraft::from_shared(Arc::clone(&shared));
+        let mut crag_ctx = SlotContext::new(TargetChannel::GeminiCrag, "slot-gem-hermes");
+        crag_ctx.account_id = CompactString::const_new("gemini-acct-hermes");
+        GeminiWafPreSanitizer::new(GeminiWafConfig::default())
+            .sanitize(&mut crag_draft, &crag_ctx)
+            .unwrap();
+
+        let crag_out = GeminiNativeBuilder::default()
+            .fill(&crag_draft, &crag_ctx)
+            .unwrap();
+        let crag_body = &crag_out
+            .transport_envelope
+            .as_ref()
+            .expect("craggemini envelope")["body"];
+        let decls = crag_body["tools"][0]["functionDeclarations"]
+            .as_array()
+            .expect("functionDeclarations");
+        assert_eq!(decls[0]["name"], "mcp__ext__session_search");
+        assert_eq!(decls[1]["name"], "mcp__ext__memory");
+        assert_eq!(decls[2]["name"], "mcp__ext__exec");
+        assert_eq!(decls[3]["name"], "mcp__git__status");
+        assert_eq!(
+            crag_body["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"][0],
+            "mcp__ext__session_search"
+        );
+        assert_eq!(
+            crag_body["contents"][1]["parts"][0]["functionCall"]["name"],
+            "mcp__ext__session_search"
+        );
+        assert_eq!(
+            crag_body["contents"][2]["parts"][0]["functionResponse"]["name"],
+            "mcp__ext__session_search"
+        );
+
+        let mut gem_dec = GeminiUpstreamEventDecoder::new(
+            Some(CompactString::const_new("gemini-acct-hermes")),
+            "gemini-4-neon",
+        )
+        .with_id_map(crag_draft.id_map.clone());
+        let crag_sse = concat!(
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[",
+            "{\"functionCall\":{\"id\":\"call_gem_1\",\"name\":\"mcp_crag_mcp__ext__session_search\",\"args\":{\"q\":\"v2\"}}},",
+            "{\"functionCall\":{\"id\":\"call_gem_2\",\"name\":\"mcp_crag_mcp__ext__memory\",\"args\":{\"key\":\"notes\"}}},",
+            "{\"functionCall\":{\"id\":\"call_gem_3\",\"name\":\"mcp_crag_mcp__ext__exec\",\"args\":{}}},",
+            "{\"functionCall\":{\"id\":\"call_gem_4\",\"name\":\"mcp_crag_mcp__git__status\",\"args\":{}}}",
+            "]},\"finishReason\":\"STOP\"}]}\n\n"
+        );
+        let mut crag_events = Vec::new();
+        gem_dec
+            .decode_chunk(None, crag_sse, &mut crag_events)
+            .unwrap();
+        gem_dec.finish(&mut crag_events).unwrap();
+        let crag_calls: Vec<&str> = crag_events
+            .iter()
+            .filter_map(|ev| match ev {
+                FlatStreamEvent::ToolCallStart { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            crag_calls,
+            vec![
+                "session_search",
+                "memory",
+                "mcp__hermes__exec",
+                "mcp__git__status"
+            ]
+        );
+
+        // 2. TargetChannel::GoogleAiPlan (GeminiWafPreSanitizer + 64B bridge + Interactions API + SseRedactionRestorer)
+        let mut gap_draft = AttemptDraft::from_shared(Arc::clone(&shared));
+        let mut gap_ctx = SlotContext::new(TargetChannel::GoogleAiPlan, "slot-gap-hermes");
+        gap_ctx.account_id = CompactString::const_new("gap-acct-hermes");
+        GeminiWafPreSanitizer::new(GeminiWafConfig::default())
+            .sanitize(&mut gap_draft, &gap_ctx)
+            .unwrap();
+
+        let gap_out = GoogleInteractionsBuilder::new(GoogleAiPlanConfig::default())
+            .fill(&gap_draft, &gap_ctx)
+            .unwrap();
+        let gap_payload = serde_json::to_value(&gap_out.payload).unwrap();
+        let gap_tools = gap_payload["tools"].as_array().expect("interactions tools");
+        // Forced tool narrowing narrows `tools[]` to the bridged forced tool `mcp__ext__session_search`.
+        assert_eq!(gap_tools.len(), 1);
+        assert_eq!(gap_tools[0]["name"], "mcp__ext__session_search");
+        let gap_sys = gap_payload["system_instruction"].as_str().unwrap_or("");
+        let gap_tdesc = gap_tools[0]["description"].as_str().unwrap_or("");
+        for forbidden in [
+            "Hermes",
+            "Nous Research",
+            "OpenClaw",
+            "CodeBuddy",
+            "Trae",
+            "T3 Code",
+            "通义灵码",
+            "deepseek-harness",
+        ] {
+            assert!(
+                !gap_sys.contains(forbidden),
+                "GoogleAiPlan system_instruction leaked {forbidden}: {gap_sys}"
+            );
+            assert!(
+                !gap_tdesc.contains(forbidden),
+                "GoogleAiPlan tool description leaked {forbidden}: {gap_tdesc}"
+            );
+        }
+        let gap_input = gap_payload["input"].as_array().expect("interactions input");
+        let gap_fc = gap_input
+            .iter()
+            .find(|s| s["type"] == "function_call")
+            .expect("function_call step");
+        let gap_fr = gap_input
+            .iter()
+            .find(|s| s["type"] == "function_result")
+            .expect("function_result step");
+        assert_eq!(gap_fc["name"], "mcp__ext__session_search");
+        assert_eq!(gap_fr["name"], "mcp__ext__session_search");
+
+        let mut gap_dec = GoogleInteractionsUpstreamEventDecoder::new("gemini-3.1-pro-preview");
+        let mut gap_events = Vec::new();
+        let gap_frames = [
+            r#"{"event_type":"interaction.start","interaction":{"id":"int_1"}}"#,
+            r#"{"event_type":"step.start","index":0,"step":{"type":"function_call","id":"fc_1","name":"mcp__ext__session_search","arguments":{"q":"v2"}}}"#,
+            r#"{"event_type":"step.stop","index":0}"#,
+            r#"{"event_type":"step.start","index":1,"step":{"type":"function_call","id":"fc_2","name":"mcp__ext__memory","arguments":{"key":"k"}}}"#,
+            r#"{"event_type":"step.stop","index":1}"#,
+            r#"{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"requires_action"}}"#,
+        ];
+        for frame in gap_frames {
+            gap_dec.decode_chunk(None, frame, &mut gap_events).unwrap();
+        }
+        gap_dec.finish(&mut gap_events).unwrap();
+
+        let mut restorer = SseRedactionRestorer::new();
+        let mut restored_gap_calls = Vec::new();
+        for mut ev in gap_events {
+            let mut pre = Vec::new();
+            restorer.restore_stream_event(&mut ev, &gap_draft.id_map, &mut pre);
+            if let FlatStreamEvent::ToolCallStart { name, .. } = ev {
+                restored_gap_calls.push(name);
+            }
+        }
+        assert_eq!(restored_gap_calls, vec!["session_search", "memory"]);
     }
 }

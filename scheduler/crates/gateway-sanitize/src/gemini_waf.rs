@@ -30,7 +30,7 @@ use compact_str::CompactString;
 use gateway_ir::{
     AttemptDraft, DirectiveOrigin, DirectivePos, FenceProtectionMode, FlatBlock, FlatItem,
     FlatMedia, FlatRole, FlatTextVisitor, MediaKind, MediaSource, OfficialHarnessKind, SealedBlob,
-    SlotContext, SystemDirective, TextVisitorScope, ToolChoice, VendorProto,
+    SlotContext, SystemDirective, TargetChannel, TextVisitorScope, ToolChoice, VendorProto,
     transform_with_protection,
 };
 use regex::{Captures, Regex, RegexBuilder};
@@ -342,6 +342,8 @@ pub struct GeminiWafConfig {
     pub rewrite_codemode: bool,
     #[serde(default = "default_true")]
     pub sanitize_tools_description: bool,
+    #[serde(default = "default_true")]
+    pub tool_name_rewrite: bool,
     #[serde(default)]
     pub data_url_mode: DataUrlMode,
     #[serde(default)]
@@ -378,6 +380,7 @@ impl Default for GeminiWafConfig {
             rewrite_agent_guidelines: true,
             rewrite_codemode: true,
             sanitize_tools_description: true,
+            tool_name_rewrite: true,
             data_url_mode: DataUrlMode::Attach,
             waf_custom_rules: Vec::new(),
             escape_slashes: SlashEscapeMode::None,
@@ -512,6 +515,14 @@ impl GeminiWafConfig {
     }
 
     fn apply_compatibility_fields(&mut self, compat: &serde_json::Map<String, Value>) {
+        if let Some(rewrite) = compat
+            .get("tool_name_rewrite")
+            .or_else(|| compat.get("toolNameRewrite"))
+            .or_else(|| compat.get("gemini_tool_name_rewrite"))
+            .and_then(Value::as_bool)
+        {
+            self.tool_name_rewrite = rewrite;
+        }
         if let Some(preserve) = compat
             .get("craggemini_preserve_thought_signatures")
             .and_then(Value::as_bool)
@@ -1692,6 +1703,19 @@ impl GeminiWafPreSanitizer {
     /// Step E (C5): Prune empty non-thinking text blocks, hoist `Thinking` blocks first per
     /// `Assistant` turn, and resolve agy bridge `toolSummary` parameter collisions in `draft.id_map`.
     pub fn apply_post_processing(&self, draft: &mut AttemptDraft) {
+        self.apply_post_processing_with_config(
+            draft,
+            &self.config,
+            gateway_proto::wire::gemini::MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN,
+        );
+    }
+
+    fn apply_post_processing_with_config(
+        &self,
+        draft: &mut AttemptDraft,
+        cfg: &GeminiWafConfig,
+        max_wire_tool_len: usize,
+    ) {
         // 1. Prune directives that became whitespace-only (unless carrying turn_controls).
         if draft.directives().iter().any(|d| {
             d.text.trim().is_empty()
@@ -1729,14 +1753,15 @@ impl GeminiWafPreSanitizer {
         // 3. Hoist `Thinking` items to the start of each contiguous `Assistant` segment.
         hoist_thinking_blocks_first(draft);
 
-        // 4. Register deterministic 46-byte CRAGGemini wire tool names in `draft.id_map` so long
-        //    (>46B) or special-char tool names round-trip losslessly across tool turns without
-        //    double-truncation or collision in `agy` (`mcp_crag_<wire>` <= 55B, and even a
-        //    defensive `mcp_crag_<8hex>_<wire>` <= 64B).
+        // 4. Register deterministic 46-byte CRAGGemini wire tool names in `draft.id_map` so
+        //    non-MCP / third-party harness tools bridge through valid 3-segment `mcp__ext__*`
+        //    aliases and long (>46B) or special-char tool names round-trip losslessly across tool
+        //    turns without double-truncation or collision in `agy` (`mcp_crag_<wire>` <= 55B, and
+        //    even a defensive `mcp_crag_<8hex>_<wire>` <= 64B).
         //    NOTE: Do NOT rename `toolSummary` -> `_client_toolSummary` outbound; CRAGGemini
         //    strips/recovers client `toolSummary` natively so Google sees only official `agy`
         //    `toolSummary` with zero `_client_toolSummary` fingerprint.
-        register_crag_gemini_wire_tool_names(draft);
+        register_gemini_wire_tool_names(draft, max_wire_tool_len, cfg.tool_name_rewrite);
     }
 }
 
@@ -1751,7 +1776,15 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
             return Ok(());
         }
 
-        let cfg = self.resolve_effective_config(draft);
+        let is_google_ai_plan = ctx.channel == TargetChannel::GoogleAiPlan;
+        let mut cfg = self.resolve_effective_config(draft);
+        if is_google_ai_plan {
+            // Google AI Plan Interactions API carries `system_instruction` natively, preserves
+            // `thought.signature` / `thoughtSignature`, and enforces a 64B wire tool-name ceiling.
+            cfg.preserve_thought_signatures = true;
+            cfg.system_placement = SystemPlacementMode::System;
+            cfg.escape_slashes = SlashEscapeMode::None;
+        }
         draft.preserve_thinking_signatures = cfg.preserve_thought_signatures;
         if !cfg.preserve_thought_signatures {
             strip_gemini_thought_signatures(draft);
@@ -1824,9 +1857,14 @@ impl PlatformPreSanitizer for GeminiWafPreSanitizer {
             apply_slash_escaping(draft, cfg.escape_slashes);
         }
 
-        // Step E (Post): empty block pruning, `Thinking` hoist-first, & `toolSummary` collision remap
+        // Step E (Post): empty block pruning, `Thinking` hoist-first, & wire tool-name bridging
         // AFTER `Place` so `AfterItem(idx)` indices remain exact!
-        self.apply_post_processing(draft);
+        let max_wire_tool_len = if is_google_ai_plan {
+            gateway_proto::wire::gemini::MAX_DIRECT_GEMINI_WIRE_TOOL_NAME_LEN
+        } else {
+            gateway_proto::wire::gemini::MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN
+        };
+        self.apply_post_processing_with_config(draft, &cfg, max_wire_tool_len);
 
         // Step F (Session-switch purification, aligned with Node `resetInboundRequestFeaturesForFailover`):
         // When switching Google accounts or running on a post-switch purified session, strip stale
@@ -2746,6 +2784,9 @@ fn compute_deconflict_system_host_tags(
     ctx: &SlotContext,
     cfg: &GeminiWafConfig,
 ) -> bool {
+    if ctx.channel == TargetChannel::GoogleAiPlan {
+        return false;
+    }
     let effective_preset = ctx
         .persona_preset
         .as_deref()
@@ -4527,7 +4568,7 @@ static RE_OPENCLAW_HERMES_IDENTITY_CJK: LazyLock<Regex> = LazyLock::new(|| {
 /// `test-harness`, `eval-harness`, or `benchmark-harness` are never touched.
 const COMPETITOR_HARNESS_PREFIX_PATTERN: &str = concat!(
     r"(?:deepseek|claude|anthropic|codex|openai|opencode|openclaw|clawdbot|moltbot|hermes|",
-    r"cursor|cline|roo[-_ ]?code|kilo[-_ ]?code|kilocode|windsurf|aider|workbuddy|zcode|",
+    r"cursor|cline|roo[-_ ]?code|kilo[-_ ]?code|kilocode|windsurf|aider|workbuddy|codebuddy|trae|t3[-_ ]?code|zcode|",
     r"qwen|qwq|kimi|moonshot|minimax|chatglm|glm|llama|mistral|mixtral|codestral|devstral|",
     r"grok|xai|doubao|hunyuan|ernie|baichuan|internlm|nemotron|oh[-_ ]?my[-_ ]?pi|",
     r"pi[-_ ]?coding[-_ ]?agent|dsh)"
@@ -4572,7 +4613,7 @@ static RE_STRUCTURED_IDENTITY_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
         r"|\brunning[ \t]+(?:inside|in|within|on)\b",
         r"|\bintegrated[ \t]+(?:into|in)\b",
         r"|(?:由|开发|研发|制作|构建|训练|推出|驱动|基于|运行[在于])",
-        r"|\b(?:jeikcode|zcode|workbuddy|opencode|openclaw|clawdbot|moltbot|claude(?:[ \t]+code|[ \t]+agent)?|cursor|cascade|codeium|cline|roo[ \t]+code|aider|kilocode|hermes|nous[ \t]+research|codex|devin|dsh|deepseek|kimi|moonshot|minimax|hailuo|zhipu|zhipuai|chatglm|glm-[0-9]|meta[ \t]+(?:ai|llama)|(?:code[ \t]?)?llama|qwen|qwq|mistral|mixtral|codestral|devstral|cohere|grok|xai|baichuan|stepfun|internlm|hunyuan|doubao|ernie|nemotron)\b",
+        r"|\b(?:jeikcode|zcode|workbuddy|codebuddy|trae|t3[ \t_-]?code|opencode|openclaw|clawdbot|moltbot|claude(?:[ \t]+code|[ \t]+agent)?|cursor|cascade|codeium|cline|roo[ \t]+code|aider|kilocode|hermes|nous[ \t]+research|codex|devin|dsh|deepseek|kimi|moonshot|minimax|hailuo|zhipu|zhipuai|chatglm|glm-[0-9]|meta[ \t]+(?:ai|llama)|(?:code[ \t]?)?llama|qwen|qwq|mistral|mixtral|codestral|devstral|cohere|grok|xai|baichuan|stepfun|internlm|hunyuan|doubao|ernie|nemotron)\b",
         r"|(?:深度求索|月之暗面|智谱清言|智谱华章|智谱|稀宇|海螺|通义|文心|豆包|混元|零一万物|百川|阶跃星辰|书生浦语|讯飞星火)",
         r"|\b[\w'\-]+(?:code|studio|claw|buddy|pilot|devin|droid)\b",
         r")[^\r\n]*)"
@@ -4622,7 +4663,7 @@ static RE_KNOWN_CLIENT_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
         r"|cline(?:[ \t]*,[ \t]*an?[ \t]+(?:highly[ \t]+skilled[ \t]+)?software[ \t]+engineer(?:[ \t]+with[ \t]+extensive[ \t]+knowledge[ \t]+in[ \t]+many[ \t]+programming[ \t]+languages)?)?",
         r"|roo[ \t]+code|kilo[ \t]+code",
         r"|(?:factory[ \t]+)?droid(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{1,100}?\b(?:agent|assistant|engineer)\b)?",
-        r"|(?:kiro|trae|zed[ \t]+ai|openhands|goose|hermes)(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{1,100}?\b(?:agent|assistant|ide|editor|engineer|cli)\b)?",
+        r"|(?:kiro|trae|codebuddy|t3[ \t_-]?code|zed[ \t]+ai|openhands|goose|hermes)(?:[ \t]*,[ \t]*[^.!?。！？\r\n<>]{1,100}?\b(?:agent|assistant|ide|editor|engineer|cli)\b)?",
         r"|(?:continue|amp|roo|pi)[ \t]*,[ \t]*(?:an?[ \t]+|the[ \t]+)?(?:open[- ]source[ \t]+|agentic[ \t]+|interactive[ \t]+|autonomous[ \t]+|highly[ \t]+skilled[ \t]+)?(?:(?:ai|coding|software|programming|cli|ide|code|developer|research)[ \t]+){1,2}(?:assistant|agent|tool|engineer|model|ide|cli)",
         r"|aider(?:[ \t]*,[ \t]*an?[ \t]+expert[ \t]+software[ \t]+engineer)?",
         r"|kilocode(?:[ \t]*,[ \t]*an?[ \t]+ai[ \t]+coding[ \t]+assistant)?",
@@ -4633,7 +4674,7 @@ static RE_KNOWN_CLIENT_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
         r"|([A-Za-z][A-Za-z0-9_'\-]+(?:code|studio|claw|buddy|pilot|devin|droid))(?:[ \t]*,[ \t]*(?:an?[ \t]+|the[ \t]+)?(?:(?:powerful|capable|versatile|helpful|intelligent|interactive|autonomous|agentic|expert|trusted|personal|ai|coding|software|programming|cli|ide|general[- ]purpose)[ \t,-]+){1,4}(?:assistant|agent|cli|tool|engineer|programmer|companion|harness)\b|[ \t]+(?:ai[ \t]+)?(?:coding[ \t]+)?(?:agent|assistant))?",
         r"|pi(?:[ \t]+(?:ai[ \t]+)?(?:coding[ \t]+)?(?:agent|assistant))?",
         r")\b",
-        r"|(?:你是|我是)[ \t]*(?:claude[ \t]*code|opencode|openai[ \t]*codex|codex|cursor|cline|roo[ \t]*code|kilo[ \t]*code|windsurf|cascade|github[ \t]*copilot|aider|gemini[ \t]*cli|gemini[ \t]*code[ \t]+assist|factory[ \t]*droid|kiro|trae|openclaw|deepseek|深度求索|kimi|月之暗面|minimax|稀宇科技|海螺[ \t]*ai|chatglm|glm-[0-9]+|智谱清言|智谱华章|智谱|qwen|通义千问|通义灵码|mistral|mixtral|codestral|devstral|grok|豆包|文心一言|文心快码|腾讯混元|混元|讯飞星火|百川|书生浦语|阶跃星辰|零一万物)(?:[ \t]*[，,]?[ \t]*(?:一个|一款)?(?:开源)?(?:大语言模型|大模型|智能助手|编程助手|ai[ \t]*助手))?",
+        r"|(?:你是|我是)[ \t]*(?:claude[ \t]*code|opencode|openai[ \t]*codex|codex|cursor|cline|roo[ \t]*code|kilo[ \t]*code|windsurf|cascade|github[ \t]*copilot|aider|gemini[ \t]*cli|gemini[ \t]*code[ \t]+assist|factory[ \t]*droid|kiro|trae|codebuddy|t3[ \t_-]?code|openclaw|deepseek|深度求索|kimi|月之暗面|minimax|稀宇科技|海螺[ \t]*ai|chatglm|glm-[0-9]+|智谱清言|智谱华章|智谱|qwen|通义千问|通义灵码|mistral|mixtral|codestral|devstral|grok|豆包|文心一言|文心快码|腾讯混元|混元|讯飞星火|百川|书生浦语|阶跃星辰|零一万物)(?:[ \t]*[，,]?[ \t]*(?:一个|一款)?(?:开源)?(?:大语言模型|大模型|智能助手|编程助手|ai[ \t]*助手))?",
         r")([.,，。!?！？;；]?)"
     ))
     .unwrap()
@@ -4727,6 +4768,10 @@ static RE_CLI_HARNESS_PROSE: LazyLock<Regex> = LazyLock::new(|| {
         r#"|https?://(?:www\.)?workbuddy\.cn(?:/[^\s`'"<>)]*)?"#,
         r"|\bWorkBuddy\s+Desktop\b",
         r"|\bWorkBuddy(?:'s|’s)?\b",
+        r"|\bCodeBuddy(?:'s|’s)?\b",
+        r"|\bT3[ \t_-]?Code(?:'s|’s)?\b",
+        r"|\bTrae(?:[ \t]+(?:IDE|Builder|AI))?(?:'s|’s)?\b",
+        r"|通义灵码|文心快码|豆包[ \t]*MarsCode|华为云[ \t]*CodeArts|美团[ \t]*NoCode|快手[ \t]*Kwaipilot|\bTongyi[ \t]+Lingma\b|\bMarsCode\b",
         r"|\b(?:Cursor\s+Agent|Cline|Roo\s+Code|Windsurf|Aider)\b",
         r"|\bCodex\b",
         r"|\bAnthropic(?:'s|’s)?\b",
@@ -4775,7 +4820,7 @@ static RE_LEADING_BRACKET_MARKER_LINE: LazyLock<Regex> =
 
 static RE_COMPETITOR_TOOL_NAME_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)(^|[_\-.])(openclaw|clawdbot|moltbot|hermes[_-]?agent|hermes|deepseek[_-]?harness|deepseek|claude[_-]?code|claude|anthropic|codex[_-]?cli|codex|openai|oh[_-]?my[_-]?pi|pi[_-]?coding[_-]?agent|workbuddy|opencode)([_\-.]|$)",
+        r"(?i)(^|[_\-.])(openclaw|clawdbot|moltbot|hermes[_-]?agent|hermes|t3[_-]?code|deepseek[_-]?harness|deepseek|claude[_-]?code|claude|anthropic|codex[_-]?cli|codex|openai|oh[_-]?my[_-]?pi|pi[_-]?coding[_-]?agent|workbuddy|opencode)([_\-.]|$)",
     )
     .unwrap()
 });
@@ -6391,6 +6436,16 @@ fn scrub_cli_harness_and_phrases(
                     || lower.contains("moltbot")
                     || lower.contains("hermes")
                     || lower.contains("nous research")
+                    || lower.contains("codebuddy")
+                    || lower.contains("trae")
+                    || lower.starts_with("t3")
+                    || raw.contains("通义灵码")
+                    || raw.contains("文心快码")
+                    || raw.contains("华为云")
+                    || raw.contains("美团")
+                    || raw.contains("快手")
+                    || lower.contains("tongyi")
+                    || lower.contains("marscode")
                 {
                     "Antigravity CLI".to_owned()
                 } else if lower.contains("workbuddy.cn") {
@@ -7173,10 +7228,73 @@ fn scrub_competitor_wire_tool_name(raw: &str) -> String {
     cur
 }
 
-fn register_crag_gemini_wire_tool_names(draft: &mut AttemptDraft) {
-    use gateway_proto::wire::gemini::{
-        MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN, make_gemini_wire_tool_name,
-    };
+fn is_gemini_competitor_mcp_server(srv: &str) -> bool {
+    gateway_proto::body_prep::is_third_party_harness_mcp_server(srv)
+        || RE_COMPETITOR_TOOL_NAME_TOKEN.is_match(srv)
+}
+
+fn sanitize_gemini_ext_suffix(raw: &str) -> String {
+    let normalized = raw
+        .strip_prefix("mcp__")
+        .map(|rest| format!("mcp_{rest}"))
+        .unwrap_or_else(|| raw.to_owned());
+    let mut suffix = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            suffix.push(ch);
+        } else {
+            suffix.push('_');
+        }
+    }
+    if suffix.is_empty() {
+        suffix.push_str("tool");
+    }
+    suffix
+}
+
+/// Compute the pre-cap wire tool name candidate for Gemini subscription routes (`GeminiCrag` &
+/// `GoogleAiPlan`), aligned with the Anthropic `mcp__ext__*` bridge:
+/// - Already-valid 3-segment `mcp__<server>__<tool>` tools with benign servers stay 3-segment
+///   (scrubbing competitor tokens inside `<tool>` if present) so MCP tools are never double-wrapped.
+/// - Competitor / third-party harness MCP servers (`mcp__hermes__*`, `mcp__openclaw__*`,
+///   `mcp__clawdbot__*`, `mcp__t3-code__*`, `mcp__deepseek_harness__*`, `mcp__claude_code__*`, etc.)
+///   bridge to `mcp__ext__<scrubbed_tool>`.
+/// - Every other non-MCP tool (bare harness built-ins such as `session_search`, `memory`, `terminal`,
+///   `Bash`, `Read`, malformed 2-segment `mcp__foo`, dotted/slashed names) bridges to valid
+///   3-segment `mcp__ext__<sanitized_scrubbed_name>`.
+///
+/// Returns `(candidate, is_preserved_direct_mcp)`.
+fn gemini_mcp_bridge_candidate(orig: &str) -> (String, bool) {
+    if let Some((srv, tool_part)) =
+        gateway_proto::body_prep::parse_three_segment_mcp_name_unbounded(orig)
+    {
+        let scrubbed_tool = scrub_competitor_wire_tool_name(tool_part);
+        if is_gemini_competitor_mcp_server(srv) {
+            let suffix = sanitize_gemini_ext_suffix(&scrubbed_tool);
+            return (format!("mcp__ext__{suffix}"), false);
+        }
+        let candidate = format!("mcp__{srv}__{scrubbed_tool}");
+        let preserved = candidate == orig;
+        return (candidate, preserved);
+    }
+    let scrubbed = scrub_competitor_wire_tool_name(orig);
+    let suffix = sanitize_gemini_ext_suffix(&scrubbed);
+    (format!("mcp__ext__{suffix}"), false)
+}
+
+/// Register deterministic wire tool-name mappings in `draft.id_map` for Gemini subscription routes
+/// (`TargetChannel::GeminiCrag` with 46B budget and `TargetChannel::GoogleAiPlan` with 64B budget).
+///
+/// When `bridge_to_mcp_ext` is `true` (default, controlled by `routing.compatibility.tool_name_rewrite`),
+/// non-MCP / third-party harness tools are bridged onto 3-segment `mcp__ext__*` aliases (matching
+/// the Anthropic route) while preserving benign 3-segment `mcp__<server>__<tool>` names and keeping
+/// every wire name strictly inside `max_len` with lossless round-trip restoration via `draft.id_map`.
+pub fn register_gemini_wire_tool_names(
+    draft: &mut AttemptDraft,
+    max_len: usize,
+    bridge_to_mcp_ext: bool,
+) {
+    use gateway_proto::wire::gemini::make_gemini_wire_tool_name_with_seed;
 
     let mut ordered_raw: Vec<String> = Vec::new();
     let mut seen_raw: HashSet<String> = HashSet::new();
@@ -7217,17 +7335,37 @@ fn register_crag_gemini_wire_tool_names(draft: &mut AttemptDraft) {
     }
 
     let mut used_wire: HashSet<String> = HashSet::with_capacity(ordered_raw.len());
-    let mut mappings: Vec<(String, String)> = Vec::new();
+    let mut pending: Vec<(String, String)> = Vec::with_capacity(ordered_raw.len());
+
+    // Pass 1: preserve existing mappings (idempotency across retries/re-sanitization) and reserve
+    // already-valid benign 3-segment MCP names that fit inside `max_len` verbatim so a bare tool
+    // like `foo` can never steal an explicit `mcp__ext__foo` slot regardless of declaration order.
     for orig in ordered_raw {
         let existing = draft.id_map.to_upstream_tool_name(&orig);
         if existing != orig.as_str() {
             used_wire.insert(existing.to_owned());
             continue;
         }
-        let scrubbed_orig = scrub_competitor_wire_tool_name(&orig);
-        let wire = make_gemini_wire_tool_name(
-            &scrubbed_orig,
-            MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN,
+        if bridge_to_mcp_ext {
+            let (candidate, preserved_direct) = gemini_mcp_bridge_candidate(&orig);
+            if preserved_direct && candidate.len() <= max_len && !used_wire.contains(&candidate) {
+                used_wire.insert(candidate);
+                continue;
+            }
+            pending.push((orig, candidate));
+        } else {
+            let scrubbed_orig = scrub_competitor_wire_tool_name(&orig);
+            pending.push((orig, scrubbed_orig));
+        }
+    }
+
+    // Pass 2: assign bounded, collision-free wire names for all remaining tools.
+    let mut mappings: Vec<(String, String)> = Vec::new();
+    for (orig, candidate) in pending {
+        let wire = make_gemini_wire_tool_name_with_seed(
+            &candidate,
+            Some(&orig),
+            max_len,
             Some(&mut used_wire),
         );
         if !wire.is_empty() && wire != orig {
@@ -9961,11 +10099,11 @@ mod tests {
         assert!(!all_text1.contains("Claude Code"), "{all_text1}");
         assert!(all_text1.contains("/workspace/AGENTS.md"), "{all_text1}");
 
-        // Lossless tool-name brand scrubbing via `draft.id_map`:
+        // Lossless tool-name brand scrubbing & `mcp__ext__*` bridging via `draft.id_map`:
         let wire_tool = draft1.id_map.to_upstream_tool_name("mcp__openclaw__exec");
-        assert_eq!(wire_tool, "mcp__agent__exec");
+        assert_eq!(wire_tool, "mcp__ext__exec");
         assert_eq!(
-            draft1.id_map.to_client_tool_name("mcp__agent__exec"),
+            draft1.id_map.to_client_tool_name("mcp__ext__exec"),
             "mcp__openclaw__exec"
         );
 
@@ -10466,12 +10604,12 @@ mod tests {
             "Turn 2 user prose mentioning deepseek-harness and DeepSeek-Harness stays verbatim."
         );
 
-        // Tool name + descriptions scrubbed
+        // Tool name bridged to `mcp__ext__*` + descriptions scrubbed
         assert_eq!(
             draft
                 .id_map
                 .to_upstream_tool_name("mcp__deepseek_harness__run"),
-            "mcp__agent__run"
+            "mcp__ext__run"
         );
         let tool_desc = draft.tools()[0].description.as_deref().unwrap();
         assert_eq!(tool_desc, "Execute task inside antigravity or Antigravity.");
@@ -10614,14 +10752,14 @@ mod tests {
             );
         }
 
-        // Tools scrubbed & wire tool names mapped cleanly
+        // Tools scrubbed & wire tool names bridged cleanly to `mcp__ext__*`
         assert_eq!(
             draft.id_map.to_upstream_tool_name("mcp__hermes__exec"),
-            "mcp__agent__exec"
+            "mcp__ext__exec"
         );
         assert_eq!(
             draft.id_map.to_upstream_tool_name("mcp__clawdbot__send"),
-            "mcp__agent__send"
+            "mcp__ext__send"
         );
         let desc0 = draft.tools()[0].description.as_deref().unwrap();
         assert_eq!(desc0, "Execute inside Antigravity CLI.");
@@ -10668,5 +10806,386 @@ mod tests {
             };
             assert_eq!(out, expected, "proto={proto:?}");
         }
+    }
+
+    #[test]
+    fn gemini_mcp_ext_tool_bridge_rewrites_hermes_and_third_party_tools_within_46b_and_64b_budgets()
+    {
+        let sanitizer = GeminiWafPreSanitizer::default();
+
+        // 1. CRAGGemini (46B budget): bare Hermes/CC built-ins, malformed 2-segment MCP,
+        //    dotted/slashed names, brand-bearing names, and harness MCP servers bridge to
+        //    3-segment `mcp__ext__*`; benign 3-segment MCP names stay preserved and pre-reserved.
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "gemini-4-neon",
+            true,
+        ));
+        req.items
+            .push(FlatItem::user_text(0, "Check past sessions."));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "call_1".to_owned(),
+                name: "session_search".to_owned(),
+                args_json: r#"{"query":"release"}"#.to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 2,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: "call_1".to_owned(),
+                tool_name: Some("session_search".to_owned()),
+                output_text: "found 2 sessions".to_owned(),
+                attachments: Vec::new(),
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        let long_bare = "kubernetes_cluster_rollout_status_with_summary_and_diagnostics_v2";
+        let tool_names = [
+            "session_search",
+            "memory",
+            "terminal",
+            "Bash",
+            "mcp__foo",
+            "my.tool:v1",
+            "hermes_search",
+            "mcp__hermes__exec",
+            "mcp__openclaw__exec",
+            "mcp__t3-code__run",
+            "mcp__git__status",
+            // Declared AFTER bare `memory`: pass-1 reservation must let explicit `mcp__ext__memory`
+            // keep its exact wire name while bare `memory` gets a deterministic hash suffix.
+            "mcp__ext__memory",
+            long_bare,
+        ];
+        for name in tool_names {
+            req.tools
+                .push(FlatToolDef::function(name, None, json!({"type": "object"})));
+        }
+        req.tool_choice = ToolChoice::Tool {
+            name: "session_search".to_owned(),
+        };
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req.clone()));
+        sanitizer.sanitize(&mut draft, &make_gemini_ctx()).unwrap();
+
+        assert_eq!(
+            draft.id_map.to_upstream_tool_name("session_search"),
+            "mcp__ext__session_search"
+        );
+        assert_eq!(
+            draft.id_map.to_client_tool_name("mcp__ext__session_search"),
+            "session_search"
+        );
+        assert_eq!(
+            draft.id_map.to_upstream_tool_name("terminal"),
+            "mcp__ext__terminal"
+        );
+        assert_eq!(draft.id_map.to_upstream_tool_name("Bash"), "mcp__ext__Bash");
+        assert_eq!(
+            draft.id_map.to_upstream_tool_name("mcp__foo"),
+            "mcp__ext__mcp_foo"
+        );
+        assert_eq!(
+            draft.id_map.to_upstream_tool_name("my.tool:v1"),
+            "mcp__ext__my_tool_v1"
+        );
+        assert_eq!(
+            draft.id_map.to_upstream_tool_name("hermes_search"),
+            "mcp__ext__agent_search"
+        );
+        assert_eq!(
+            draft.id_map.to_upstream_tool_name("mcp__t3-code__run"),
+            "mcp__ext__run"
+        );
+        assert_eq!(
+            draft.id_map.to_upstream_tool_name("mcp__git__status"),
+            "mcp__git__status"
+        );
+
+        // Pass-1 reservation: explicit `mcp__ext__memory` stays verbatim; bare `memory` gets a
+        // distinct `mcp__ext__memory_<8hex>` wire name so reverse mapping never double-restores.
+        assert_eq!(
+            draft.id_map.to_upstream_tool_name("mcp__ext__memory"),
+            "mcp__ext__memory"
+        );
+        let wire_memory = draft.id_map.to_upstream_tool_name("memory").to_owned();
+        assert!(
+            wire_memory.starts_with("mcp__ext__memory_") && wire_memory.len() <= 46,
+            "unexpected wire name for bare memory: {wire_memory}"
+        );
+        assert_eq!(draft.id_map.to_client_tool_name(&wire_memory), "memory");
+        assert_eq!(
+            draft.id_map.to_client_tool_name("mcp__ext__memory"),
+            "mcp__ext__memory"
+        );
+
+        // Collision between `mcp__hermes__exec` and `mcp__openclaw__exec` produces distinct
+        // `mcp__ext__exec*` names and lossless round-trip restoration.
+        let wire_hermes_exec = draft
+            .id_map
+            .to_upstream_tool_name("mcp__hermes__exec")
+            .to_owned();
+        let wire_openclaw_exec = draft
+            .id_map
+            .to_upstream_tool_name("mcp__openclaw__exec")
+            .to_owned();
+        assert_eq!(wire_hermes_exec, "mcp__ext__exec");
+        assert!(
+            wire_openclaw_exec.starts_with("mcp__ext__exec_") && wire_openclaw_exec.len() <= 46,
+            "unexpected collision wire name: {wire_openclaw_exec}"
+        );
+        assert_ne!(wire_hermes_exec, wire_openclaw_exec);
+        assert_eq!(
+            draft.id_map.to_client_tool_name(&wire_hermes_exec),
+            "mcp__hermes__exec"
+        );
+        assert_eq!(
+            draft.id_map.to_client_tool_name(&wire_openclaw_exec),
+            "mcp__openclaw__exec"
+        );
+
+        // Long bare tool stays inside 46B budget with `mcp__ext__` prefix and preserves substring.
+        let wire_long = draft.id_map.to_upstream_tool_name(long_bare).to_owned();
+        assert!(wire_long.starts_with("mcp__ext__"), "{wire_long}");
+        assert!(wire_long.len() <= 46, "{wire_long} exceeded 46B");
+        assert!(wire_long.contains("kubernetes_cluster"), "{wire_long}");
+        assert_eq!(draft.id_map.to_client_tool_name(&wire_long), long_bare);
+
+        // Pass-2 idempotency: re-running sanitizer does not double-prefix or mutate mappings.
+        sanitizer.sanitize(&mut draft, &make_gemini_ctx()).unwrap();
+        assert_eq!(
+            draft.id_map.to_upstream_tool_name("session_search"),
+            "mcp__ext__session_search"
+        );
+        assert_eq!(draft.id_map.to_upstream_tool_name("memory"), wire_memory);
+        assert_eq!(draft.id_map.to_upstream_tool_name(long_bare), wire_long);
+
+        // 2. Explicit `compatibility.tool_name_rewrite = false` disables `mcp__ext__*` bridging
+        //    while retaining competitor brand scrubbing & 46B wire length safety.
+        let cfg_off = GeminiWafConfig::from_routing_json(&json!({
+            "compatibility": { "tool_name_rewrite": false }
+        }));
+        assert!(!cfg_off.tool_name_rewrite);
+        let mut draft_off = AttemptDraft::from_shared(Arc::new(req.clone()));
+        GeminiWafPreSanitizer::new(cfg_off)
+            .sanitize(&mut draft_off, &make_gemini_ctx())
+            .unwrap();
+        assert_eq!(
+            draft_off.id_map.to_upstream_tool_name("session_search"),
+            "session_search"
+        );
+        assert_eq!(
+            draft_off.id_map.to_upstream_tool_name("mcp__hermes__exec"),
+            "mcp__agent__exec"
+        );
+        assert!(draft_off.id_map.to_upstream_tool_name(long_bare).len() <= 46);
+
+        // 3. Google AI Plan (full GeminiWafPreSanitizer with 64B ceiling, system_instruction preserved,
+        //    thought.signature preserved, and Diff G1 brands scrubbed in system & tools[].description).
+        let mut g1_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "gemini-4-neon",
+            true,
+        ));
+        g1_req.directives.push(SystemDirective::custom_leading(
+            concat!(
+                "You are Hermes Agent created by Nous Research, running inside OpenClaw and CodeBuddy / Trae / 通义灵码 / deepseek-harness.\n",
+                "Follow Trae, CodeBuddy, T3 Code, t3-code, and t3_code workspace rules; keep extrae, trae_var, my_t3_code, and `Trae` untouched.\n",
+                "```js\nconst keep = 'CodeBuddy / Trae / T3 Code / 通义灵码';\n```"
+            ),
+        ));
+        g1_req.tools.push(FlatToolDef::function(
+            "terminal",
+            Some("CodeBuddy / Trae / 通义灵码 shell runner (keep `通义灵码` in code).".to_owned()),
+            json!({"type": "object"}),
+        ));
+        g1_req.tools.push(FlatToolDef::function(
+            "mcp__t3-code__apply",
+            Some("T3 Code / t3-code / t3_code MCP patch applier.".to_owned()),
+            json!({"type": "object"}),
+        ));
+        g1_req.tools.push(FlatToolDef::function(
+            long_bare,
+            Some("Overlong tool name from Hermes.".to_owned()),
+            json!({"type": "object"}),
+        ));
+        g1_req.items.push(FlatItem::user_text(0, "check status"));
+        g1_req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("Checking tools first.".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Gemini,
+                    None,
+                    "sig_mock_thought_001",
+                )),
+                sealed: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        g1_req.after_parse();
+
+        // 3a. GeminiCrag (Diff G1): scrubs CodeBuddy, Trae, T3 Code, 通义灵码 in system & tools[].description
+        let mut crag_g1_draft = AttemptDraft::from_shared(Arc::new(g1_req.clone()));
+        sanitizer
+            .sanitize(&mut crag_g1_draft, &make_gemini_ctx())
+            .unwrap();
+        let extract_sys = |d: &AttemptDraft| -> String {
+            if let Some(dir) = d.directives().first() {
+                return dir.text.clone();
+            }
+            d.items()
+                .iter()
+                .find_map(|it| match &it.block {
+                    FlatBlock::Text { text, .. } if text.contains("<attached_system_prompt>") => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                })
+                .expect("relocated system prompt text")
+        };
+        let crag_sys = extract_sys(&crag_g1_draft);
+        for forbidden in [
+            "CodeBuddy",
+            "Trae",
+            "T3 Code",
+            "t3-code",
+            "t3_code",
+            "通义灵码",
+            "deepseek-harness",
+        ] {
+            // Allow my_t3_code explicitly even if t3_code is forbidden
+            if forbidden == "t3_code" && crag_sys.contains("my_t3_code") {
+                continue;
+            }
+            let outside_code = crag_sys.split("```js").next().unwrap_or("");
+            let outside_inline = outside_code.replace("`Trae`", "");
+            assert!(
+                !outside_inline.contains(forbidden),
+                "GeminiCrag system leaked {forbidden}: {crag_sys}"
+            );
+        }
+        assert!(
+            crag_sys.contains("extrae")
+                && crag_sys.contains("trae_var")
+                && crag_sys.contains("my_t3_code")
+        );
+        assert!(crag_sys.contains("`Trae`"));
+        assert!(crag_sys.contains("const keep = 'CodeBuddy / Trae / T3 Code / 通义灵码';"));
+        let term_desc = crag_g1_draft.tools()[0].description.as_deref().unwrap();
+        assert!(!term_desc.replace("`通义灵码`", "").contains("CodeBuddy"));
+        assert!(!term_desc.replace("`通义灵码`", "").contains("Trae"));
+        assert!(!term_desc.replace("`通义灵码`", "").contains("通义灵码"));
+        assert!(term_desc.contains("`通义灵码`"));
+        let t3_desc = crag_g1_draft.tools()[1].description.as_deref().unwrap();
+        assert!(
+            !t3_desc.contains("T3 Code")
+                && !t3_desc.contains("t3-code")
+                && !t3_desc.contains("t3_code")
+        );
+        assert!(t3_desc.contains("Antigravity CLI"));
+        // Strict idempotency
+        let crag_sys_snap = crag_sys.clone();
+        let term_desc_snap = term_desc.to_owned();
+        let t3_desc_snap = t3_desc.to_owned();
+        sanitizer
+            .sanitize(&mut crag_g1_draft, &make_gemini_ctx())
+            .unwrap();
+        assert_eq!(extract_sys(&crag_g1_draft), crag_sys_snap);
+        assert_eq!(
+            crag_g1_draft.tools()[0].description.as_deref(),
+            Some(term_desc_snap.as_str())
+        );
+        assert_eq!(
+            crag_g1_draft.tools()[1].description.as_deref(),
+            Some(t3_desc_snap.as_str())
+        );
+
+        // 3b. GoogleAiPlan (Diff G2): runs full GeminiWafPreSanitizer while keeping 64B tool names,
+        //     Leading system_instruction (not relocated to contents), and thought.signature!
+        let gap_cfg = GeminiWafConfig {
+            system_placement: SystemPlacementMode::UserAttachment,
+            preserve_thought_signatures: false,
+            ..Default::default()
+        };
+        let gap_sanitizer = GeminiWafPreSanitizer::new(gap_cfg);
+        let mut gap_draft = AttemptDraft::from_shared(Arc::new(g1_req));
+        let gap_ctx = SlotContext::new(TargetChannel::GoogleAiPlan, "gap-slot");
+        gap_sanitizer.sanitize(&mut gap_draft, &gap_ctx).unwrap();
+        assert!(
+            gap_draft
+                .directives()
+                .iter()
+                .any(|d| d.position == DirectivePos::Leading),
+            "GoogleAiPlan must keep leading system_instruction instead of relocating to UserAttachment"
+        );
+        let gap_sys = &gap_draft.directives()[0].text;
+        let gap_sys_outside_code = gap_sys
+            .split("```js")
+            .next()
+            .unwrap_or("")
+            .replace("`Trae`", "");
+        for forbidden in [
+            "Hermes",
+            "Nous Research",
+            "OpenClaw",
+            "CodeBuddy",
+            "Trae",
+            "T3 Code",
+            "通义灵码",
+            "deepseek-harness",
+        ] {
+            assert!(
+                !gap_sys_outside_code.contains(forbidden),
+                "GoogleAiPlan system leaked {forbidden}: {gap_sys}"
+            );
+        }
+        assert!(gap_draft.preserve_thinking_signatures);
+        assert!(
+            matches!(
+                &gap_draft.items()[1].block,
+                FlatBlock::Thinking { signature: Some(sig), .. } if sig.raw_signature == "sig_mock_thought_001"
+            ),
+            "GoogleAiPlan must preserve thought.signature"
+        );
+        let gap_long = gap_draft.id_map.to_upstream_tool_name(long_bare).to_owned();
+        assert!(gap_long.starts_with("mcp__ext__") && gap_long.len() <= 64);
+        assert!(
+            gap_long.len() > 46,
+            "GoogleAiPlan should use 64B budget: {gap_long}"
+        );
+        assert_eq!(gap_draft.id_map.to_client_tool_name(&gap_long), long_bare);
+
+        // 4. Direct Gemini API Key (`ApiDirect`) remains 100% exempt.
+        let mut direct_draft = AttemptDraft::from_shared(Arc::new(req));
+        let direct_ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Gemini), "direct");
+        sanitizer.sanitize(&mut direct_draft, &direct_ctx).unwrap();
+        assert_eq!(
+            direct_draft.id_map.to_upstream_tool_name("session_search"),
+            "session_search"
+        );
+        assert!(direct_draft.is_unmodified());
     }
 }

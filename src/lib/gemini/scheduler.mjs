@@ -2087,6 +2087,9 @@ async function consumePassthroughStreamResponse(
           }
           return { kind: 'reasoning', item }
         }
+        if (type === 'image_generation_call') {
+          return { kind: 'image', item }
+        }
         let toolName = ''
         if (type === 'function_call' || type === 'custom_tool_call') {
           toolName = typeof item.name === 'string' ? item.name : ''
@@ -2326,6 +2329,15 @@ async function consumePassthroughStreamResponse(
           pushDownstreamFrame(frameToSend, { substantive: true })
           return
         }
+        if (res.kind === 'image') {
+          const hasResult = typeof res.item?.result === 'string' && res.item.result.trim().length > 0
+          if (hasResult) {
+            sawImage = true
+            timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          }
+          pushDownstreamFrame(frameToSend, { substantive: hasResult })
+          return
+        }
         pushDownstreamFrame(frameToSend)
         return
       }
@@ -2379,6 +2391,15 @@ async function consumePassthroughStreamResponse(
           pushDownstreamFrame(frameToSend, { substantive: true })
           return
         }
+        if (res.kind === 'image') {
+          const hasResult = typeof item?.result === 'string' && item.result.trim().length > 0
+          if (hasResult) {
+            sawImage = true
+            timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          }
+          pushDownstreamFrame(frameToSend, { substantive: hasResult })
+          return
+        }
         let itemHasText = false
         if (item?.type === 'message' && Array.isArray(item.content)) {
           for (const part of item.content) {
@@ -2428,6 +2449,9 @@ async function consumePassthroughStreamResponse(
               }
               let it = res.item
               if (it !== rawIt) respChanged = true
+              if (it?.type === 'image_generation_call' && typeof it.result === 'string' && it.result.trim()) {
+                sawImage = true
+              }
               if (it?.type === 'message' && Array.isArray(it.content)) {
                 if (contentTruncated) {
                   it = {
@@ -8168,6 +8192,25 @@ export function createGeminiScheduler({
               signal,
             })
             if (outcome.ok) {
+              const hasImageData =
+                Array.isArray(outcome.body?.data) &&
+                outcome.body.data.some(
+                  (row) =>
+                    row &&
+                    typeof row === 'object' &&
+                    ((typeof row.b64_json === 'string' && row.b64_json.trim().length > 0) ||
+                      (typeof row.url === 'string' && row.url.trim().length > 0)),
+                )
+              if (!hasImageData) {
+                const emptyErr = fail(
+                  502,
+                  'gemini_inference_invalid_output',
+                  'Gemini image upstream returned empty data.',
+                )
+                emptyErr.failoverable = true
+                lastUpstreamStatus = 502
+                throw emptyErr
+              }
               lastUpstreamStatus = outcome.status || 200
               await releaseLeaseSafe({ outcome: 'ok' })
               recordAccountUsage(apiKeyRecord, resolved.upstreamModel || effectiveModel, outcome.body?.usage || {}, {
@@ -8192,17 +8235,19 @@ export function createGeminiScheduler({
           } catch (err) {
             lastError = err
             const aborted = Boolean(signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR')
+            let attemptStatus = null
+            let classifiedPolicy = null
             if (aborted) {
               await releaseLeaseSafe({ outcome: 'aborted' })
             } else {
-              const attemptStatus = Number.isInteger(err?.upstreamStatus)
+              attemptStatus = Number.isInteger(err?.upstreamStatus)
                 ? err.upstreamStatus
                 : Number.isInteger(lastUpstreamStatus)
                   ? lastUpstreamStatus
                   : Number.isInteger(err?.status)
                     ? err.status
                     : null
-              const classifiedPolicy = classifyGeminiFailure(err, {
+              classifiedPolicy = classifyGeminiFailure(err, {
                 attemptUpstreamStatus: attemptStatus,
                 committed: false,
                 model: resolved.publicId,
@@ -8225,12 +8270,28 @@ export function createGeminiScheduler({
                 ...(failureReport.cooldown_scope ? { cooldown_scope: failureReport.cooldown_scope } : {}),
               })
             }
+            const failureCode = String(err?.code || 'gemini_inference_failed')
+            const isIndividualQuota429 = isIndividualQuotaReachedFailure(err)
+            const isUpstream429FailoverBlocked =
+              !err?.localError &&
+              !isIndividualQuota429 &&
+              (attemptStatus === 429 || failureCode === 'gemini_quota_exhausted')
+            const explicitFailoverAllowed =
+              !isUpstream429FailoverBlocked && (err?.failoverable === true || isIndividualQuota429)
+            const explicitFailoverBlocked =
+              isUpstream429FailoverBlocked ||
+              err?.failoverable === false ||
+              classifiedPolicy?.failoverable === false ||
+              isGeminiContextOverflowFailure(err) ||
+              err?.workerCode === 'acp_builtin_tool_denied' ||
+              err?.workerCode === 'partial_output_nonretryable' ||
+              (!explicitFailoverAllowed && (attemptStatus === 400 || attemptStatus === 413 || attemptStatus === 422))
             const canFailover =
-              !signal?.aborted &&
-              err?.failoverable !== false &&
-              err?.localError !== true &&
-              !NON_RETRYABLE_GEMINI_CODES.has(err?.code) &&
-              (err?.status >= 500 || err?.failoverable === true)
+              !aborted &&
+              !explicitFailoverBlocked &&
+              err?.contentRejected !== true &&
+              (explicitFailoverAllowed || shouldContinue(classifiedPolicy) || FAILOVER_ERRORS.has(failureCode)) &&
+              (explicitFailoverAllowed || !NON_RETRYABLE_GEMINI_CODES.has(failureCode))
             if (canFailover && attempts < maxTries) {
               excludedNodeKeys.add(formatNodeKey('gemini_env', id))
               continue
