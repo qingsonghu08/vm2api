@@ -911,7 +911,18 @@ try {
     console.warn('[agy-forwarder] runtime settings load failed:', error?.message || error)
   }
   agyAccountManager = createAgyAccountManager({ config: agyForwarderConfig })
-  agyForwarder = createAgyForwarder({ config: agyForwarderConfig })
+  // `agy models` is a full CLI cold start (auth + catalog); warm it in the
+  // background so the first turn does not pay 5-28s for the directory.
+  agyAccountManager?.refreshModels?.().catch(() => {})
+  agyForwarder = createAgyForwarder({
+    config: agyForwarderConfig,
+    logger: (message, detail) => {
+      const line = detail === undefined ? '' : ` ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`
+      // Phase timings drive the AGY latency work; keep them on stdout for docker logs.
+      if (message === 'agy turn timing') console.log(`[agy-forwarder] ${message}${line}`)
+      else console.warn(`[agy-forwarder] ${message}${line}`)
+    },
+  })
   agyConfigController = createAgyConfigController({
     config: agyForwarderConfig,
     replaceForwarder: (next, options) => agyForwarder?.replaceConfig?.(next, options),

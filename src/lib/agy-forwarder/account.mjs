@@ -10,7 +10,9 @@ const MODEL_TIMEOUT_MS = 45_000
 const USAGE_TIMEOUT_MS = 45_000
 const LOGIN_URL_TIMEOUT_MS = 45_000
 const LOGIN_COMPLETE_TIMEOUT_MS = 120_000
-const MODEL_CACHE_MS = 5 * 60_000
+// `agy models` is a full CLI cold start (auth + catalog), so the directory is
+// served stale while a background refresh runs instead of blocking a turn.
+const MODEL_CACHE_MS = 30 * 60_000
 const STATUS_CACHE_MS = 5_000
 const MAX_CAPTURE_BYTES = 1024 * 1024
 const ANSI_RE = /\u001b\[[0-?]*[ -/]*[@-~]/g
@@ -141,6 +143,7 @@ export class AgyAccountManager {
     this.logger = logger
     this.statusCache = null
     this.modelCache = null
+    this.modelRefresh = null
     this.login = null
   }
 
@@ -152,6 +155,7 @@ export class AgyAccountManager {
       this.cancelLogin()
       this.statusCache = null
       this.modelCache = null
+      this.modelRefresh = null
     }
   }
 
@@ -184,16 +188,34 @@ export class AgyAccountManager {
   }
 
   async listModels({ force = false } = {}) {
-    if (!force && this.modelCache && Date.now() - this.modelCache.at < MODEL_CACHE_MS) {
-      return this.modelCache.value
+    const cached = this.modelCache
+    if (!force && cached && Date.now() - cached.at < MODEL_CACHE_MS) return cached.value
+    if (!force && cached) {
+      // Serving the stale directory keeps the turn on the fast path; the refresh
+      // only matters for models added upstream since the last run.
+      this.refreshModels().catch(() => {})
+      return cached.value
     }
-    const result = await runCapture(this.config, ['models'], { timeoutMs: MODEL_TIMEOUT_MS })
-    const models = parseAgyModels(`${result.stdout}\n${result.stderr}`)
-    if (!models.length) {
-      throw fail('agy_models_empty', 'agy did not report any Gemini models', { status: 503 })
-    }
-    this.modelCache = { at: Date.now(), value: models }
-    return models
+    return this.refreshModels()
+  }
+
+  /** Coalesced `agy models` probe; a cold run costs 5-28s, so never run two. */
+  refreshModels() {
+    if (this.modelRefresh) return this.modelRefresh
+    this.modelRefresh = (async () => {
+      try {
+        const result = await runCapture(this.config, ['models'], { timeoutMs: MODEL_TIMEOUT_MS })
+        const models = parseAgyModels(`${result.stdout}\n${result.stderr}`)
+        if (!models.length) {
+          throw fail('agy_models_empty', 'agy did not report any Gemini models', { status: 503 })
+        }
+        this.modelCache = { at: Date.now(), value: models }
+        return models
+      } finally {
+        this.modelRefresh = null
+      }
+    })()
+    return this.modelRefresh
   }
 
   /** Panel-safe view of the last model directory; never runs the CLI. */

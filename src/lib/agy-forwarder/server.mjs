@@ -464,10 +464,11 @@ export function createAgyForwarder({
     }
   }
 
-  async function runTurn({ turn, body, requestHeaders, tokenId, model, sessionKey, onDelta, onConversation, signal }) {
+  async function runTurn({ turn, body, requestHeaders, tokenId, model, sessionKey, onDelta, onConversation, signal, timing = null }) {
     const branchSensitive = sessionKey.source === 'stateless'
     const turns = userTurnChain(body, { includeAssistant: branchSensitive })
     const toolResults = trailingToolResults(turn)
+    const acquireStartedAt = Date.now()
     const session = await pool.acquire({
       key: sessionKey.key,
       model,
@@ -479,6 +480,11 @@ export function createAgyForwarder({
       continuation: toolResults.length > 0,
       signal,
     })
+    const queueMs = Date.now() - acquireStartedAt
+    const reused = session.turnCount > 0
+    const spawnMs = session.spawnMs ?? null
+    let firstDeltaAt = 0
+    let failureCode = null
     let released = false
     const release = () => {
       if (released) return
@@ -500,6 +506,7 @@ export function createAgyForwarder({
       let overflow = false
       const collectDelta = (delta) => {
         if (overflow) return
+        if (!firstDeltaAt) firstDeltaAt = Date.now()
         textBytes += Buffer.byteLength(delta, 'utf8')
         if (textBytes > config.maxTextBytes) {
           overflow = true
@@ -574,6 +581,7 @@ export function createAgyForwarder({
         sessionId: sessionKey.sessionId,
       }
     } catch (error) {
+      failureCode = error?.code || 'error'
       // The prompt may already have reached agy even when this HTTP turn failed
       // after that point. Keeping the process would let a retry replay the same
       // turn into a transcript whose userTurnCount was never advanced.
@@ -585,18 +593,35 @@ export function createAgyForwarder({
       throw error
     } finally {
       release()
+      if (timing) {
+        const endedAt = Date.now()
+        logger('agy turn timing', {
+          total_ms: endedAt - (timing.at || acquireStartedAt),
+          body_ms: timing.body_ms ?? null,
+          model_ms: timing.model_ms ?? null,
+          prepare_ms: acquireStartedAt - (timing.at || acquireStartedAt),
+          queue_ms: queueMs,
+          spawn_ms: spawnMs,
+          first_delta_ms: firstDeltaAt ? firstDeltaAt - acquireStartedAt : null,
+          reused,
+          status: failureCode || 'ok',
+        })
+      }
     }
   }
 
   async function handleOpenAI(req, res, auth, requestOptions) {
     const requestId = randomId('chatcmpl')
     const controller = requestAbort(req, res)
+    const timing = { at: Date.now() }
     const body = await readJson(req, config.maxRequestBytes)
+    timing.body_ms = Date.now() - timing.at
     notifyInboundBody(requestOptions, body)
     const stream = body?.stream === true
     const requested = typeof body?.model === 'string' ? body.model : config.model
     const model = await resolveRequestedModel(requested, requestEffort('openai', body), requestOptions)
     await assertAvailableModel(model, requestOptions)
+    timing.model_ms = Date.now() - timing.at
     const turn = parseTurn({
       body: requested === model ? body : { ...body, model },
       config,
@@ -642,6 +667,7 @@ export function createAgyForwarder({
       sessionKey,
       onConversation: requestOptions?.onConversation,
       signal: controller.signal,
+      timing,
       onDelta: (delta) => {
         if (!stream) return
         res.write(
@@ -758,14 +784,17 @@ export function createAgyForwarder({
   async function handleGemini(req, res, auth, match, url, requestOptions) {
     const requestId = randomId('response')
     const controller = requestAbort(req, res)
+    const timing = { at: Date.now() }
     const operation = match[3]
     const stream = operation === 'streamGenerateContent'
     const geminiSse = url.searchParams.get('alt') === 'sse'
     const requested = decodeModelSegment(match[2])
     const rawBody = await readJson(req, config.maxRequestBytes)
+    timing.body_ms = Date.now() - timing.at
     notifyInboundBody(requestOptions, rawBody)
     const model = await resolveRequestedModel(requested, requestEffort('gemini', rawBody), requestOptions)
     await assertAvailableModel(model, requestOptions)
+    timing.model_ms = Date.now() - timing.at
     const body = applyGeminiPathModel(rawBody, model, requested)
     const turn = parseTurn({ body, config, model, protocol: 'gemini', logger })
     const sessionKey = resolveSessionKey({
@@ -810,6 +839,7 @@ export function createAgyForwarder({
       sessionKey,
       onConversation: requestOptions?.onConversation,
       signal: controller.signal,
+      timing,
       onDelta: (delta) => {
         emit({
           candidates: [{ content: { role: 'model', parts: [{ text: delta }] }, index: 0 }],

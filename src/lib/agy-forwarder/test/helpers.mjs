@@ -31,9 +31,11 @@ export async function createHarness(t, overrides = {}, forwarderOptions = {}) {
   const forwarder = createAgyForwarder({
     config,
     ...forwarderOptions,
-    logger: process.env.AGY_TEST_LOGS
-      ? (message, detail) => console.error(`[agy-forwarder] ${message}`, detail ?? '')
-      : () => {},
+    logger:
+      forwarderOptions?.logger ||
+      (process.env.AGY_TEST_LOGS
+        ? (message, detail) => console.error(`[agy-forwarder] ${message}`, detail ?? '')
+        : () => {}),
   })
   const address = await forwarder.listen(0, '127.0.0.1')
   const base = `http://127.0.0.1:${address.port}`

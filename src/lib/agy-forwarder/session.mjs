@@ -785,6 +785,7 @@ export class SessionPool {
       })
       session.tenant = tenant
       session.setStickyTtl(ttlMs)
+      const spawnStartedAt = Date.now()
       await session.start().catch((error) => {
         this.counters.spawnFailed += 1
         this.counters.lastError = error?.code || error?.message || 'spawn_failed'
@@ -799,6 +800,7 @@ export class SessionPool {
           retryable: true,
         })
       }
+      session.spawnMs = Date.now() - spawnStartedAt
       this.sessions.set(key, session)
       this.counters.created += 1
       this.counters.lastSpawnAt = Date.now()

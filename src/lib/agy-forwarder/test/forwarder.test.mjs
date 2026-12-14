@@ -2263,3 +2263,24 @@ async function waitFor(read, timeoutMs) {
     await new Promise((resolve) => setTimeout(resolve, 20))
   }
 }
+
+test('a turn emits phase timings for the AGY latency accounting', async (t) => {
+  const lines = []
+  const { base } = await createHarness(t, {}, {
+    logger: (message, detail) => {
+      if (message === 'agy turn timing') lines.push(detail)
+    },
+  })
+  const first = await postJson(base, '/v1/chat/completions', {
+    model: 'gemini-test',
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal(first.status, 200)
+  assert.equal(lines.length, 1)
+  const timing = lines[0]
+  assert.equal(timing.reused, false)
+  assert.equal(typeof timing.total_ms, 'number')
+  assert.equal(typeof timing.spawn_ms, 'number')
+  assert.equal(typeof timing.queue_ms, 'number')
+  assert.equal(timing.status, 'ok')
+})

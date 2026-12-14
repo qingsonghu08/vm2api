@@ -15,6 +15,11 @@ function parseArgs(argv) {
   return { model }
 }
 
+if (process.argv.slice(2)[0] === 'models') {
+  process.stdout.write('gemini-4-hydrogen  Gemini 4 Hydrogen\ngemini-4-neon  Gemini 4 Neon\n')
+  process.exit(0)
+}
+
 const { model } = parseArgs(process.argv.slice(2))
 let bridge = null
 const conversationId = process.env.FAKE_AGY_CONVERSATION_ID || '11111111-1111-4111-8111-111111111111'
