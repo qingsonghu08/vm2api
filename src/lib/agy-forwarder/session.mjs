@@ -317,7 +317,7 @@ export class Session {
 
   async raceSegment(signal) {
     if (signal?.aborted) {
-      await this.cancel('client disconnected')
+      await this.cancelAfterDisconnect()
       throw fail('cancelled', 'request cancelled', { status: 499 })
     }
     const inflight = this.inflight
@@ -326,7 +326,7 @@ export class Session {
     const aborted = new Promise((_, reject) => {
       if (!signal) return
       onAbort = () => {
-        this.cancel('client disconnected').catch(() => {})
+        this.cancelAfterDisconnect().catch(() => {})
         reject(fail('cancelled', 'request cancelled', { status: 499 }))
       }
       signal.addEventListener('abort', onAbort, { once: true })
@@ -533,6 +533,23 @@ export class Session {
       clearTimeout(this.toolTimer)
       this.toolTimer = null
     }
+  }
+
+  /**
+   * Downstreams commonly close the socket as soon as the last delta lands, while
+   * the terminal result frame is still in flight. Killing the child in that
+   * window throws away a warm conversation, so the next request pays a full cold
+   * start. Wait out a short grace period and only cancel a turn that is still
+   * running (or a tool batch nobody can answer any more).
+   */
+  async cancelAfterDisconnect() {
+    const grace = Math.max(0, Number(this.config.disconnectGraceMs) || 0)
+    if (grace > 0) await sleep(grace)
+    if (this.closed || this.dead) return false
+    if (this.state !== 'running' && this.state !== 'awaiting_tools') return false
+    // A tool batch that never got its results can never resume; retire it.
+    await this.cancel('client disconnected')
+    return true
   }
 
   async cancel(reason) {

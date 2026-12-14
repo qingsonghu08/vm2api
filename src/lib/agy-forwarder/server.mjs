@@ -577,7 +577,10 @@ export function createAgyForwarder({
       // The prompt may already have reached agy even when this HTTP turn failed
       // after that point. Keeping the process would let a retry replay the same
       // turn into a transcript whose userTurnCount was never advanced.
-      if (session.turnInputAccepted) await pool.discard(session)
+      // A cancelled turn is retired by cancelAfterDisconnect: it keeps the
+      // resident process when the agy turn already settled, and kills it when the
+      // turn is still running. Discarding here would undo that grace period.
+      if (session.turnInputAccepted && error?.code !== 'cancelled') await pool.discard(session)
       if (error && typeof error === 'object') error.sessionId = sessionKey.sessionId
       throw error
     } finally {
