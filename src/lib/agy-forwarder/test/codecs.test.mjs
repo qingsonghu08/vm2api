@@ -9,7 +9,9 @@ import {
   parseGemini,
   parseOpenAI,
   renderPrompt,
+  renderToolGuide,
   stripNativeSystem,
+  toolSignature,
   usageFromAgy,
 } from '../codecs.mjs'
 
@@ -54,10 +56,7 @@ test('built-in Gemini tools are dropped instead of failing the whole request', (
   const mixed = parseGemini(
     {
       contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
-      tools: [
-        { functionDeclarations: [{ name: 'lookup', parameters: { type: 'object' } }] },
-        { google_search: {} },
-      ],
+      tools: [{ functionDeclarations: [{ name: 'lookup', parameters: { type: 'object' } }] }, { google_search: {} }],
     },
     config,
     'gemini-test',
@@ -333,7 +332,7 @@ const NATIVE_PROMPT = [
   'none',
   '</cli_overrides>',
   '<user_information>',
-  'The USER\'s OS version is windows.',
+  "The USER's OS version is windows.",
   'Conversation ID: 9730672c-b783-46c3-a3a5-30d6f0f1fe2a',
   '</user_information>',
 ].join('\n')
@@ -380,4 +379,61 @@ test('custom system prompts and agy prompts with foreign blocks are kept intact'
   )
   assert.equal(keepPolicy.system, NATIVE_PROMPT)
   assert.equal(keepPolicy.systemDroppedChars, 0)
+})
+
+const GUIDE_TOOLS = [
+  {
+    type: 'function',
+    function: {
+      name: 'get_weather',
+      description: 'reads the forecast',
+      parameters: { type: 'object', properties: { city: { type: 'string' }, unit: { type: 'string' } } },
+    },
+  },
+]
+
+test('the bridge guide names the meta tool and the declared tools', () => {
+  const turn = parseOpenAI(
+    { model: 'gemini-test', messages: [{ role: 'user', content: 'weather?' }], tools: GUIDE_TOOLS },
+    config,
+  )
+  const guided = renderPrompt(turn, { mode: 'replay', hasSession: false, toolGuide: true })
+  assert.match(guided, /call_mcp_tool/)
+  assert.match(guided, /server_name "vm2api"/)
+  assert.match(guided, /- get_weather\(city, unit\)/)
+  assert.doesNotMatch(guided, /reads the forecast/)
+
+  const plain = renderPrompt(turn, { mode: 'replay', hasSession: false })
+  assert.equal(plain.includes('call_mcp_tool'), false)
+  assert.equal(plain, 'User: weather?')
+
+  const delta = renderPrompt(turn, { mode: 'delta', hasSession: true, toolGuide: true })
+  assert.equal(delta, `weather?\n\n${renderToolGuide(turn.tools)}`)
+})
+
+test('no tool guide is rendered without declared tools', () => {
+  const turn = parseOpenAI({ model: 'gemini-test', messages: [{ role: 'user', content: 'hi' }] }, config)
+  assert.equal(renderToolGuide([]), '')
+  assert.equal(renderPrompt(turn, { mode: 'replay', toolGuide: true }), 'User: hi')
+})
+
+test('the tool signature is stable per schema and changes with the tool set', () => {
+  const parse = (tools) =>
+    parseOpenAI({ model: 'gemini-test', messages: [{ role: 'user', content: 'hi' }], tools }, config).tools
+  const renamed = [{ ...GUIDE_TOOLS[0], function: { ...GUIDE_TOOLS[0].function, name: 'get_forecast' } }]
+  const reschemaed = [
+    {
+      ...GUIDE_TOOLS[0],
+      function: {
+        ...GUIDE_TOOLS[0].function,
+        parameters: {
+          type: 'object',
+          properties: { city: { type: 'string' }, unit: { type: 'string' }, days: { type: 'integer' } },
+        },
+      },
+    },
+  ]
+  assert.equal(toolSignature(parse(GUIDE_TOOLS)), toolSignature(parse(structuredClone(GUIDE_TOOLS))))
+  assert.notEqual(toolSignature(parse(GUIDE_TOOLS)), toolSignature(parse(renamed)))
+  assert.notEqual(toolSignature(parse(GUIDE_TOOLS)), toolSignature(parse(reschemaed)))
 })

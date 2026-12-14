@@ -166,7 +166,16 @@ function success(extra = {}) {
   })
 }
 
+function logPrompt(prompt) {
+  const file = process.env.FAKE_AGY_PROMPT_FILE
+  if (!file) return
+  try {
+    fs.appendFileSync(file, `${JSON.stringify({ prompt })}\n`)
+  } catch {}
+}
+
 async function runTurn(prompt) {
+  logPrompt(prompt)
   const mode = /mode=([a-z_]+)/.exec(prompt)?.[1] || 'text'
   if (mode === 'noinit') return
   if (!preTurnInit && !skipInit) {

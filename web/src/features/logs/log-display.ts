@@ -801,6 +801,7 @@ export function terminalStateLabel(state: string | null): string | null {
 const STOP_REASON_LABELS: Record<string, string> = {
   end_turn: '正常结束 (end_turn)',
   tool_use: '工具调用 (tool_use)',
+  tool_calls: '工具调用 (tool_calls)',
   max_tokens: '达到最大长度 (max_tokens)',
   stop_sequence: '命中停止词 (stop_sequence)',
   completed: '已完成 (completed)',

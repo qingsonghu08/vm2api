@@ -268,11 +268,13 @@ test('a tool continuation commits usage only on the final SUCCESS result', async
     else process.env.FAKE_AGY_USAGE_SEQUENCE_JSON = previous
   })
   const observed = []
+  const stages = []
   const { base } = await createHarness(
     t,
     { AGY_PROCESS_MODE: 'resident' },
     {
       onUsage: (detail) => {
+        stages.push(detail.outcome?.stage || null)
         if (detail.usage) observed.push(detail.usage)
       },
     },
@@ -333,6 +335,7 @@ test('a tool continuation commits usage only on the final SUCCESS result', async
   await afterTools.json()
 
   await waitFor(() => observed.length === 3, 1_000)
+  assert.deepEqual(stages, ['settled', 'pending_tool', 'settled', 'settled'])
   assert.deepEqual(
     observed.map((usage) => [usage.uncachedInput, usage.output]),
     [
@@ -2266,11 +2269,15 @@ async function waitFor(read, timeoutMs) {
 
 test('a turn emits phase timings for the AGY latency accounting', async (t) => {
   const lines = []
-  const { base } = await createHarness(t, {}, {
-    logger: (message, detail) => {
-      if (message === 'agy turn timing') lines.push(detail)
+  const { base } = await createHarness(
+    t,
+    {},
+    {
+      logger: (message, detail) => {
+        if (message === 'agy turn timing') lines.push(detail)
+      },
     },
-  })
+  )
   const first = await postJson(base, '/v1/chat/completions', {
     model: 'gemini-test',
     messages: [{ role: 'user', content: 'hi' }],
@@ -2283,4 +2290,71 @@ test('a turn emits phase timings for the AGY latency accounting', async (t) => {
   assert.equal(typeof timing.spawn_ms, 'number')
   assert.equal(typeof timing.queue_ms, 'number')
   assert.equal(timing.status, 'ok')
+  assert.equal(timing.stage, 'settled')
+})
+
+test('the bridge guide is injected once per tool set and survives warm turns', async (t) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'agyf-guide-'))
+  const promptFile = path.join(directory, 'prompts.jsonl')
+  const previous = process.env.FAKE_AGY_PROMPT_FILE
+  process.env.FAKE_AGY_PROMPT_FILE = promptFile
+  t.after(() => {
+    if (previous === undefined) delete process.env.FAKE_AGY_PROMPT_FILE
+    else process.env.FAKE_AGY_PROMPT_FILE = previous
+    fs.rmSync(directory, { recursive: true, force: true })
+  })
+  const { base } = await createHarness(t)
+  const headers = { 'x-vm2api-session-id': 'tool-guide' }
+  const declared = [tool('lookup')]
+  const messages = [{ role: 'user', content: 'hello mode=text' }]
+  const first = await (
+    await postJson(base, '/v1/chat/completions', { model: 'gemini-test', messages, tools: declared }, headers)
+  ).json()
+  const second = await (
+    await postJson(
+      base,
+      '/v1/chat/completions',
+      {
+        model: 'gemini-test',
+        messages: [
+          ...messages,
+          { role: 'assistant', content: first.choices[0].message.content },
+          { role: 'user', content: 'second mode=text' },
+        ],
+        tools: declared,
+      },
+      headers,
+    )
+  ).json()
+  assert.equal(second.choices[0].message.content.includes('hello'), true)
+  const expanded = await (
+    await postJson(
+      base,
+      '/v1/chat/completions',
+      {
+        model: 'gemini-test',
+        messages: [
+          ...messages,
+          { role: 'assistant', content: first.choices[0].message.content },
+          { role: 'user', content: 'second mode=text' },
+          { role: 'assistant', content: second.choices[0].message.content },
+          { role: 'user', content: 'third mode=text' },
+        ],
+        tools: [...declared, tool('other')],
+      },
+      headers,
+    )
+  ).json()
+  assert.equal(expanded.choices[0].message.content.includes('hello'), true)
+
+  const prompts = fs
+    .readFileSync(promptFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line).prompt)
+  assert.equal(prompts.length, 3)
+  assert.match(prompts[0], /call_mcp_tool/)
+  assert.match(prompts[0], /- lookup\(value\)/)
+  assert.equal(prompts[1].includes('call_mcp_tool'), false)
+  assert.match(prompts[2], /- other\(value\)/)
 })

@@ -28,6 +28,38 @@ test('vm2api server evidence marks bridge activity', () => {
   assert.equal(s.isBridgeToolActivity('tool_call', { tool_name: 'call_mcp_tool' }), true)
 })
 
+test('a meta tool call aimed at another server is not bridge activity', () => {
+  const s = session()
+  assert.equal(s.isBridgeToolActivity('tool_call', { tool_name: 'call_mcp_tool', server_name: 'operator' }), false)
+  assert.equal(
+    s.isBridgeToolActivity('tool_call', {
+      tool_info: { mcp_server_name: 'operator', tool_name: 'call_mcp_tool' },
+    }),
+    false,
+  )
+})
+
+test('a denied native event names its tool and never claims the bridge is inactive', () => {
+  const s = session()
+  const logged = []
+  s.logger = (message, detail) => logged.push({ message, detail })
+  let failure = null
+  s.agy = {
+    alive: true,
+    failActive: (error) => {
+      failure = error
+    },
+  }
+  s.onNativeEvent('tool_call', { tool_name: 'read_file', parameters: { path: '/etc/passwd' } })
+  assert.equal(failure.code, 'agy_native_tool')
+  assert.match(failure.message, /native tool_call \(read_file\)/)
+  assert.match(failure.message, /vm2api MCP bridge/)
+  assert.equal(failure.details.tool, 'read_file')
+  assert.equal(failure.details.source, 'agy_native')
+  assert.equal(logged[0].detail.event, 'tool_call')
+  assert.equal(logged[0].detail.tool, 'read_file')
+})
+
 function disconnectSession({ state, grace = 0 }) {
   const s = new Session({
     config: { disconnectGraceMs: grace },

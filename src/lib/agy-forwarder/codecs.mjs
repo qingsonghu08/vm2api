@@ -1,3 +1,5 @@
+import crypto from 'node:crypto'
+
 import { MODEL_RE } from './config.mjs'
 import { invalid, isPlainObject, utf8Bytes } from './util.mjs'
 
@@ -471,7 +473,7 @@ function parseGeminiTools(tools) {
     if (builtins.length > 0) {
       warnings.push(
         `dropped built-in Gemini tool${builtins.length > 1 ? 's' : ''} ${builtins.join(', ')}; ` +
-          'agy native tools are disabled and v1internal rejects mixing them with functionDeclarations',
+          'only functionDeclarations are bridged to the downstream client',
       )
     }
     if (decls == null) {
@@ -561,7 +563,7 @@ function geminiUnsupportedControls(body) {
  * `replay` sends the whole transcript, used for a freshly spawned session that
  * has no memory yet (e.g. a stateless OpenAI client after a restart).
  */
-export function renderPrompt(turn, { mode = 'auto', hasSession = false } = {}) {
+export function renderPrompt(turn, { mode = 'auto', hasSession = false, toolGuide = false } = {}) {
   const lastUser = [...turn.messages].reverse().find((message) => message.role === 'user')
   if (!lastUser) throw bad('a user message is required', 'missing_user_message')
 
@@ -569,7 +571,7 @@ export function renderPrompt(turn, { mode = 'auto', hasSession = false } = {}) {
   if (useDelta) {
     const text = lastUser.text.trim()
     if (!text) throw bad('the user message is empty', 'empty_prompt')
-    return attachToolPolicy(turn, text)
+    return attachToolPolicy(turn, text, toolGuide)
   }
 
   const blocks = []
@@ -589,15 +591,67 @@ export function renderPrompt(turn, { mode = 'auto', hasSession = false } = {}) {
   const rendered = `${blocks.join('\n\n')}${blocks.length && body.length ? '\n\n' : ''}${body.join('\n\n')}`.trim()
   if (!rendered) throw bad('the prompt is empty', 'empty_prompt')
   if (utf8Bytes(rendered) > 190_000) throw bad('prompt exceeds the agy text limit', 'prompt_too_large')
-  return attachToolPolicy(turn, rendered)
+  return attachToolPolicy(turn, rendered, toolGuide)
 }
 
-function attachToolPolicy(turn, text) {
-  if (turn.toolChoice === 'required') return `${text}\n\nUse one of the available tools before answering.`
-  if (isPlainObject(turn.toolChoice) && turn.toolChoice.name) {
-    return `${text}\n\nUse the tool named ${turn.toolChoice.name} before answering.`
+/**
+ * Stable fingerprint of the declared tool set. The bridge guidance is only
+ * re-injected when this changes, so a resident conversation keeps a
+ * byte-identical prompt prefix and stays inside the upstream implicit cache.
+ */
+export function toolSignature(tools) {
+  const normalized = (Array.isArray(tools) ? tools : []).map((tool) => [
+    String(tool?.name || ''),
+    tool?.parameters ?? null,
+  ])
+  return crypto.createHash('sha1').update(JSON.stringify(normalized)).digest('hex')
+}
+
+const TOOL_GUIDE_MAX_LISTED = 40
+const TOOL_GUIDE_MAX_PARAMS = 12
+
+function toolParameterNames(tool) {
+  const properties = tool?.parameters?.properties
+  if (!isPlainObject(properties)) return []
+  return Object.keys(properties)
+    .filter((name) => TOOL_NAME_RE.test(name))
+    .slice(0, TOOL_GUIDE_MAX_PARAMS)
+}
+
+/**
+ * Tells the model how to reach downstream tools without reading the bridge
+ * descriptor files. A denied descriptor read costs a full extra planner round
+ * (~10k uncached prompt tokens), so the meta-tool call shape and the declared
+ * names are stated up front. Kept deterministic: same tool set, same bytes.
+ */
+export function renderToolGuide(tools) {
+  const declared = Array.isArray(tools) ? tools : []
+  if (declared.length === 0) return ''
+  const lines = [
+    'Tool access for this session goes through the vm2api MCP server only.',
+    'To use one, call the meta tool call_mcp_tool with server_name "vm2api", tool_name set to exactly one name below, and arguments matching that tool.',
+    'Do not read tool descriptor or schema files, and do not use built-in tools such as search_web or read_file: they are disabled here and will fail.',
+  ]
+  if (declared.length <= TOOL_GUIDE_MAX_LISTED) {
+    lines.push('Available tools:')
+    for (const tool of declared) {
+      const params = toolParameterNames(tool)
+      lines.push(`- ${tool.name}${params.length ? `(${params.join(', ')})` : '()'}`)
+    }
+  } else {
+    lines.push(`Available tools: ${declared.map((tool) => tool.name).join(', ')}`)
   }
-  return text
+  return lines.join('\n')
+}
+
+function attachToolPolicy(turn, text, toolGuide = false) {
+  let out = text
+  if (turn.toolChoice === 'required') out = `${out}\n\nUse one of the available tools before answering.`
+  else if (isPlainObject(turn.toolChoice) && turn.toolChoice.name) {
+    out = `${out}\n\nUse the tool named ${turn.toolChoice.name} before answering.`
+  }
+  const guide = toolGuide ? renderToolGuide(turn.tools) : ''
+  return guide ? `${out}\n\n${guide}` : out
 }
 
 /** Tool messages that form the tail of a request are continuations of a parked MCP call. */

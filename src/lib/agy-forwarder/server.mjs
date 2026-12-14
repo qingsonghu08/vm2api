@@ -16,6 +16,7 @@ import {
   sseEvent,
   trailingToolResults,
   normalizeEffortLevel,
+  toolSignature,
 } from './codecs.mjs'
 import { SessionPool } from './session.mjs'
 import { reapOrphanedAgySessions } from './agy.mjs'
@@ -470,7 +471,18 @@ export function createAgyForwarder({
     }
   }
 
-  async function runTurn({ turn, body, requestHeaders, tokenId, model, sessionKey, onDelta, onConversation, signal, timing = null }) {
+  async function runTurn({
+    turn,
+    body,
+    requestHeaders,
+    tokenId,
+    model,
+    sessionKey,
+    onDelta,
+    onConversation,
+    signal,
+    timing = null,
+  }) {
     const branchSensitive = sessionKey.source === 'stateless'
     const turns = userTurnChain(body, { includeAssistant: branchSensitive })
     const toolResults = trailingToolResults(turn)
@@ -491,6 +503,10 @@ export function createAgyForwarder({
     const spawnMs = session.spawnMs ?? null
     let firstDeltaAt = 0
     let failureCode = null
+    // Settlement stage of this HTTP segment: `pending_tool` when agy parked the
+    // turn on a bridged tool call, `settled` after a final frame that carried
+    // usage, `missing_usage` after a final frame without one, `failed` on error.
+    let settlementStage = null
     let released = false
     const release = () => {
       if (released) return
@@ -500,13 +516,18 @@ export function createAgyForwarder({
     try {
       const isContinuation = toolResults.length > 0 && session.state === 'awaiting_tools'
       const resident = config.processMode === 'resident'
+      const tools = turn.toolChoice === 'none' ? [] : turn.tools
+      // The bridge guide is injected once per tool set and then lives in the
+      // conversation, so the prompt prefix stays cache-stable across turns.
+      const toolsSignature = tools.length > 0 ? toolSignature(tools) : ''
+      const includeToolGuide = tools.length > 0 && session.toolGuideSignature !== toolsSignature
       const prompt = isContinuation
         ? ''
         : renderPrompt(turn, {
             mode: resident ? config.historyMode : 'replay',
             hasSession: resident && session.turnCount > 0,
+            toolGuide: includeToolGuide,
           })
-      const tools = turn.toolChoice === 'none' ? [] : turn.tools
       const text = []
       let textBytes = 0
       let overflow = false
@@ -545,10 +566,12 @@ export function createAgyForwarder({
         }
         throw error
       }
+      if (tools.length > 0) session.toolGuideSignature = toolsSignature
       if (overflow) {
         throw fail('agy_output_too_large', 'agy response exceeded the configured text limit', { status: 502 })
       }
       if (result.type === 'tool_calls') {
+        settlementStage = 'pending_tool'
         session.userTurnCount = turns.count
         session.lastAssistantItems = [assistantItemFromParts({ text: text.join(''), calls: result.calls })].filter(
           Boolean,
@@ -563,9 +586,14 @@ export function createAgyForwarder({
           calls: result.calls,
           text: text.join(''),
           sessionId: sessionKey.sessionId,
+          stage: settlementStage,
+          turn_id: session.turnId,
+          segment: session.segment,
         }
       }
       ensureTurnSucceeded(result.result)
+      const usage = session.consumeUsage(result.result.usage)
+      settlementStage = usage ? 'settled' : 'missing_usage'
       session.userTurnCount = turns.count
       const finalAssistant = assistantItemFromParts({ text: text.join(''), calls: [] })
       session.lastAssistantItems = [
@@ -582,12 +610,16 @@ export function createAgyForwarder({
       return {
         type: 'result',
         text: text.join(''),
-        usage: session.consumeUsage(result.result.usage),
+        usage,
         status: result.result.status,
         sessionId: sessionKey.sessionId,
+        stage: settlementStage,
+        turn_id: session.turnId,
+        segment: session.segment,
       }
     } catch (error) {
       failureCode = error?.code || 'error'
+      settlementStage = 'failed'
       // The prompt may already have reached agy even when this HTTP turn failed
       // after that point. Keeping the process would let a retry replay the same
       // turn into a transcript whose userTurnCount was never advanced.
@@ -599,6 +631,16 @@ export function createAgyForwarder({
       throw error
     } finally {
       release()
+      // Only abnormal segments get their own line; every segment already
+      // reports `stage` through the timing record when it is enabled.
+      if (settlementStage && settlementStage !== 'settled') {
+        logger('agy turn settlement', {
+          turn_id: session.turnId || null,
+          segment: session.segment || null,
+          stage: settlementStage,
+          model,
+        })
+      }
       if (timing) {
         const endedAt = Date.now()
         logger('agy turn timing', {
@@ -610,6 +652,7 @@ export function createAgyForwarder({
           spawn_ms: spawnMs,
           first_delta_ms: firstDeltaAt ? firstDeltaAt - acquireStartedAt : null,
           reused,
+          stage: settlementStage || 'unknown',
           status: failureCode || 'ok',
         })
       }

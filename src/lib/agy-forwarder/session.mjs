@@ -19,6 +19,14 @@ const TOOL_SERVER_KEYS = new Set([
   'serverid',
 ])
 const TOOL_NAME_KEYS = new Set(['tool_name', 'toolname', 'tool', 'toolid', 'name'])
+const NATIVE_TOOL_NAME_RE = /^[A-Za-z0-9_.:()-]{1,128}$/
+
+/** Best-effort, content-free name for an agy native tool event. */
+function nativeToolName(payload) {
+  const raw = payload?.tool_name ?? payload?.tool_info?.name ?? payload?.name ?? ''
+  const name = typeof raw === 'string' ? raw.trim() : ''
+  return name && NATIVE_TOOL_NAME_RE.test(name) ? name : ''
+}
 
 function cancelledError() {
   return fail('cancelled', 'request cancelled', { status: 499 })
@@ -94,6 +102,14 @@ export class Session {
     this.closed = false
     this.dead = false
     this.turnCount = 0
+    // Anonymous identifiers for one logical downstream turn and each of its
+    // tool-continuation segments. They only exist so logs can join the HTTP
+    // requests of a parked tool turn without carrying conversation content.
+    this.turnId = ''
+    this.segment = 0
+    // Fingerprint of the tool set whose bridge guide is already in this
+    // conversation, so the guidance is injected once instead of every turn.
+    this.toolGuideSignature = ''
     // Rolling user-turn chain this process has consumed. A later turn must
     // strictly extend it, otherwise the client rewound, edited or compacted
     // history and the process holds a different conversation.
@@ -236,6 +252,7 @@ export class Session {
       try {
         throwIfAborted(signal)
         this.submitResults(turn.toolResults)
+        this.segment += 1
         this.turnInputAccepted = true
       } catch (error) {
         this.sink = null
@@ -260,6 +277,8 @@ export class Session {
     this.bridge.setTools(turn.tools || [])
     this.state = 'running'
     this.turnCount += 1
+    this.turnId = randomId('turn')
+    this.segment = 1
     this.beginSegment()
     const inflight = this.agy
       .startTurn(prompt, {
@@ -389,6 +408,7 @@ export class Session {
   }
 
   onNativeEvent(kind, payload) {
+    const event = String(kind || '').toLowerCase()
     if (this.config.nativeTools === 'observe') {
       this.sink?.onNotice?.({ kind: 'agy_native_event', event: kind, payload })
       return
@@ -397,9 +417,22 @@ export class Session {
       this.sink?.onNotice?.({ kind: 'agy_bridge_tool_event', event: kind })
       return
     }
-    this.logger('native tool event on a bridge session', kind)
+    const tool = nativeToolName(payload)
+    // Structured and content-free: enough to tell a native CLI tool from a
+    // bridge call, joined to the HTTP turn by the anonymous turn id.
+    this.logger('agy native tool event denied', {
+      event,
+      tool: tool || null,
+      turn: this.turnId || null,
+      segment: this.segment || null,
+      declared: this.bridge?.toolNames instanceof Set ? this.bridge.toolNames.size : 0,
+    })
     this.agy?.failActive(
-      fail('agy_native_tool', `agy raised a native ${kind} event; the MCP bridge is not active for this turn`),
+      fail(
+        'agy_native_tool',
+        `agy raised a native ${event}${tool ? ` (${tool})` : ''} event; tools for this turn run only through the vm2api MCP bridge`,
+        { details: { tool: tool || undefined, source: 'agy_native' } },
+      ),
     )
   }
 
@@ -408,7 +441,12 @@ export class Session {
     if (type.startsWith('permission_request') || type.startsWith('subagent')) return false
     if (this.isBridgeToolDescriptorRead(payload)) return true
     const inspected = inspectToolPayload(payload)
-    if (inspected.servers.some((server) => String(server).trim().toLowerCase() === 'vm2api')) return true
+    const servers = new Set(inspected.servers.map((server) => String(server).trim().toLowerCase()).filter(Boolean))
+    // The private bridge is the only MCP server this forwarder configures. An
+    // event that names another server is not a bridged call, so it must stay
+    // on the deny side even when it also says call_mcp_tool.
+    if (servers.size > 0 && !servers.has('vm2api')) return false
+    if (servers.has('vm2api')) return true
     const declared = this.bridge?.toolNames instanceof Set ? this.bridge.toolNames : new Set()
     for (const raw of inspected.names) {
       const name = raw.trim()
@@ -555,7 +593,13 @@ export class Session {
           timer = setTimeout(resolve, grace)
           timer.unref?.()
         })
-        await Promise.race([inflight.then(() => {}, () => {}), timeout])
+        await Promise.race([
+          inflight.then(
+            () => {},
+            () => {},
+          ),
+          timeout,
+        ])
         if (timer) clearTimeout(timer)
       } else {
         await sleep(grace)

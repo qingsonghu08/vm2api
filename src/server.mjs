@@ -2922,6 +2922,10 @@ async function handleAgyForward(req, res) {
           usage: agyRequestLogUsage(usage),
           error_code: failure ? failure.code || 'agy_forward_failed' : null,
           error_message: failure ? failure.message || String(failure) : null,
+          error_details: failure?.details ?? null,
+          // A parked tool turn answers HTTP 200 with tool calls but has no
+          // terminal usage frame yet; keep that visible in the log.
+          stop_reason: usageDetail?.outcome?.type === 'tool_calls' ? 'tool_calls' : null,
           inbound_body: inboundBody,
           has_tools: inboundHasTools,
         })
