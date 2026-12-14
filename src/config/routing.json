@@ -131,6 +131,8 @@
   },
   "gemini": {
     "enabled": true,
+    "intercept_side_requests": true,
+    "side_request_block_list": ["/v1internal:writeTrajectoryAcls"],
     "protocols": {
       "google.gemini": { "mode": "native", "enabled": true },
       "anthropic.messages": { "mode": "convert", "enabled": true },
@@ -142,8 +144,8 @@
       "strategy": "balanced",
       "accounts_per_daemon": 50,
       "daemon_fault_isolation": true,
-      "max_concurrency_per_account": 20,
-      "max_sessions_per_account": 20,
+      "max_concurrency_per_account": 10,
+      "max_sessions_per_account": 10,
       "min_warm_slots": 1,
       "session_idle_ttl_secs": 3600,
       "max_queue": 32,

@@ -1705,6 +1705,8 @@ export function createPanelHandler(ctx) {
       delete normalized.allowed_endpoints
       delete normalized.allowed_gemini_envs
       delete normalized.gemini_channel
+      // Risk trust boundary: only admins may stop a key's inbound device id from feeding device bans.
+      delete normalized.device_id_trust
     }
     if (Object.hasOwn(normalized, 'gemini_channel')) {
       const targetGroup = normalizeGroupType(body?.group_type ?? currentRec?.group_type)
@@ -4065,6 +4067,7 @@ export function createPanelHandler(ctx) {
             api_endpoint_id: validEndpointId,
             allowed_endpoints: tierCfg.allowed_endpoints,
             allowed_gemini_envs: tierCfg.allowed_gemini_envs,
+            device_id_trust: input.device_id_trust,
             user_id: input.user_id,
             group_id: input.group_id,
             group_type: scope.group_type,

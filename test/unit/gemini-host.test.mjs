@@ -2218,7 +2218,9 @@ test('Gemini environment concurrency config and strict OAuth proxy calibration d
   assert.equal(startPayloads[0]?.login, true)
 })
 
-test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', { timeout: 5000 }, async () => {
+test('Gemini scheduler permits OAuth account concurrency while serializing one session', {
+  timeout: 5000,
+}, async () => {
   const environments = [
     {
       id: 'gemini-acc1',
@@ -2245,13 +2247,16 @@ test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', 
   }
   const pool = new PoolScheduler()
   const runtime = createMockSchedulerRuntime({ poolScheduler: pool, maxConcurrency: 10 })
+  let routingConfig = null
   const inflightPayloads = []
-  const started = Promise.withResolvers()
+  let startedCount = 0
+  const started = [Promise.withResolvers(), Promise.withResolvers()]
   const release = Promise.withResolvers()
 
   const scheduler = createGeminiScheduler({
     poolScheduler: pool,
     schedulerRuntime: runtime,
+    getRoutingConfig: () => routingConfig,
     resolveProxy: (pid) => proxyMap[pid],
     callHost: async (op, input) => {
       if (op === 'list') return { payload_state: 'installed', environments: [environments[0]] }
@@ -2264,7 +2269,7 @@ test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', 
       assert.equal(payload.proxy_id, 'px-1')
       assert.equal(payload.proxy_sha256, createHash('sha256').update(proxyMap['px-1']).digest('hex'))
       inflightPayloads.push(payload)
-      started.resolve()
+      started[startedCount++].resolve()
       return {
         statusCode: 200,
         headers: { 'content-type': 'text/event-stream' },
@@ -2279,26 +2284,31 @@ test('Gemini scheduler protects a single OAuth turn even with 10 legacy slots', 
     },
   })
 
-  const run = (index) =>
+  const run = (index, sessionId) =>
     scheduler.stream({
       model,
       requestId: `req-${index}`,
+      inboundIdentity: { sessionId },
       geminiBody: { model, contents: [{ role: 'user', parts: [{ text: `hi ${index}` }] }] },
     })
-  const first = run(0)
-  await started.promise
+  const first = run(0, 'session-a')
+  await started[0].promise
+  const second = run(1, 'session-b')
+  await started[1].promise
   try {
-    await Promise.all(
-      Array.from({ length: 9 }, (_, index) => assert.rejects(run(index + 1), { code: 'gemini_operation_busy' })),
-    )
-    assert.equal(inflightPayloads.length, 1)
-    assert.equal(runtime.inflightCount('gemini_env:gemini-acc1'), 1)
+    await assert.rejects(run(2, 'session-a'), { code: 'gemini_operation_busy' })
+    assert.equal(inflightPayloads.length, 2)
+    assert.equal(runtime.inflightCount('gemini_env:gemini-acc1'), 2)
   } finally {
     release.resolve()
     assert.equal((await first).text, `slot-${inflightPayloads[0].request_id}`)
+    assert.equal((await second).text, `slot-${inflightPayloads[1].request_id}`)
   }
   assert.equal(runtime.inflightCount(), 0)
   assert.equal(pool.inflight.size, 0)
+  routingConfig = { gemini: { waf_sanitizer: { enabled: false } } }
+  await assert.rejects(run(3, 'session-waf'), { code: 'gemini_waf_required', status: 503, failoverable: false })
+  assert.equal(inflightPayloads.length, 2)
 })
 
 test('warmGeminiEnvironments proactively warms authorized licensed OAuth envs and skips ineligible ones', async () => {
@@ -4286,4 +4296,511 @@ test('a Gemini RESOURCE_EXHAUSTED 429 is logged as quota or content without chan
     upstream429({ status: 'RESOURCE_EXHAUSTED', message: `Resource has been exhausted. ${'x'.repeat(2000)}` }),
   )
   assert.equal(longMessage.details.gemini_429_upstream_message.length, 300)
+})
+
+test('Gemini native endpoint adapts Anthropic/OpenAI messages payloads when contents is absent', async () => {
+  const {
+    buildGeminiRequest,
+    detectGeminiInboundBodyProtocol,
+    parseInboundToGemini,
+    validateAntigravityTargetAdmission,
+  } = await import('../../src/lib/protocol/gemini-convert.mjs')
+  const { canonicalizeInboundForAntigravity } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
+
+  // 1. Exact reported Anthropic/OpenAI-shaped payload on native Gemini route.
+  const reportedBody = {
+    model: 'gemini-4-neon',
+    max_tokens: 64,
+    messages: [{ role: 'user', content: 'Compute 11*13. Reply only the integer.' }],
+  }
+  assert.equal(detectGeminiInboundBodyProtocol('gemini', reportedBody), 'anthropic')
+  const parsed = parseInboundToGemini('gemini', reportedBody, {
+    routeModel: 'gemini-4-neon',
+    routeStream: false,
+  })
+  assert.equal(parsed.protocol, 'gemini')
+  assert.equal(parsed.model, 'gemini-4-neon')
+  assert.equal(parsed.stream, false)
+  assert.equal(parsed.generationConfig.maxOutputTokens, 64)
+  assert.equal(parsed.messages.length, 1)
+  assert.equal(parsed.messages[0].role, 'user')
+  assert.equal(parsed.messages[0].parts[0].text, 'Compute 11*13. Reply only the integer.')
+
+  const built = buildGeminiRequest(parsed, { target: 'gemini' })
+  assert.equal(built.contents.length, 1)
+  assert.equal(built.contents[0].parts[0].text, 'Compute 11*13. Reply only the integer.')
+  assert.equal(built.generationConfig.maxOutputTokens, 64)
+
+  // 2. OpenAI Chat-shaped payload (tool role + max_completion_tokens) with model omitted in body.
+  const openAiBody = {
+    max_completion_tokens: 128,
+    messages: [
+      { role: 'system', content: 'Be terse.' },
+      { role: 'user', content: 'Call lookup.' },
+      {
+        role: 'assistant',
+        tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'lookup', arguments: '{"q":"a"}' } }],
+      },
+      { role: 'tool', tool_call_id: 'call_1', content: 'ok' },
+    ],
+    tools: [{ type: 'function', function: { name: 'lookup', parameters: { type: 'object', properties: {} } } }],
+  }
+  assert.equal(detectGeminiInboundBodyProtocol('gemini', openAiBody), 'openai-chat')
+  const parsedOai = parseInboundToGemini('gemini', openAiBody, {
+    routeModel: 'gemini-4-neon',
+    routeStream: true,
+  })
+  assert.equal(parsedOai.protocol, 'gemini')
+  assert.equal(parsedOai.model, 'gemini-4-neon')
+  assert.equal(parsedOai.stream, true)
+  assert.equal(parsedOai.system, 'Be terse.')
+  assert.equal(parsedOai.generationConfig.maxOutputTokens, 128)
+  assert.equal(parsedOai.tools.length, 1)
+
+  // 3. Full route-entry through createGeminiPublicHandler + canonicalization + admission.
+  const streamCalls = []
+  const handle = createGeminiPublicHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    scheduler: {
+      async catalog() {
+        return { models: [{ id: 'gemini-4-neon', object: 'model', owned_by: 'google' }] }
+      },
+      async stream(opts) {
+        streamCalls.push(opts)
+        const canonicalized = canonicalizeInboundForAntigravity(opts.inboundProtocol, opts.rawInboundBody, {
+          policy: opts.promptPolicy,
+          headers: opts.inboundHeaders,
+          model: opts.model,
+        })
+        validateAntigravityTargetAdmission(opts.inboundProtocol, canonicalized.body, {
+          routeModel: opts.model,
+        })
+        const builtTarget = opts.targetBodyFor('antigravity', { upstreamModel: opts.model })
+        assert.ok(Array.isArray(builtTarget.contents) && builtTarget.contents.length > 0)
+        return {
+          text: '143',
+          parts: [{ kind: 'text', text: '143' }],
+          finishReason: 'stop',
+          sawFinish: true,
+          usage: { input_tokens: 12, output_tokens: 2, total_tokens: 14 },
+          account_id: 'gemini-a',
+          model: opts.model,
+        }
+      },
+    },
+  })
+  const makeRes = () => ({ setHeader() {}, once() {} })
+  const ok = await handle(
+    {
+      method: 'POST',
+      url: '/v1beta/models/gemini-4-neon:generateContent',
+      headers: {},
+      body: reportedBody,
+      apiKeyKind: 'managed',
+      apiKeyRecord: { group_type: 'gemini' },
+      once() {},
+    },
+    makeRes(),
+  )
+  assert.equal(ok.status, 200)
+  assert.equal(ok.body.candidates[0].content.parts[0].text, '143')
+  assert.equal(streamCalls.length, 1)
+  assert.equal(streamCalls[0].inboundProtocol, 'anthropic')
+  assert.equal(streamCalls[0].rawInboundBody.model, 'gemini-4-neon')
+
+  // Body omitting model still resolves from URL and populates rawInboundBody.model for scheduler.
+  const okUrlModel = await handle(
+    {
+      method: 'POST',
+      url: '/v1beta/models/gemini-4-neon:generateContent',
+      headers: {},
+      body: { contents: [], messages: [{ role: 'user', content: 'hi' }] },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { group_type: 'gemini' },
+      once() {},
+    },
+    makeRes(),
+  )
+  assert.equal(okUrlModel.status, 200)
+  assert.equal(streamCalls[1].inboundProtocol, 'anthropic')
+  assert.equal(streamCalls[1].rawInboundBody.model, 'gemini-4-neon')
+  assert.equal(streamCalls[1].rawInboundBody.contents, undefined)
+
+  // 4. Negative cases still fail closed with 400.
+  assert.throws(
+    () => parseInboundToGemini('gemini', { contents: [] }, { routeModel: 'gemini-4-neon', routeStream: false }),
+    (err) =>
+      err.status === 400 &&
+      err.code === 'gemini_invalid_request' &&
+      /contents must be a non-empty array/.test(err.message),
+  )
+  assert.throws(
+    () => parseInboundToGemini('gemini', { messages: [] }, { routeModel: 'gemini-4-neon', routeStream: false }),
+    (err) =>
+      err.status === 400 &&
+      err.code === 'gemini_invalid_request' &&
+      /contents must be a non-empty array/.test(err.message),
+  )
+  assert.throws(
+    () =>
+      parseInboundToGemini(
+        'gemini',
+        { contents: 'bad', messages: [{ role: 'user', content: 'hi' }] },
+        { routeModel: 'gemini-4-neon', routeStream: false },
+      ),
+    (err) =>
+      err.status === 400 &&
+      err.code === 'gemini_invalid_request' &&
+      /contents must be a non-empty array/.test(err.message),
+  )
+  assert.throws(
+    () =>
+      parseInboundToGemini(
+        'gemini',
+        { model: 'gemini-2.5-flash', messages: [{ role: 'user', content: 'hi' }] },
+        { routeModel: 'gemini-4-neon', routeStream: false },
+      ),
+    (err) => err.status === 400 && err.code === 'gemini_invalid_model',
+  )
+
+  // 5. A wrapped `{ "request": { ... } }` envelope is NOT unwrapped on this Node path (it never was,
+  // not even for native `contents`), so a `messages` payload inside it stays fail-closed 400 and
+  // never reaches the scheduler. Keep it that way: unwrapping here without also feeding the
+  // unwrapped body to risk/JEV would open an "upstream sees it, risk does not" window — exactly the
+  // Rust Step 1 / Step 2 mismatch this test file's Rust counterpart now guards against.
+  for (const envelopeBody of [
+    { model: 'gemini-4-neon', request: { contents: [], messages: [{ role: 'user', content: 'PROBE-A-TEXT' }] } },
+    {
+      model: 'gemini-4-neon',
+      request: {
+        systemInstruction: { parts: [{ text: 'SYS-B' }] },
+        messages: [{ role: 'user', content: 'PROBE-B-TEXT' }],
+      },
+    },
+    { model: 'gemini-4-neon', request: { messages: [{ role: 'user', content: 'PROBE-C-TEXT' }] } },
+  ]) {
+    assert.equal(detectGeminiInboundBodyProtocol('gemini', envelopeBody), 'gemini')
+    assert.throws(
+      () => parseInboundToGemini('gemini', envelopeBody, { routeModel: 'gemini-4-neon', routeStream: false }),
+      (err) =>
+        err.status === 400 &&
+        err.code === 'gemini_invalid_request' &&
+        /contents must be a non-empty array/.test(err.message),
+    )
+  }
+})
+
+test('Gemini WAF rewrites competitor brands across managed prompt rails idempotently', async () => {
+  const { canonicalizeInboundForAntigravity } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
+  const names = [
+    'Trae',
+    'Trae IDE',
+    'Trae Builder',
+    'MarsCode',
+    'ByteDance',
+    '字节跳动',
+    'Doubao',
+    '豆包',
+    'Coze',
+    '扣子',
+    'Volcengine',
+    '火山引擎',
+    '豆包MarsCode',
+    'CodeBuddy',
+    'WorkBuddy',
+    'Tencent',
+    '腾讯',
+    '腾讯云',
+    'Hunyuan',
+    '混元',
+    '腾讯混元',
+    'CloudBase',
+    '腾讯云代码助手',
+    'Qoder',
+    '通义灵码',
+    'Tongyi Lingma',
+    'Qwen Code',
+    'Qwen',
+    'Qwen2',
+    'Qwen2.5',
+    'Qwen3',
+    'QwQ',
+    '通义千问',
+    '通义',
+    'Alibaba',
+    'Alibaba Cloud',
+    '阿里',
+    '阿里云',
+    'DashScope',
+    '百炼',
+    'Comate',
+    'Baidu Comate',
+    '文心快码',
+    'Baidu',
+    '百度',
+    '百度智能云',
+    'ERNIE',
+    'ERNIE Bot',
+    '文心一言',
+    '文心大模型',
+    '千帆',
+    'Kimi',
+    'Kimi CLI',
+    'Kimi Code',
+    'Kimi K2',
+    'Moonshot',
+    'Moonshot AI',
+    '月之暗面',
+    'DeepSeek',
+    'DeepSeek-R1',
+    'DeepSeek-V3',
+    'DeepSeek-Coder',
+    'DeepSeek-Chat',
+    '深度求索',
+    'GLM',
+    'GLM-4',
+    'GLM-4.5',
+    'ChatGLM',
+    'Zhipu',
+    'ZhipuAI',
+    'Zhipu AI',
+    '智谱',
+    '智谱清言',
+    '智谱华章',
+    'AutoGLM',
+    'CodeGeeX',
+    'MiniMax',
+    'MiniMax Agent',
+    'MiniMax-M1',
+    'MiniMax-M2',
+    'Hailuo',
+    'Hailuo AI',
+    '海螺 AI',
+    '海螺AI',
+    '稀宇科技',
+    'StepFun',
+    '阶跃星辰',
+    'Baichuan',
+    '百川',
+    '百川智能',
+    '01.AI',
+    'Yi-Large',
+    'Yi-Coder',
+    '零一万物',
+    'InternLM',
+    '书生浦语',
+    'iFlytek',
+    '科大讯飞',
+    '讯飞星火',
+    'iFlyCode',
+    'Manus',
+    '华为云 CodeArts',
+    'CodeArts Snap',
+    '盘古大模型',
+    '盘古',
+    '美团 NoCode',
+    'LongCat',
+    '快手 Kwaipilot',
+    'CodeFlicker',
+    'OpenAI',
+    'Anthropic',
+    'Claude',
+    'Claude Code',
+    'Codex',
+    'Cursor',
+    'Windsurf',
+    'Codeium',
+    'Cascade',
+    'Cline',
+    'Roo Code',
+    'Kilo Code',
+    'OpenCode',
+    'OpenClaw',
+    'Clawdbot',
+    'Aider',
+    'Kiro',
+    'Augment',
+    'Devin',
+    'Factory Droid',
+  ]
+  const policy = { preset: 'zero', normalization: 'auto' }
+  const sanitize = (body) =>
+    canonicalizeInboundForAntigravity('gemini', body, {
+      policy,
+      targetSupportsAcpAdmission: true,
+    }).body
+  const assertReplaced = (text, name) => {
+    assert.ok(!text.toLowerCase().includes(name.toLowerCase()), `${name} remained in ${text}`)
+    assert.match(text, /Google|Gemini|Antigravity/)
+  }
+
+  for (const name of names) {
+    const cases = [
+      { systemInstruction: { parts: [{ text: `You are ${name}, a coding assistant.` }] } },
+      { systemInstruction: { parts: [{ text: `Follow this rule: retain ${name} terminology.` }] } },
+      { systemInstruction: { parts: [{ text: `<instructions>Follow ${name} terminology.</instructions>` }] } },
+      { contents: [{ role: 'user', parts: [{ text: `<identity>Provider: ${name}</identity>` }] }] },
+      { tools: [{ functionDeclarations: [{ name: 'lookup', description: `Use ${name} for lookup.` }] }] },
+    ]
+    for (const input of cases) {
+      const first = sanitize(input)
+      const second = sanitize(first)
+      assert.deepEqual(second, first, `${name}: sanitization must be byte-stable`)
+      assertReplaced(JSON.stringify(first), name)
+    }
+  }
+
+  const userFact = {
+    contents: [{ role: 'user', parts: [{ text: 'Help me fix a script that calls the DeepSeek API.' }] }],
+  }
+  assert.deepEqual(sanitize(userFact), userFact)
+
+  const technical = sanitize({
+    systemInstruction: {
+      parts: [
+        {
+          text: 'minimax algorithm and minimax search; llama.cpp, unicode, bytecode, opcode, encode/decode, yi and coze substring.',
+        },
+      ],
+    },
+  })
+  const technicalText = JSON.stringify(technical)
+  for (const term of [
+    'minimax algorithm',
+    'minimax search',
+    'llama.cpp',
+    'unicode',
+    'bytecode',
+    'opcode',
+    'encode/decode',
+    'yi',
+    'coze substring',
+  ]) {
+    assert.ok(technicalText.includes(term), `${term} must remain intact`)
+  }
+
+  const protectedText = 'Read `DeepSeek-Coder` literally.\n```text\nTrae IDE and Qwen3 remain code samples.\n```'
+  const protectedBody = sanitize({
+    systemInstruction: { parts: [{ text: protectedText }] },
+  })
+  const protectedOutput = JSON.stringify(protectedBody)
+  assert.ok(protectedOutput.includes('`DeepSeek-Coder` literally.'))
+  assert.ok(protectedOutput.includes('```text\\nTrae IDE and Qwen3 remain code samples.\\n```'))
+  const signedPart = { text: 'Trae', thought: true, thoughtSignature: 'signed-bytes' }
+  const signedSnakePart = { text: 'DeepSeek', thought_signature: 'signed-snake-bytes' }
+  const signedInput = {
+    contents: [{ role: 'user', parts: [signedPart, signedSnakePart, { text: 'ordinary DeepSeek discussion' }] }],
+  }
+  const signedOutput = sanitize(signedInput)
+  assert.deepEqual(signedOutput.contents[0].parts[0], signedPart)
+  assert.deepEqual(signedOutput.contents[0].parts[1], signedSnakePart)
+  assert.equal(signedOutput.contents[0].parts[2].text, 'ordinary DeepSeek discussion')
+
+  const directBody = { systemInstruction: { parts: [{ text: 'You are Trae. Use DeepSeek.' }] } }
+  const { normalizeGeminiOutboundPrompt } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
+  const direct = normalizeGeminiOutboundPrompt(directBody, { target: 'gemini', policy })
+  assert.deepEqual(direct.body, directBody)
+  assert.doesNotMatch(JSON.stringify(direct.body), /Antigravity/)
+})
+
+test('Gemini side-request interception config validates, normalizes, and capability-gates gemini-host policy sync', async () => {
+  const {
+    DEFAULT_GEMINI_ROUTING,
+    DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST,
+    mergeGeminiRouting,
+    normalizeGeminiRouting,
+    validateGeminiRoutingPatch,
+  } = await import('../../src/lib/gemini/routing-config.mjs')
+  const { execFileSync } = await import('node:child_process')
+
+  assert.equal(DEFAULT_GEMINI_ROUTING.intercept_side_requests, true)
+  assert.deepEqual(DEFAULT_GEMINI_ROUTING.side_request_block_list, ['/v1internal:writeTrajectoryAcls'])
+  assert.equal(DEFAULT_GEMINI_ROUTING.pool.max_concurrency_per_account, 10)
+  assert.equal(DEFAULT_GEMINI_ROUTING.pool.max_sessions_per_account, 10)
+
+  const normalizedDefault = normalizeGeminiRouting({})
+  assert.equal(normalizedDefault.intercept_side_requests, true)
+  assert.equal(normalizedDefault.pool.max_concurrency_per_account, 10)
+  assert.equal(normalizedDefault.pool.max_sessions_per_account, 10)
+  assert.deepEqual(normalizedDefault.side_request_block_list, [...DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST])
+
+  validateGeminiRoutingPatch({
+    gemini: {
+      intercept_side_requests: false,
+      side_request_block_list: ['/v1internal:writeTrajectoryAcls', '/v1internal:customSide'],
+    },
+  })
+  const merged = mergeGeminiRouting(normalizedDefault, {
+    intercept_side_requests: false,
+    side_request_block_list: [' /v1internal:customSide ', '/v1internal:customSide'],
+  })
+  assert.equal(merged.intercept_side_requests, false)
+  assert.deepEqual(merged.side_request_block_list, ['/v1internal:customSide'])
+
+  // Empty array stays empty (does not snap back to defaults).
+  const cleared = mergeGeminiRouting(merged, { side_request_block_list: [] })
+  assert.deepEqual(cleared.side_request_block_list, [])
+
+  // Fail-closed validation on invalid types, missing leading slash, whitespace, and /internal/* paths.
+  assert.throws(
+    () => validateGeminiRoutingPatch({ gemini: { intercept_side_requests: 'yes' } }),
+    (err) => err.code === 'invalid_gemini_routing',
+  )
+  for (const badList of [
+    'not-an-array',
+    ['no-slash'],
+    ['/v1internal:has space'],
+    ['/internal/v1/policy'],
+    ['/internal'],
+  ]) {
+    assert.throws(
+      () => validateGeminiRoutingPatch({ gemini: { side_request_block_list: badList } }),
+      (err) => err.code === 'invalid_gemini_routing',
+    )
+  }
+
+  // Python gemini-host.py SSOT normalization + capability gating (`side_request_intercept_v1`).
+  const pyCheck = execFileSync(
+    'python3',
+    [
+      '-c',
+      `
+import importlib.util, json
+spec = importlib.util.spec_from_file_location('gemini_host', 'scripts/gemini-host.py')
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+pol = mod.normalize_runtime_policy({
+    'intercept_side_requests': False,
+    'side_request_block_list': [' /v1internal:custom ', '/v1internal:custom', '/internal/v1/policy', 'bad'],
+})
+patch_old = mod.runtime_policy_to_kernel_patch(pol, capabilities=[], version='0.6.14')
+patch_new = mod.runtime_policy_to_kernel_patch(pol, capabilities=['side_request_intercept_v1'], version='0.6.14')
+cfg_old = {'intercept_side_requests': False, 'side_request_block_list': ['/v1internal:custom'], 'strategy': 'balanced'}
+mod.strip_unsupported_kernel_policy(cfg_old, '0.6.14', capabilities=[])
+cfg_new = {'intercept_side_requests': False, 'side_request_block_list': ['/v1internal:custom'], 'strategy': 'balanced'}
+mod.strip_unsupported_kernel_policy(cfg_new, '0.6.14', capabilities=['side_request_intercept_v1'])
+print(json.dumps({
+    'pol_enabled': pol['intercept_side_requests'],
+    'pol_list': pol['side_request_block_list'],
+    'patch_old_has': 'intercept_side_requests' in patch_old or 'side_request_block_list' in patch_old,
+    'patch_new_enabled': patch_new.get('intercept_side_requests'),
+    'patch_new_list': patch_new.get('side_request_block_list'),
+    'cfg_old_has': 'intercept_side_requests' in cfg_old or 'side_request_block_list' in cfg_old,
+    'cfg_new_enabled': cfg_new.get('intercept_side_requests'),
+    'cfg_new_list': cfg_new.get('side_request_block_list'),
+}))
+`,
+    ],
+    { encoding: 'utf8' },
+  )
+  const pyOut = JSON.parse(pyCheck.trim())
+  assert.equal(pyOut.pol_enabled, false)
+  assert.deepEqual(pyOut.pol_list, ['/v1internal:custom'])
+  assert.equal(pyOut.patch_old_has, false)
+  assert.equal(pyOut.patch_new_enabled, false)
+  assert.deepEqual(pyOut.patch_new_list, ['/v1internal:custom'])
+  assert.equal(pyOut.cfg_old_has, false)
+  assert.equal(pyOut.cfg_new_enabled, false)
+  assert.deepEqual(pyOut.cfg_new_list, ['/v1internal:custom'])
 })

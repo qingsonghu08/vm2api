@@ -42,6 +42,7 @@ const COLUMNS = [
   'owner_id',
   'allowed_endpoints',
   'allowed_gemini_envs',
+  'device_id_trust',
   'key_secret',
   'user_id',
   'group_id',
@@ -97,6 +98,7 @@ function toValue(rec, c) {
     if (c === 'group_type') return 'all'
     if (c === 'gemini_channel') return 'crag'
     if (c === 'permission_tier') return 'platform'
+    if (c === 'device_id_trust') return 'trusted'
     if (JSON_ARRAY_COLUMNS.has(c)) return '[]'
     return NUMERIC_DEFAULT_0.has(c) ? 0 : null
   }
