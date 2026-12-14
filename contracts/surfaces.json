@@ -134,6 +134,7 @@
    ],
    "node_paths": [
     "src/lib/protocol/",
+    "src/lib/agy-forwarder/",
     "src/lib/identity/",
     "src/lib/redaction/",
     "src/lib/pool/api-openai.mjs",
@@ -419,11 +420,14 @@
    "tables": ["gemini_environment_owners"],
    "node_paths": [
     "src/lib/gemini/",
-    "src/lib/db/repos/gemini-owners-repo.mjs"
+    "src/lib/db/repos/gemini-owners-repo.mjs",
+    "src/lib/agy-installer/",
+    "src/lib/admin/agy-panel.mjs",
+    "src/lib/admin/crag-feature.mjs"
    ],
    "rust_crates": ["gateway-bin"],
    "rust_planned_crates": ["cp-gemini"],
-   "web_features": []
+   "web_features": ["agy"]
   },
   {
    "id": "S9-billing-shop",

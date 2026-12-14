@@ -14,10 +14,14 @@
 
 ### 官方更新合并
 
-- 将官方 `origin/dev`（`2.0.202`）合并到 `vm-dev`，仓库版本更新为 `2.0.202.1`。
+- 将官方 `origin/dev`（`2.0.202`）合并到 `vm-dev`，仓库版本更新为 `2.0.203`。
   本次官方更新主要涉及 Anthropic 工具桥接、Gemini 原生路由、SSE 保活、图片输出、
   缓存断点与集群镜像清理；未覆盖 AGY 转发、原生桥、会话池和面板定制。
-- 合并冲突只有 `VERSION`，按本地版本规则取官方版本并递增末位。
+- 合并冲突只有 `VERSION`，按项目三段式规则取官方版本并递增补丁位。
+- 修正四段式本地版本会被面板版本比较解析成 `0.0.0` 的问题；`VERSION` 统一使用
+  `X.Y.Z`，本次为 `2.0.203`。
+- 将 `web/src/features/agy`、AGY 转发器和安装/面板文件登记到
+  `contracts/surfaces.json`，`check-surfaces --strict` 无未分类文件。
 
 ### 工具发现与缓存
 
@@ -42,6 +46,8 @@
 
 - `node --test src/lib/agy-forwarder/test/*.test.mjs`：119 项，112 通过，
   7 项真实账号测试跳过，0 失败。
+- `node --test test/unit/release.test.mjs`：21/21 通过；`node scripts/ci/check-surfaces.mjs
+  --strict` 通过；`npm run test:ci` 6 个测试文件全部通过。
 - Web 日志展示测试 73 项通过；真实回归使用临时实例和登录态副本，未影响现有服务。
 - 真实工具轮：首个 planner 10,640 未缓存并直接调用 `call_mcp_tool`；第二段
   2,209 未缓存 + 8,591 缓存；未再出现 `read_file` 误拒绝。

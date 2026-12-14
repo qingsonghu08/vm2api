@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { SLA_OK_ERROR_CODES } from '../../src/lib/admin/error-class.mjs'
 import {
@@ -18,10 +19,14 @@ import { readBody } from '../../src/lib/http/respond.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { handleUserCountTokens } from '../../src/lib/protocol/user-count-tokens.mjs'
 
-function tmpStore(t) {
+async function tmpStore(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-key-models-'))
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  return { dir, store: new ApiKeyStore({ dataDir: dir }) }
+  const testDb = await openTestDatabase({ prefix: 'key_models' })
+  t.after(async () => {
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  return { dir, db: testDb.db, store: new ApiKeyStore({ dataDir: dir, db: testDb.db }) }
 }
 
 function managed(allowed, extra = {}) {
@@ -131,8 +136,8 @@ test('/v1/models keeps only listed ids for a limited key', () => {
   })
 })
 
-test('ApiKeyStore stores allowed_models on create, patch and reopen', (t) => {
-  const { dir, store } = tmpStore(t)
+test('ApiKeyStore stores allowed_models on create, patch and reopen', async (t) => {
+  const { dir, db, store } = await tmpStore(t)
   const plain = store.create({ name: 'plain' })
   assert.equal(store.getById(plain.id).allowed_models, '[]')
   assert.deepEqual(store.list().find((k) => k.id === plain.id).allowed_models, [])
@@ -158,7 +163,7 @@ test('ApiKeyStore stores allowed_models on create, patch and reopen', (t) => {
   )
   assert.equal(store.list().length, 2)
 
-  const reopened = new ApiKeyStore({ dataDir: dir })
+  const reopened = new ApiKeyStore({ dataDir: dir, db })
   assert.deepEqual(reopened.list().find((k) => k.id === rec.id).allowed_models, ['claude-sonnet-5'])
 
   store.update(rec.id, { allowed_models: null })
