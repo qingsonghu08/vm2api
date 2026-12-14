@@ -233,7 +233,7 @@ import {
   vmOwnerId,
 } from './resource-owner.mjs'
 import { buildUserVmDirectory, parseUserVmPage } from './user-vm-directory.mjs'
-import { servePoolSeatStream } from './pool-seat-stream.mjs'
+import { createQuotaFeed, servePoolSeatStream } from './pool-seat-stream.mjs'
 import { logsToCsv, logsToJsonl, validateLoggingRoutingPatch } from './request-log.mjs'
 import {
   listVms,
@@ -317,6 +317,7 @@ import { mapPool } from '../core/map-pool.mjs'
 import * as panel from './panel-api.mjs'
 import { GATEWAY_CAPABILITIES } from '../vm/execution-context.mjs'
 import { withVmLock, atomicWriteJson, isValidVmId, invalidateVmSlotReadCache } from '../vm/vm-file.mjs'
+import { applyRunPlacement, newCragSlotRunPaths, removeRecordedRunPlacement } from '../vm/new-slot-run-dir.mjs'
 import { graduateWarmup, normalizeWarmupConfig, startWarmup, warmupOf, warmupSummary } from '../pool/account-warmup.mjs'
 import { successCountSince } from '../pool/warmup-monitor.mjs'
 import { snapshotDatabaseMetricsAsync } from '../db/database-metrics.mjs'
@@ -1371,6 +1372,29 @@ export function createPanelHandler(ctx) {
   const routingConfigPath = ctx.routingConfigPath
   const stickyRouter = ctx.stickyRouter
   const accountQuota = ctx.accountQuota
+  const quotaFeed = createQuotaFeed(() => getCacheRuntime()?.dashboard?.invalidateNamespace('panel-vms'))
+  // `onWindowUpdate` is a single-slot callback assignment, not an event subscription: the last
+  // `createPanelHandler` to run wins. Production builds exactly one handler (`src/server.mjs`),
+  // so this stays a 1:1 binding; tests that build several handlers share one store and therefore
+  // only ever feed the newest handler's `quotaFeed`. Turn these into `on(...)` subscriptions before
+  // any second production handler is introduced, or the earlier one goes silently deaf.
+  if (accountQuota) {
+    accountQuota.onWindowUpdate = (acc) => {
+      const id = acc?.vm_id
+      if (!id) return
+      quotaFeed.update(id, () => {
+        const vm = getVm(cfg.paths.project, id)
+        if (!vm || isCodexVm(vm)) return null
+        const current = panel.findAccount(accountQuota, vm)
+        const uuid = vm.account_uuid || vm.claude?.account_uuid
+        if (!current || (uuid && uuid !== current.account_id)) return null
+        return { quota: panel.quotaFromAccount(current, accountQuota.config) }
+      })
+    }
+  }
+  if (ctx.codexRuntimeStore) {
+    ctx.codexRuntimeStore.onWindowUpdate = (id, read) => quotaFeed.update(id, read)
+  }
   const proxyPool = ctx.proxyPool
   const apiKeyStore = ctx.apiKeyStore
   const apiEndpointStore = ctx.apiEndpointStore
@@ -5617,7 +5641,7 @@ export function createPanelHandler(ctx) {
           ident.role === 'admin' ? String(url.searchParams.get('supplier_id') || '').trim() || null : null
         const bypass = url.searchParams.get('refresh') === '1'
         const entry = await getCacheRuntime().dashboard.getOrSetSWRWithMeta(
-          'panel',
+          'panel-vms',
           {
             ep: 'vms',
             scope: cacheScopeOf(requestLog?.repo?.db || resolvePanelDb()),
@@ -5677,6 +5701,7 @@ export function createPanelHandler(ctx) {
         return servePoolSeatStream({
           req,
           res,
+          quotaFeed,
           hubKey: ctx,
           getScheduler: () => ctx.poolScheduler,
           getSchedulerRuntime: resolveSchedulerRuntime,
@@ -7798,6 +7823,7 @@ export function createPanelHandler(ctx) {
               error: { code: gone.code || 'vm_destroy_failed', message: gone.error || 'VM teardown failed' },
             })
           }
+          removeRecordedRunPlacement(cfg.paths.project, vm)
           // Detach this VM only — do not unbind other slots sharing the SOCKS5.
           try {
             proxyPool.unbindVm(id)
@@ -9561,6 +9587,7 @@ export function createPanelHandler(ctx) {
         stampVmKind(vm, body)
         if (!codexCreate) vm.dataplane = effectiveDataplane
         if (selectedCrag) {
+          applyRunPlacement(vm, newCragSlotRunPaths(cfg.paths.project, vm))
           vm.crag_kernel_version = 'v2'
           // Do not publish a running record before the selected CRAG has passed licensing.
           vm.status = 'stopped'

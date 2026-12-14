@@ -1,5 +1,66 @@
 # Changelog
 
+## 2.0.194 — 2026-12-14 · Gemini Compact 识别加固、载荷瘦身、超限归类豁免与 2 轮缩容重试（#4142）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.193` 之后至 `origin/dev`（`db91d83b6`）合入的 Rust 网关 Gemini Compact 韧性加固 PR（#4142），与已上线 `dl.vm2api.org` 的 CRAGGemini **`0.6.32`**（`payload-2026.12.13-gemini-0.6.32`，含 `antigravity-cli-proxy#67`、`#68`）配套。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用已核验的 `payload-2026.12.12-codex-kernel-0.5.9`、`payload-2026.12.13-crag-6.0.23` 与 `geminiPublicKeyPin`）、`docker/` 与宿主机守护脚本；启用宿主机 `vm2api-gemini` 的实例建议同步从 `dl.vm2api.org` 拉取升级至 CRAGGemini `0.6.32` 载荷；若从 `v2.0.191` 或更早版本直跳本版，请一并按 `v2.0.192` 说明同步更新宿主机 `scripts/gemini-host.py` 与 `scripts/gemini_host_account.py` 并重启 `vm2api-gemini`。
+
+- **Gemini Compact 识别、载荷瘦身与超限重试**：
+  - **加固 Compact 识别、瘦身、超限归类与响应式 2 轮缩容重试**（#4142，dofastted）：在 `wire/openai_responses.rs` 内联 `OPENCODE_STOCK_COMPACT_SHA256` 校验并放宽 `/compact <自定义指令>` 及续写总结提示识别；在 `gemini_native.rs` 前置 `is_compact` 判定，compact 时剥离历史 `Thinking` / `thoughtSignature`、将内联多模态附件降级为文本占位、对 `GeminiCrag` 跳过默认 `thinkingConfig` 与 `response_format` 透传，并在超 ACP 字节上限时以 UTF-8 安全策略 `trim_compact_gemini_payload_to_fit` 裁剪替代直接 400；在 `error_localize.rs`、`quota_headers.rs`、`pre_dispatch.rs` 补全 CRAGGemini/ACP 上下文超限 400 识别词并豁免 `context_too_long` 风控封禁（`block_session: false`）；在 `unified.rs` 为 `TargetChannel::GeminiCrag` 的 compact 请求增加最多 2 轮渐进缩容重试（`gemini_compact_trim_pass` + `trim_compact_flat_draft`）。
+- **验证与未验证项**：`origin/dev` `db91d83b6` 集成 push CI（`ci` run `49129860796`、`pr-rerun` run `49130426482`）及 #4142（`check-gate` 1050 passed、`check-contracts` 与双项手破）均已通过验证；`deploy/payload.json` 与 `v2.0.193` 逐字节一致。**未验证**：发版切版提交尚未在生产机 `ph24`/`claudeify` 实槽上回放；ARM64 镜像与全套发布资产由 `release.yml` 流水线构建并烟测。
+
+## 2.0.193 — 2026-12-13 · Gemini 503 不可用切号与会话锁解耦（#4135）、Gemini 结构化输出透传与思考 Token 计数去重（#4137）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.192` 之后至 `origin/dev`（`24fd341cf`）合入的全部 2 个 Rust 网关 Gemini 修复 PR。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用 `v2.0.191`/`v2.0.192` 已核验的 `payload-2026.12.12-codex-kernel-0.5.9` 与 `payload-2026.12.13-crag-6.0.23`）、`docker/` 与宿主机脚本；若从 `v2.0.191` 或更早版本直跳本版，请一并按 `v2.0.192` 说明同步更新宿主机 `scripts/gemini-host.py` 与 `scripts/gemini_host_account.py` 并重启 `vm2api-gemini`。
+
+- **Gemini 网关故障切号与锁隔离**：
+  - **激活 503 Gemini turn unavailable 场景下的自动切号并解耦会话锁**（#4135，dofastted）：在 `unified.rs` 将 `GeminiCrag` 的 503 `gemini_operation_busy`/`gemini_turn_state_unavailable` 映射为零健康惩罚的 `KernelBusy`、将 `gemini_submission_uncertain`/`gemini_turn_binding_unavailable`/`gemini_environment_required` 映射为 `Server5xx` 并硬排除故障节点触发切号；在 `gemini_turn.rs` 与 `craggemini_client.rs` 拆分账号资源锁与 `session_key`，切号中止时同步释放 `session_key` 以便同会话立即切往其他健康账号，同时后台向原账号发 `/cancel` 并在未确认取消时维持原账号资源锁 90s 隔离；流式/非流式预提交 `submission_uncertain` 路径同步走切号而不静默返回 503。
+- **Gemini 结构化输出与 `usageMetadata` 精确计量**：
+  - **透传结构化输出至 `craggemini` 并修复 `usageMetadata` 重复计入思考 Token**（#4137，dofastted）：在 `wire/gemini.rs` 新增 `lower_openapi_schema_types` 规范化 `generationConfig`（含 OpenAPI 大写类型降级与 `text/x.enum` 约束），在 `gemini_native.rs` 为 `TargetChannel::GeminiCrag` 输出顶层 `response_format` 并为直连 `ApiDirect(Gemini)` 补齐跨协议映射；新增 `emit_provider_result_usage` 按 `ProviderResultUsage` 语义换算 `kin_provider_result.usage`，修复 `candidatesTokenCount` 含思考 Token 与 `totalTokenCount` 重复叠加思考 Token 的计费误差。
+- **验证与未验证项**：`origin/dev` `24fd341cf` 集成 push CI（run `49121204205`）及 #4135（含 `check-gate`、宿主 Redis 8 真实路径 `#[ignore]` 用例与 4 处手破）、#4137（含 `check-gate` 与双项手破）均已通过验证；`deploy/payload.json` 与 `v2.0.192` 逐字节一致。**未验证**：发版切版提交尚未在生产机 `ph24`/`claudeify` 实槽上回放；ARM64 镜像与全套发布资产由 `release.yml` 流水线构建并烟测。
+
+## 2.0.192 — 2026-12-13 · Gemini 凭据扩容防超时与实时槽位（#4130）、Gemini WAF 与资格/签名修复（#4125、#4101、#4017、#4117、#4118、#4111）、Codex 音频/出口/流解码修复（#4132、#4131、#4107、#4115、#4104）、设置面板作用域重构与数据面/运维稳定项（#4108、#4119、#4124、#4126、#4123、#4121、#4116、#4112、#4120）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.191` 之后至 `origin/dev`（`25d55acda`）合入的全部 21 个 PR。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用 `v2.0.191` 已核验的 `payload-2026.12.12-codex-kernel-0.5.9` 与 `payload-2026.12.13-crag-6.0.23`）及 `docker/`；本版更新了宿主机 Gemini 守护脚本 `scripts/gemini-host.py` 与 `scripts/gemini_host_account.py`（#4130、#4101、#4017），启用宿主机 `vm2api-gemini` 服务的实例升级控制面后请同步更新宿主机脚本并重启 `vm2api-gemini`。
+
+- **Gemini 凭据、WAF、资格复核与思考签名**：
+  - **修复 >50 Gemini 凭据列表超时归零与 +1 账号触发全量重建，并展示实时 Rust 执行位**（#4130，dofastted）：为 `scripts/gemini-host.py` 许可证缓存增加按 env 抖动的 300–359s TTL、席位增减 SWR 兼容校验与单 env singleflight，避免大批量凭据同步超时与重建风暴，同时面板实时反映 Rust 执行槽位。
+  - **Gemini WAF 识别并改写 `deepseek-harness` 系列与 OpenClaw / Hermes 身份**（#4125，dofastted）：Rust 与 Node 双端将 `deepseek-harness` 族大小写自适应替换为 `antigravity`，并将主流 OpenClaw / Hermes 身份改写为 Antigravity CLI。
+  - **完整复核通过后撤回仅由账号检查产生的「无服务资格」判定**（#4101，tianbocheng）：在 `credential_health.gemini=enforce` 下，完整刷新通过后向 Rust 上报资格复核证据以恢复误判账号。
+  - **阻止 sandbox ÜberProxy 403 HTML 页面将 Gemini 账号误判为无服务资格**（#4017，FaneLAU）：`scripts/gemini_host_account.py` 回退至 sandbox 端点遇到 ÜberProxy 403 时不再错误降级账号资格。
+  - **日志区分 Gemini 配额 429 与内容 429**（#4117，dofastted，修 #4054）：避免将内容类上游 429 与配额类 429 混记为同一错误原因。
+  - **Anthropic 协议与 Gemini `thoughtSignature` 双向闭环**（#4118、#4111，dofastted）：#4118 修复 Anthropic 入站回环识别已登记的 Gemini `thoughtSignature`；#4111 修复 Anthropic SSE 纯文本响应丢失 `thoughtSignature` 并统一思考签名设置页。
+- **Codex、网关协议与槽位运维**：
+  - **Chat → Codex 映射 `input_audio` 至 Responses 而非静默丢弃**（#4132，dofastted，修 #4128）：Node 与 Rust 双端将 Chat Completions `input_audio` 正确映射至 Codex Responses 协议。
+  - **为 Docker 承载的 Codex 槽位启用伴生桌面**（#4131，dofastted，接管 #4052 / dumplin233）：补齐伴生桌面支持并修复迁移切换与回归测试。
+  - **Codex 共享内核为节点本地出口槽位传入对应节点转发器**（#4107，dofastted，修 #4019）：解决远程节点 local 出口槽位启动批量注册被拒的问题。
+  - **Codex 截断 SSE 流 fail-closed 与无工具 Responses Lite 保留 `parallel_tool_calls=false`**（#4115，dofastted，接管 #4106；#4104，tianbocheng）。
+  - **槽位身份轮换后同步客机 `machine-id`、DB 监听预热基线与 JEV 客户端脚手架剥离**（#4121，dofastted，接管 #3520 / Niutopia；#4116，dofastted，接管 #3773；#4123，dofastted，接管 #2931 / Niutopia）。
+- **面板、设置重构、集成缓存与测试稳定性**：
+  - **按共享配置与 Anthropic / Google / OpenAI 三平台作用域重构设置导航，单列请求体上限**（#4108，dofastted）。
+  - **面板流式合并推送配额更新并失效 VM 列表缓存**（#4124，dofastted，接管 #4046）；**集成只读列表走共享缓存并补齐写后失效缺口**（#4119，dofastted，接管 #3922 / panjinhe）。
+  - **PG 集群端点唯一冲突映射为 409 并收窄路由分档保存字段范围**（#4126，dofastted，提取自 #3382 / DNAlec）。
+  - **测试稳定性加固**：修复 `panel-api-proxy` / `proxy-pool-bind` 缺 store 时挂起（#4112，dofastted，Refs #3828），无 PG 环境下也验证 Responses WebSocket 关闭回复（#4120，tianbocheng）。
+- **验证与未验证项**：`origin/dev` `25d55acda` 集成 push CI（run `49114524392`）与 `pr-rerun`（run `49114743984`）及上述 21 个 PR 均已通过各自验收与门禁；`deploy/payload.json` 与 `v2.0.191` 逐字节一致。**未验证**：发版切版提交尚未在生产机 `ph24`/`claudeify` 实槽上回放；ARM64 镜像与全套发布资产由 `release.yml` 流水线构建并烟测。
+
+## 2.0.191 — 2026-12-13 · Codex 原生 Responses 保留持久思考档位（#4102）、清理旧 Node 测试并精简 Rust 优先 CI（#4103）与 9 项社区/数据面稳定性修复（#3462、#4042、#4050、#4068、#4069、#4070、#4071、#4079、#4080）
+
+本版按 `dev → main` 正式发版，打包 `v2.0.190` 之后至 `origin/dev`（`5c259b95c`）合入的全部 11 个 PR（2 条本人项 + 9 条社区修复）。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json`（沿用 `v2.0.190` 已核验的 `payload-2026.12.12-codex-kernel-0.5.9` 与 `payload-2026.12.13-crag-6.0.23`）及 `docker/`，按常规流程升级即可。
+
+- **协议、网关与计费修复**：
+  - **Codex 原生 Responses 保留持久思考档位**（#4102，dofastted，修 #4055）：在原生 Responses 路径上保持持久化的 reasoning 档位，避免切槽或续接时丢失配置档位。
+  - **对齐 native handoff 的 `compaction` 结束原因**（#4070，tianbocheng）：避免原生交接流在 compaction 结束时映射失配。
+  - **补齐 Gemini Anthropic 流式响应的思考 Token 明细**（#4042，FaneLAU）。
+  - **隐藏缓存 persona 前缀时保留调用方 token 计数**（#4050，akihitohyh）。
+  - **全平台接管时避免 Node 重复领取 Rust 的待写回用量**（#4068，tianbocheng）。
+  - **Responses WebSocket 写完关闭回复再退出会话**（#4069，tianbocheng）。
+- **风控、终端、运维与 CI 工程瘦身**：
+  - **修正中文保密指令误拦与预筛蒸馏分类不一致**（#4071，xidongyuandong）。
+  - **Gemini 终端登录在 WebSocket 存活/背压检查前触发回调**（#4079，DNAlec）：避免连接断开瞬间丢失登录完成回执。
+  - **Windows Docker Desktop 新建 Claude 槽位改用已挂载的 Linux 运行时卷**（#3462，dumplin233）。
+  - **工作树回收脚本改为可恢复隔离锁定并加固远端删除 fail-closed**（#4080，DNAlec）。
+  - **清理过时 Node 单测/E2E 并精简 Rust 优先 CI 流水线**（#4103，dofastted）：移除 334 个已由 Rust 接管或过时的旧 Node 单测与 21 个 Node 推理面 E2E，收口 `test:ci` 核心集并新增 `test:contracts` / `test:db` 分域入口，日常 PR 改用按需 debug 构建（全量 release 保留于 `full=true` 与 `release.yml`），不改业务运行时源码。
+- **验证与未验证项**：`origin/dev` `5c259b95c` 集成 push CI（run `49089394350`）及上述 11 个 PR 均已通过各自验收与门禁；`deploy/payload.json` 与 `v2.0.190` 逐字节一致。**未验证**：未在生产机 `ph24`/`claudeify` 实槽或真实上游流量上做线上部署回放；ARM64 镜像与辅助产物由 `release.yml` 流水线构建并烟测。
+
 ## 2.0.190 — 2026-12-13 · 隔离 count_tokens beta 拒收，避免误封消息会话与污染账号（#4087）
 
 本版按 `dev → main` 正式发版，打包 `v2.0.189` 之后至 `origin/dev`（`8f9ada0b9`）合入的 `count_tokens` 隔离修复 PR（#4087），与 `v2.0.189` 已发布的 #4085（原池并发满本地估算回退）和 #4089（CRAG 6.0.23 钉选）配套完成 #4056 闭环。**升级后需要做的事**：无新增 PostgreSQL 迁移；未改动 `deploy/payload.json` 与配置项，按常规流程升级即可。

@@ -871,7 +871,10 @@ runAtActivation('quota-flusher', () => {
   }
 })
 
-const apiKeyStore = new ApiKeyStore({ dataDir: cfg.paths.data })
+const apiKeyStore = new ApiKeyStore({
+  dataDir: cfg.paths.data,
+  rustOwnsUsageQueue: embeddedControlPlanePolicy.rustOwnsUsageQueue,
+})
 runAtActivation('api-key-usage-flusher', () => {
   apiKeyStore.startUsageFlusher()
 })
@@ -2411,6 +2414,7 @@ const integrationTokenStore = new IntegrationTokenStore()
 const afoBackendModeStore = new AfoBackendModeStore()
 const supplierTagStore = new SupplierTagStore()
 const handlePanel = createPanelHandler({
+  codexRuntimeStore,
   getDb,
   getSchedulerRuntime: () => schedulerRuntime,
   get schedulerRuntime() {
