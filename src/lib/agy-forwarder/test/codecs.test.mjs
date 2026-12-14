@@ -9,6 +9,7 @@ import {
   parseGemini,
   parseOpenAI,
   renderPrompt,
+  stripNativeSystem,
   usageFromAgy,
 } from '../codecs.mjs'
 
@@ -316,4 +317,67 @@ test('compose clamps an impossible thinking-inclusive frame to the split form', 
   assert.equal(usage.thinkingIncludedInOutput, false)
   assert.equal(usage.completion, 16)
   assert.equal(usage.total, 26)
+})
+
+const NATIVE_PROMPT = [
+  '<identity>',
+  'You are Antigravity, a powerful agentic AI assistant designed by the Google Deepmind team.',
+  '</identity>',
+  '<artifacts>',
+  'Write artifacts to <appDataDir>/brain/<conversation-id>.',
+  '</artifacts>',
+  '<conversation_transcript>',
+  '<label>Conversation</label>',
+  '</conversation_transcript>',
+  '<cli_overrides>',
+  'none',
+  '</cli_overrides>',
+  '<user_information>',
+  'The USER\'s OS version is windows.',
+  'Conversation ID: 9730672c-b783-46c3-a3a5-30d6f0f1fe2a',
+  '</user_information>',
+].join('\n')
+
+test('a downstream copy of the agy system prompt is dropped because agy renders its own', () => {
+  const decision = stripNativeSystem(NATIVE_PROMPT)
+  assert.equal(decision.stripped, true)
+  assert.equal(decision.text, '')
+  assert.equal(decision.droppedChars, NATIVE_PROMPT.length)
+
+  const turn = parseGemini(
+    {
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      systemInstruction: { parts: [{ text: NATIVE_PROMPT }] },
+    },
+    { model: 'gemini-test', systemPrompt: 'strip-native' },
+    'gemini-test',
+  )
+  assert.equal(turn.system, '')
+  assert.equal(turn.systemDroppedChars, NATIVE_PROMPT.length)
+  assert.equal(turn.systemDropReason, 'agy-native')
+  assert.equal(renderPrompt(turn, { mode: 'replay', hasSession: false }), 'User: hi')
+})
+
+test('custom system prompts and agy prompts with foreign blocks are kept intact', () => {
+  assert.equal(stripNativeSystem('Always respond in Chinese.').stripped, false)
+
+  const withMemory = `${NATIVE_PROMPT}\n<user_memory>\nAlways respond in Chinese.\n</user_memory>`
+  const kept = stripNativeSystem(withMemory)
+  assert.equal(kept.stripped, false)
+  assert.equal(kept.text, withMemory)
+  assert.match(kept.reason, /foreign-blocks:user_memory/)
+
+  const trailing = `${NATIVE_PROMPT}\nAlways answer briefly.`
+  assert.equal(stripNativeSystem(trailing).stripped, false)
+
+  const keepPolicy = parseGemini(
+    {
+      contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+      systemInstruction: { parts: [{ text: NATIVE_PROMPT }] },
+    },
+    { model: 'gemini-test', systemPrompt: 'keep' },
+    'gemini-test',
+  )
+  assert.equal(keepPolicy.system, NATIVE_PROMPT)
+  assert.equal(keepPolicy.systemDroppedChars, 0)
 })

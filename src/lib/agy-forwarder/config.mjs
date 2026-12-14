@@ -7,6 +7,7 @@ import { asBoolean as bool, fail, isPlainObject } from './util.mjs'
 export const MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/
 export const SESSION_POLICIES = Object.freeze(['inherit', 'rebuild', 'passthrough', 'fixed'])
 export const HISTORY_MODES = Object.freeze(['auto', 'replay', 'delta'])
+export const SYSTEM_PROMPT_POLICIES = Object.freeze(['keep', 'strip-native'])
 export const PROCESS_MODES = Object.freeze(['one-shot', 'resident'])
 export const NATIVE_TOOL_POLICIES = Object.freeze(['deny', 'observe'])
 export const AGY_MODES = Object.freeze(['plan'])
@@ -33,12 +34,13 @@ const DEFAULTS = Object.freeze({
   historyMode: 'auto',
   nativeTools: 'deny',
   generationControls: 'reject',
+  systemPrompt: 'strip-native',
   sessionIdentity: 'prefix',
   sessionTtlMs: 60 * 60_000,
   maxSessions: 24,
   maxSessionsPerKey: 24,
   queueWaitMs: 15_000,
-  disconnectGraceMs: 1_500,
+  disconnectGraceMs: 8_000,
   turnTimeoutMs: 10 * 60_000,
   firstByteTimeoutMs: 120_000,
   idleTimeoutMs: 120_000,
@@ -209,6 +211,8 @@ export function loadConfig(env = process.env, { requireToken = true } = {}) {
   const mode = oneOf(env.AGY_MODE, AGY_MODES, 'AGY_MODE') || DEFAULTS.mode
   const sessionPolicy = oneOf(env.AGY_SESSION_POLICY, SESSION_POLICIES, 'AGY_SESSION_POLICY') || DEFAULTS.sessionPolicy
   const historyMode = oneOf(env.AGY_HISTORY_MODE, HISTORY_MODES, 'AGY_HISTORY_MODE') || DEFAULTS.historyMode
+  const systemPrompt =
+    oneOf(env.AGY_SYSTEM_PROMPT, SYSTEM_PROMPT_POLICIES, 'AGY_SYSTEM_PROMPT') || DEFAULTS.systemPrompt
   const processMode = oneOf(env.AGY_PROCESS_MODE, PROCESS_MODES, 'AGY_PROCESS_MODE') || DEFAULTS.processMode
   if (processMode === 'one-shot' && historyMode === 'delta') {
     throw fail(
@@ -265,6 +269,7 @@ export function loadConfig(env = process.env, { requireToken = true } = {}) {
     historyMode,
     nativeTools,
     generationControls,
+    systemPrompt,
     sessionIdentity,
     sessionTtlMs: configInt(env, 'AGY_SESSION_TTL_MS', DEFAULTS.sessionTtlMs, { min: 60_000, max: 86_400_000 }),
     maxSessions: configInt(env, 'AGY_MAX_SESSIONS', DEFAULTS.maxSessions, { min: 1, max: 32 }),

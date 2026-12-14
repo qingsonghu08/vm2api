@@ -354,6 +354,12 @@ function parseTurn({ body, config, model, protocol, logger }) {
   }
   if (config.generationControls === 'reject') assertNoUnbridgedGeneration(turn)
   for (const warning of turn.toolWarnings || []) logger?.('agy tool policy', warning)
+  if (Number(turn.systemDroppedChars) > 0) {
+    logger?.(
+      'agy system policy',
+      `dropped ${turn.systemDroppedChars} chars of the downstream native system prompt; agy renders its own copy`,
+    )
+  }
   return turn
 }
 

@@ -544,7 +544,23 @@ export class Session {
    */
   async cancelAfterDisconnect() {
     const grace = Math.max(0, Number(this.config.disconnectGraceMs) || 0)
-    if (grace > 0) await sleep(grace)
+    if (grace > 0) {
+      // Wait for the turn to settle instead of sleeping blind: the terminal
+      // frame usually lands a few seconds after the last delta, and a settled
+      // turn means the conversation is still worth keeping.
+      const inflight = this.inflight
+      if (inflight) {
+        let timer = null
+        const timeout = new Promise((resolve) => {
+          timer = setTimeout(resolve, grace)
+          timer.unref?.()
+        })
+        await Promise.race([inflight.then(() => {}, () => {}), timeout])
+        if (timer) clearTimeout(timer)
+      } else {
+        await sleep(grace)
+      }
+    }
     if (this.closed || this.dead) return false
     if (this.state !== 'running' && this.state !== 'awaiting_tools') return false
     // A tool batch that never got its results can never resume; retire it.

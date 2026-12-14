@@ -367,11 +367,18 @@ export function parseGemini(body, config, modelFromPath) {
   if (!isPlainObject(generation)) throw bad('generationConfig must be an object')
   const effort = parseThinkingEffort(generation.thinkingConfig ?? generation.thinking_config)
   const parsedTools = parseGeminiTools(body.tools)
+  const systemText = system.join('\n\n').trim()
+  const systemDecision =
+    config?.systemPrompt === 'keep'
+      ? { stripped: false, text: systemText, droppedChars: 0 }
+      : stripNativeSystem(systemText)
   return {
     protocol: 'gemini',
     model,
     stream: false,
-    system: system.join('\n\n').trim(),
+    system: systemDecision.text,
+    systemDroppedChars: systemDecision.droppedChars,
+    systemDropReason: systemDecision.reason,
     messages,
     tools: parsedTools.tools,
     toolWarnings: parsedTools.warnings,
@@ -384,6 +391,72 @@ export function parseGemini(body, config, modelFromPath) {
     streamIncludeUsage: false,
     unsupportedControls: geminiUnsupportedControls(body),
   }
+}
+
+/**
+ * A standard agy client inlines its own copy of the agy system prompt (identity,
+ * artifacts, skills, cli overrides, user_information) into `systemInstruction`.
+ * The agy child we drive already renders that exact prompt natively, so sending
+ * both doubles the prefix on every turn and costs tokens without adding
+ * instructions. Drop the copy only when every top-level block is a known
+ * agy-native block; anything custom (user memory, extra rules) keeps the whole
+ * prompt untouched.
+ */
+export const NATIVE_SYSTEM_TAGS = Object.freeze([
+  'identity',
+  'artifacts',
+  'conversation_transcript',
+  'guidelines',
+  'communication_style',
+  'slash_commands',
+  'messaging',
+  'subagents',
+  'skills',
+  'cli_overrides',
+  'user_information',
+])
+
+const NATIVE_SYSTEM_TAG_SET = new Set(NATIVE_SYSTEM_TAGS)
+const BLOCK_OPEN_RE = /^<([a-zA-Z][\w-]*)>\s*$/
+const BLOCK_CLOSE_RE = /^<\/([a-zA-Z][\w-]*)>\s*$/
+
+export function stripNativeSystem(system) {
+  const text = typeof system === 'string' ? system.trim() : ''
+  if (!text) return { stripped: false, text, droppedChars: 0, reason: 'empty' }
+  if (!text.startsWith('<identity>')) return { stripped: false, text, droppedChars: 0, reason: 'not-agy-native' }
+  if (!/You are Antigravity/.test(text.slice(0, 512))) {
+    return { stripped: false, text, droppedChars: 0, reason: 'not-agy-native' }
+  }
+  const lines = text.split('\n')
+  const blocks = []
+  let index = 0
+  while (index < lines.length) {
+    const line = lines[index]
+    const open = line.match(BLOCK_OPEN_RE)
+    if (open) {
+      const name = open[1]
+      let depth = 1
+      index += 1
+      while (index < lines.length && depth > 0) {
+        const inner = lines[index]
+        if (BLOCK_OPEN_RE.test(inner) && BLOCK_OPEN_RE.exec(inner)[1] === name) depth += 1
+        const close = inner.match(BLOCK_CLOSE_RE)
+        if (close && close[1] === name) depth -= 1
+        index += 1
+      }
+      if (depth !== 0) return { stripped: false, text, droppedChars: 0, reason: 'unbalanced' }
+      blocks.push(name)
+      continue
+    }
+    if (line.trim()) return { stripped: false, text, droppedChars: 0, reason: 'extra-text' }
+    index += 1
+  }
+  if (blocks.length === 0) return { stripped: false, text, droppedChars: 0, reason: 'not-agy-native' }
+  const foreign = blocks.filter((name) => !NATIVE_SYSTEM_TAG_SET.has(name))
+  if (foreign.length > 0) {
+    return { stripped: false, text, droppedChars: 0, reason: `foreign-blocks:${foreign.join(',')}` }
+  }
+  return { stripped: true, text: '', droppedChars: text.length, reason: 'agy-native' }
 }
 
 function parseGeminiTools(tools) {
