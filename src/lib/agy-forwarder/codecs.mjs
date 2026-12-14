@@ -313,9 +313,11 @@ export function parseGemini(body, config, modelFromPath) {
     const texts = []
     const toolCalls = []
     const toolResults = []
+    let textAfterResponse = false
     for (const part of parts) {
       if (!isPlainObject(part)) throw bad('each part must be an object')
       if (typeof part.text === 'string') {
+        if (toolResults.length > 0) textAfterResponse = true
         texts.push(part.text)
         continue
       }
@@ -332,6 +334,12 @@ export function parseGemini(body, config, modelFromPath) {
         continue
       }
       if (isPlainObject(part.functionResponse)) {
+        // Text that precedes a tool result in the same content has no safe
+        // ordering once the parts are flattened into messages; reject it
+        // instead of silently dropping the user's words.
+        if (texts.length > 0 && !textAfterResponse) {
+          throw bad('text before a functionResponse is not supported in one content', 'unsupported_part')
+        }
         const response = part.functionResponse
         const name = normalizeToolName(response.name)
         let id = typeof response.id === 'string' && response.id ? response.id : ''
@@ -355,6 +363,12 @@ export function parseGemini(body, config, modelFromPath) {
     }
     if (toolResults.length) {
       for (const result of toolResults) messages.push({ role: 'tool', ...result })
+      // A client may append the next user prompt to the same content that
+      // carries a functionResponse (for example "continue, allow all"). The
+      // text is ordered after the tool result, so keep it as a user message
+      // instead of dropping it with the tool branch.
+      const trailingText = texts.join('')
+      if (trailingText.trim()) messages.push({ role: 'user', text: trailingText })
       continue
     }
     if (role !== 'user' && role !== 'assistant') throw bad(`unsupported role: ${String(role)}`, 'unsupported_role')
@@ -652,6 +666,41 @@ function attachToolPolicy(turn, text, toolGuide = false) {
   }
   const guide = toolGuide ? renderToolGuide(turn.tools) : ''
   return guide ? `${out}\n\n${guide}` : out
+}
+
+/**
+ * Splits a request tail into parked tool results plus any user text that a
+ * client appended in the same request. A standard agy client can send
+ * `functionResponse` and a fresh user prompt together, which used to leave the
+ * tool results invisible to `trailingToolResults()` and produced a
+ * `tool_results_required` loop.
+ */
+export function extractToolContinuation(turn) {
+  const messages = Array.isArray(turn?.messages) ? turn.messages : []
+  let index = messages.length - 1
+  const followingUserMessages = []
+  while (index >= 0 && messages[index].role === 'user') {
+    const text = String(messages[index].text ?? '').trim()
+    if (text) followingUserMessages.unshift(text)
+    index -= 1
+  }
+  const toolResults = []
+  while (index >= 0 && messages[index].role === 'tool') {
+    const message = messages[index]
+    toolResults.unshift({
+      id: String(message.toolCallId || message.id || ''),
+      ...(typeof message.name === 'string' && message.name ? { name: message.name } : {}),
+      content: String(message.text ?? ''),
+      isError: message.isError === true,
+    })
+    index -= 1
+  }
+  if (toolResults.length === 0) return { toolResults: [], followingUserMessages: [], kind: 'none' }
+  return {
+    toolResults,
+    followingUserMessages,
+    kind: followingUserMessages.length > 0 ? 'tools_with_user' : 'tools',
+  }
 }
 
 /** Tool messages that form the tail of a request are continuations of a parked MCP call. */

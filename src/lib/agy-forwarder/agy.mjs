@@ -912,7 +912,9 @@ export class AgyProcess {
   async kill() {
     const child = this.child
     this.dead = true
-    if (!child || child.exitCode != null) return
+    // A child killed by a signal reports exitCode=null and signalCode set;
+    // waiting for another 'exit' event would then hang until the fallback timer.
+    if (!child || child.exitCode != null || child.signalCode != null) return
     try {
       if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGTERM')
       else child.kill('SIGTERM')

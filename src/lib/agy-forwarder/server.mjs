@@ -14,7 +14,7 @@ import {
   parseOpenAI,
   renderPrompt,
   sseEvent,
-  trailingToolResults,
+  extractToolContinuation,
   normalizeEffortLevel,
   toolSignature,
 } from './codecs.mjs'
@@ -485,7 +485,9 @@ export function createAgyForwarder({
   }) {
     const branchSensitive = sessionKey.source === 'stateless'
     const turns = userTurnChain(body, { includeAssistant: branchSensitive })
-    const toolResults = trailingToolResults(turn)
+    const continuation = extractToolContinuation(turn)
+    const toolResults = continuation.toolResults
+    const followingUserMessages = continuation.followingUserMessages
     const acquireStartedAt = Date.now()
     const session = await pool.acquire({
       key: sessionKey.key,
@@ -547,7 +549,11 @@ export function createAgyForwarder({
       const previousUserTurnCount = session.userTurnCount
       try {
         result = await session.run(
-          { tools, toolResults: isContinuation ? toolResults : [] },
+          {
+            tools,
+            toolResults: isContinuation ? toolResults : [],
+            followingUserMessages: isContinuation ? followingUserMessages : [],
+          },
           {
             signal,
             prompt,
@@ -687,7 +693,10 @@ export function createAgyForwarder({
       tokenId: auth.tokenId,
     })
 
-    if (stream) {
+    let streamStarted = false
+    const startStream = () => {
+      if (!stream || streamStarted || res.writableEnded || res.destroyed) return
+      streamStarted = true
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
@@ -706,6 +715,13 @@ export function createAgyForwarder({
         }),
       )
     }
+    if (stream) {
+      // Keep the session header on early errors too, but do not commit a 200
+      // before the turn actually produced something the client can consume.
+      for (const [name, value] of Object.entries(publicSessionHeaders(sessionKey.sessionId, requestId))) {
+        res.setHeader(name, value)
+      }
+    }
 
     const outcome = await runTurn({
       turn,
@@ -719,6 +735,8 @@ export function createAgyForwarder({
       timing,
       onDelta: (delta) => {
         if (!stream) return
+        startStream()
+        if (res.writableEnded || res.destroyed) return
         res.write(
           sseEvent({
             id: requestId,
@@ -735,6 +753,7 @@ export function createAgyForwarder({
 
     if (outcome.type === 'tool_calls') {
       if (stream) {
+        startStream()
         for (const call of openAIToolCalls(outcome.calls)) {
           res.write(
             sseEvent({
@@ -784,6 +803,8 @@ export function createAgyForwarder({
     }
 
     if (stream) {
+      startStream()
+      if (res.writableEnded || res.destroyed) return
       res.write(
         sseEvent({
           id: requestId,
@@ -857,7 +878,10 @@ export function createAgyForwarder({
     const geminiJsonState = { opened: false }
     res.agyGeminiJsonState = geminiJsonState
 
-    if (stream) {
+    let streamStarted = false
+    const startStream = () => {
+      if (!stream || streamStarted || res.writableEnded || res.destroyed) return
+      streamStarted = true
       res.writeHead(200, {
         'content-type': geminiSse ? 'text/event-stream; charset=utf-8' : 'application/json; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
@@ -867,8 +891,17 @@ export function createAgyForwarder({
       })
       res.flushHeaders?.()
     }
+    if (stream) {
+      // Keep the session header on early errors too, but do not commit a 200
+      // before the turn actually produced something the client can consume.
+      for (const [name, value] of Object.entries(publicSessionHeaders(sessionKey.sessionId, requestId))) {
+        res.setHeader(name, value)
+      }
+    }
     const emit = (chunk) => {
       if (!stream) return
+      startStream()
+      if (res.writableEnded || res.destroyed) return
       if (geminiSse) res.write(sseEvent(chunk))
       else {
         res.write(geminiJsonState.opened ? ',\r\n' : '[')
@@ -1030,9 +1063,17 @@ export function createAgyForwarder({
       if (server.listening) {
         const closed = new Promise((resolve) => server.close(() => resolve()))
         server.closeIdleConnections?.()
-        const force = setTimeout(() => server.closeAllConnections?.(), 5_000)
-        force.unref?.()
-        await closed
+        // A peer that disconnected before the first byte leaves a half-closed
+        // connection behind, and server.close() waits for it forever. Bound the
+        // drain, then force the remaining sockets shut.
+        let force = null
+        const drained = new Promise((resolve) => {
+          force = setTimeout(() => {
+            server.closeAllConnections?.()
+            resolve()
+          }, 1_000)
+        })
+        await Promise.race([closed, drained])
         clearTimeout(force)
       }
       await pool.close()

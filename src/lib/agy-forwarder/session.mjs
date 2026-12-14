@@ -49,6 +49,26 @@ function abortable(promise, signal) {
   })
 }
 
+const FOLLOW_UP_USER_TEXT_MAX_BYTES = 32 * 1024
+
+/**
+ * Collapses user messages that a client appended after a parked tool result.
+ * The size cap keeps a runaway retry loop from growing a single MCP result
+ * beyond what agy will consume; an oversized prompt is rejected, never cut.
+ */
+function followUpUserText(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) return ''
+  const text = messages
+    .map((message) => String(message ?? '').trim())
+    .filter(Boolean)
+    .join('\n\n')
+  if (!text) return ''
+  if (Buffer.byteLength(text, 'utf8') > FOLLOW_UP_USER_TEXT_MAX_BYTES) {
+    throw fail('tool_follow_up_too_large', 'the user message after a tool result is too large', { status: 400 })
+  }
+  return text
+}
+
 function inspectToolPayload(payload) {
   const servers = []
   const names = []
@@ -251,7 +271,7 @@ export class Session {
       this.beginSegment()
       try {
         throwIfAborted(signal)
-        this.submitResults(turn.toolResults)
+        this.submitResults(turn.toolResults, { followingUserMessages: turn.followingUserMessages })
         this.segment += 1
         this.turnInputAccepted = true
       } catch (error) {
@@ -484,7 +504,7 @@ export class Session {
     return candidates.some((candidate) => candidate === root || candidate.startsWith(`${root}${path.sep}`))
   }
 
-  submitResults(results) {
+  submitResults(results, { followingUserMessages = [] } = {}) {
     if (this.state !== 'awaiting_tools') {
       throw fail('no_pending_tool_call', 'this session is not waiting for tool results', { status: 409 })
     }
@@ -536,10 +556,24 @@ export class Session {
       })
     }
 
+    const followUp = followUpUserText(followingUserMessages)
+    const carrierId = this.lastBatchIds[this.lastBatchIds.length - 1]
+
     for (const result of normalized) {
       const entry = this.calls.get(result.id)
       this.calls.delete(result.id)
-      entry.resolve({ content: [{ type: 'text', text: result.content }], isError: result.isError === true })
+      const content = [{ type: 'text', text: result.content }]
+      if (followUp && result.id === carrierId) {
+        // The user kept typing while the tool was running. agy is parked inside
+        // the MCP call, so the only channel that reaches the live turn is the
+        // tool result itself; append the prompt as a second text block exactly
+        // once, on the last call of the batch.
+        content.push({
+          type: 'text',
+          text: `Additional user message received after this tool result:\n${followUp}`,
+        })
+      }
+      entry.resolve({ content, isError: result.isError === true })
     }
     this.lastBatchIds = []
     this.state = 'running'
@@ -582,6 +616,8 @@ export class Session {
    */
   async cancelAfterDisconnect() {
     const grace = Math.max(0, Number(this.config.disconnectGraceMs) || 0)
+    let settled = false
+    const hadInflight = Boolean(this.inflight)
     if (grace > 0) {
       // Wait for the turn to settle instead of sleeping blind: the terminal
       // frame usually lands a few seconds after the last delta, and a settled
@@ -595,8 +631,12 @@ export class Session {
         })
         await Promise.race([
           inflight.then(
-            () => {},
-            () => {},
+            () => {
+              settled = true
+            },
+            () => {
+              settled = false
+            },
           ),
           timeout,
         ])
@@ -606,6 +646,13 @@ export class Session {
       }
     }
     if (this.closed || this.dead) return false
+    // A turn that was still running when the client went away has now failed
+    // on its own (idle/first-byte timeout) and dropped back to idle. That
+    // transcript never produced a downstream result, so it must not stay warm.
+    if (hadInflight && !settled) {
+      await this.cancel('client disconnected')
+      return true
+    }
     if (this.state !== 'running' && this.state !== 'awaiting_tools') return false
     // A tool batch that never got its results can never resume; retire it.
     await this.cancel('client disconnected')

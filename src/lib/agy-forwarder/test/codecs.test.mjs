@@ -4,6 +4,7 @@ import test from 'node:test'
 import {
   composeAgyUsage,
   consumeAgyUsage,
+  extractToolContinuation,
   geminiUsage,
   openAIUsage,
   parseGemini,
@@ -436,4 +437,85 @@ test('the tool signature is stable per schema and changes with the tool set', ()
   assert.equal(toolSignature(parse(GUIDE_TOOLS)), toolSignature(parse(structuredClone(GUIDE_TOOLS))))
   assert.notEqual(toolSignature(parse(GUIDE_TOOLS)), toolSignature(parse(renamed)))
   assert.notEqual(toolSignature(parse(GUIDE_TOOLS)), toolSignature(parse(reschemaed)))
+})
+
+test('a user prompt appended after tool results stays a parked continuation', () => {
+  const turn = parseGemini(
+    {
+      contents: [
+        { role: 'user', parts: [{ text: 'run it' }] },
+        { role: 'model', parts: [{ functionCall: { id: '9', name: 'run', args: {} } }] },
+        { role: 'user', parts: [{ functionResponse: { id: '9', name: 'run', response: { ok: true } } }] },
+        { role: 'user', parts: [{ text: 'continue, allow all' }] },
+      ],
+    },
+    config,
+  )
+  const continuation = extractToolContinuation(turn)
+  assert.equal(continuation.kind, 'tools_with_user')
+  assert.deepEqual(
+    continuation.toolResults.map((result) => result.id),
+    ['9'],
+  )
+  assert.deepEqual(continuation.followingUserMessages, ['continue, allow all'])
+})
+
+test('pure tool results keep the existing continuation shape', () => {
+  const turn = parseGemini(
+    {
+      contents: [
+        { role: 'user', parts: [{ text: 'run it' }] },
+        { role: 'model', parts: [{ functionCall: { id: '9', name: 'run', args: {} } }] },
+        { role: 'user', parts: [{ functionResponse: { id: '9', name: 'run', response: { ok: true } } }] },
+      ],
+    },
+    config,
+  )
+  const continuation = extractToolContinuation(turn)
+  assert.equal(continuation.kind, 'tools')
+  assert.deepEqual(continuation.followingUserMessages, [])
+})
+
+test('a tool result and trailing text inside one content keep the text', () => {
+  const turn = parseGemini(
+    {
+      contents: [
+        { role: 'user', parts: [{ text: 'run it' }] },
+        { role: 'model', parts: [{ functionCall: { id: '9', name: 'run', args: {} } }] },
+        {
+          role: 'model',
+          parts: [
+            { functionResponse: { id: '9', name: 'run', response: { ok: true } } },
+            { text: 'continue, allow all' },
+          ],
+        },
+      ],
+    },
+    config,
+  )
+  const continuation = extractToolContinuation(turn)
+  assert.equal(continuation.kind, 'tools_with_user')
+  assert.deepEqual(continuation.followingUserMessages, ['continue, allow all'])
+})
+
+test('text placed before a tool result in one content is rejected instead of dropped', () => {
+  assert.throws(
+    () =>
+      parseGemini(
+        {
+          contents: [
+            { role: 'user', parts: [{ text: 'run it' }] },
+            {
+              role: 'user',
+              parts: [
+                { text: 'continue, allow all' },
+                { functionResponse: { id: '9', name: 'run', response: { ok: true } } },
+              ],
+            },
+          ],
+        },
+        config,
+      ),
+    (error) => error.code === 'unsupported_part',
+  )
 })

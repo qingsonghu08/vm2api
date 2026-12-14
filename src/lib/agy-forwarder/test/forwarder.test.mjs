@@ -1299,6 +1299,136 @@ test('Gemini functionCall and functionResponse round-trip through the same resid
   assert.match(completedJson.candidates[0].content.parts[0].text, /gemini-result/)
 })
 
+test('a user prompt after a parked tool result resumes the same agy turn', async (t) => {
+  const { base } = await createHarness(t)
+  const declaration = {
+    name: 'lookup',
+    parameters: { type: 'OBJECT', properties: { value: { type: 'STRING' } } },
+  }
+  const tools = [{ functionDeclarations: [declaration] }]
+  const firstBody = { contents: [{ role: 'user', parts: [{ text: 'tool mode=tool' }] }], tools }
+  const sessionHeaders = { 'x-goog-api-key': TOKEN, 'x-vm2api-session-id': 'gemini-mixed-continuation' }
+  const first = await postJson(base, '/v1beta/models/gemini-test:generateContent', firstBody, {
+    ...sessionHeaders,
+  })
+  assert.equal(first.status, 200)
+  const firstJson = await first.json()
+  const call = firstJson.candidates[0].content.parts.find((part) => part.functionCall)?.functionCall
+  const firstPid = pidOf(firstJson.candidates[0].content.parts.map((part) => part.text || '').join(''))
+  assert.ok(call?.id)
+  assert.ok(firstPid)
+
+  const completed = await postJson(
+    base,
+    '/v1beta/models/gemini-test:generateContent',
+    {
+      contents: [
+        firstBody.contents[0],
+        { role: 'model', parts: [{ functionCall: call }] },
+        {
+          role: 'user',
+          parts: [{ functionResponse: { id: call.id, name: call.name, response: { result: 'gemini-result' } } }],
+        },
+        { role: 'user', parts: [{ text: 'continue, allow all' }] },
+      ],
+      tools,
+    },
+    sessionHeaders,
+  )
+  assert.equal(completed.status, 200)
+  const text = (await completed.json()).candidates[0].content.parts.map((part) => part.text || '').join('')
+  assert.match(text, /Additional user message received after this tool result:/)
+  assert.match(text, /continue, allow all/)
+  assert.equal(pidOf(text), firstPid)
+})
+
+test('a Gemini stream without the pending tool result returns HTTP 409 and keeps the parked turn', async (t) => {
+  const { base } = await createHarness(t)
+  const declaration = {
+    name: 'lookup',
+    parameters: { type: 'OBJECT', properties: { value: { type: 'STRING' } } },
+  }
+  const tools = [{ functionDeclarations: [declaration] }]
+  const firstBody = { contents: [{ role: 'user', parts: [{ text: 'tool mode=tool' }] }], tools }
+  const parkedHeaders = { 'x-goog-api-key': TOKEN, 'x-vm2api-session-id': 'gemini-parked-409' }
+  const first = await postJson(base, '/v1beta/models/gemini-test:generateContent', firstBody, {
+    ...parkedHeaders,
+  })
+  assert.equal(first.status, 200)
+  const sessionId = first.headers.get('x-vm2api-session-id')
+  const call = (await first.json()).candidates[0].content.parts.find((part) => part.functionCall)?.functionCall
+  assert.ok(call?.id)
+
+  // A new user turn without the pending functionResponse: the agy turn is
+  // parked, so this must fail with a real HTTP status instead of an empty 200.
+  const missing = await postJson(
+    base,
+    '/v1beta/models/gemini-test:streamGenerateContent',
+    {
+      contents: [
+        firstBody.contents[0],
+        { role: 'model', parts: [{ functionCall: call }] },
+        { role: 'user', parts: [{ text: 'give up on the tool' }] },
+      ],
+      tools,
+    },
+    parkedHeaders,
+  )
+  assert.equal(missing.status, 409)
+  assert.match(missing.headers.get('content-type') || '', /application\/json/)
+  const error = await missing.json()
+  assert.equal(error.error.details.reason, 'tool_results_required')
+
+  const completed = await postJson(
+    base,
+    '/v1beta/models/gemini-test:generateContent',
+    {
+      contents: [
+        firstBody.contents[0],
+        { role: 'model', parts: [{ functionCall: call }] },
+        {
+          role: 'user',
+          parts: [{ functionResponse: { id: call.id, name: call.name, response: { result: 'after-409' } } }],
+        },
+      ],
+      tools,
+    },
+    { 'x-goog-api-key': TOKEN, 'x-vm2api-session-id': sessionId },
+  )
+  assert.equal(completed.status, 200)
+  assert.match(
+    (await completed.json()).candidates[0].content.parts.map((part) => part.text || '').join(''),
+    /after-409/,
+  )
+})
+
+test('an OpenAI stream without the pending tool result returns HTTP 409', async (t) => {
+  const { base } = await createHarness(t)
+  const body = {
+    model: 'gemini-test',
+    stream: true,
+    messages: [{ role: 'user', content: 'tool mode=tool' }],
+    tools: [tool('lookup')],
+  }
+  const headers = { 'x-vm2api-session-id': 'openai-parked-409' }
+  const first = await postJson(base, '/v1/chat/completions', body, headers)
+  assert.equal(first.status, 200)
+  await first.text()
+
+  const missing = await postJson(
+    base,
+    '/v1/chat/completions',
+    {
+      ...body,
+      messages: [...body.messages, { role: 'user', content: 'give up on the tool' }],
+    },
+    headers,
+  )
+  assert.equal(missing.status, 409)
+  assert.match(missing.headers.get('content-type') || '', /application\/json/)
+  assert.equal((await missing.json()).error.code, 'tool_results_required')
+})
+
 test('Gemini can answer a pending function call by name without echoing its id', async (t) => {
   const { base } = await createHarness(t)
   const declaration = {
@@ -1466,39 +1596,39 @@ test('client disconnect while queued does not lease or submit another turn', asy
 })
 
 test('a destroyed response still cancels the active agy turn', async (t) => {
-  const { base, forwarder } = await createHarness(t)
-  const url = new URL(base)
-  let client
-  const response = new Promise((resolve, reject) => {
-    client = http.request(
-      {
-        hostname: url.hostname,
-        port: url.port,
-        path: '/v1/chat/completions',
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${TOKEN}`,
-          'content-type': 'application/json',
-          'x-vm2api-session-id': 'destroyed-response',
-        },
-      },
-      (res) => {
-        res.once('data', () => resolve(res))
-        res.once('error', reject)
-      },
-    )
-    client.once('error', reject)
-    client.end(
-      JSON.stringify({ model: 'gemini-test', stream: true, messages: [{ role: 'user', content: 'mode=hang' }] }),
-    )
+  // The turn fails on its own idle timeout while the disconnect grace is still
+  // waiting; that failed transcript must be retired, not kept warm.
+  const { base, forwarder } = await createHarness(t, {
+    AGY_IDLE_TIMEOUT_MS: '1000',
+    AGY_FIRST_BYTE_TIMEOUT_MS: '1000',
+    AGY_DISCONNECT_GRACE_MS: '3000',
   })
-  const res = await response
+  const url = new URL(base)
+  const client = http.request(
+    {
+      hostname: url.hostname,
+      port: url.port,
+      path: '/v1/chat/completions',
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${TOKEN}`,
+        'content-type': 'application/json',
+        connection: 'close',
+        'x-vm2api-session-id': 'destroyed-response',
+      },
+    },
+    () => {},
+  )
+  client.once('error', () => {})
+  client.end(JSON.stringify({ model: 'gemini-test', stream: true, messages: [{ role: 'user', content: 'mode=hang' }] }))
   const session = await waitFor(() => [...forwarder.pool.sessions.values()][0], 2_000)
-  // The request body was fully consumed by now, so req 'aborted' is not
-  // guaranteed. The server must use the response close/destroyed path.
-  res.destroy()
+  // Success headers are now deferred until the first output, so this test
+  // cannot wait for a response chunk: wait for the agy turn itself, then drop
+  // the socket. The request body was fully consumed by now, so req 'aborted'
+  // is not guaranteed; the server must use the response close/destroyed path.
+  await waitFor(() => session.state === 'running' && Boolean(session.inflight), 2_000)
   client.destroy()
-  await waitFor(() => session.dead && session.closed, 3_000)
+  await waitFor(() => session.dead && session.closed, 6_000)
 })
 
 test('key model permission and empty or failed catalogs fail closed independently', async (t) => {

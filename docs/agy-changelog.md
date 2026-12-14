@@ -10,6 +10,56 @@
 - “测试通过”只代表当次自动化覆盖，不能替代账号级真实上游验证。
 - 涉及默认值、环境变量或密钥路由的变更，要同时更新 `docs/agy-forwarder.md`。
 
+## 2026-12-15 - 官方 2.0.205 同步与停驻工具轮续接修复
+
+### 官方更新合并
+
+- 将官方 `origin/main`（`2.0.205`）合并到 `vm-dev`，`VERSION` 跟随官方保持
+  `2.0.205`。本次官方更新涉及 CRAG 版本固定、Gemini 图片生成空结果保护、
+  网关出站请求对齐等；未改动 AGY 转发会话层。
+- 合并无冲突；本地构建仍用 `vm2api-local:v2.0.205` 这类标签区分，不修改应用版本。
+
+### 停驻工具轮续接
+
+- 修复下游在 AGY 工具调用停驻（parked）期间，把 `functionResponse` 和新用户文本
+  放进同一请求时的 102 次重试风暴：旧逻辑只识别末尾连续 tool 消息，末尾是 user
+  时直接返回 `tool_results_required`，而流式响应头已经提前提交，错误只能写进
+  200 流，客户端视为空输出并反复重试。
+- 新增 `extractToolContinuation()`：从请求尾部收集连续 user 文本，再收集紧邻的
+  连续 tool 结果，不跨 assistant 边界。工具结果照常提交；同一批次的最后一个
+  结果会附加一个 MCP text block 回传用户文本（`Additional user message received
+  after this tool result:`），只附加一次，上限 32 KiB，超出返回
+  `tool_follow_up_too_large`（400）。
+- Gemini 同一 `content` 内 `functionResponse` 之后的 text 不再被静默丢弃；text
+  出现在 `functionResponse` 之前则返回 `unsupported_part`，避免消息顺序被压平后
+  语义错位。
+- 语义降级说明：用户文本通过工具结果通道送达，不是一次独立的用户轮次；AGY 侧
+  的会话历史不会新增 user turn。
+
+### 流式响应与断连回收
+
+- OpenAI 与 Gemini 流式路径改为惰性提交成功响应头：首个文本增量、工具调用或最终
+  结果出现时才 `writeHead(200)`。此前 `runTurn` 之前就写 200，导致
+  `tool_results_required`、会话冲突、模型不可用等错误以裸 JSON 混在 200 流里。
+  现在这些错误返回真实 HTTP 状态和 `application/json`。
+- 断连回收区分“turn 已结算”和“turn 仍在运行”：客户端断开时若有在途 turn，且
+  grace 窗口结束时它仍未结算（例如随后被 idle/first-byte 超时打断），则取消并
+  回收该会话，不再当作暖会话保留。
+- 关闭网关时 `server.close()` 不再被首字节前断开的半关闭连接无限拖住：先等待
+  1 秒排空，再强制关闭剩余连接。
+- 修复 `agy.kill()` 对信号终止子进程的判断：被信号结束的进程 `exitCode` 为
+  `null`、`signalCode` 有值，旧判断会继续等待一个永远不会再来的 `exit` 事件。
+
+### 验证范围
+
+- `npm run test:agy-forwarder`：126 个测试，119 通过，7 个真实账号/真实上游测试
+  跳过，0 失败。
+- 新增覆盖：停驻工具结果 + 新用户文本同请求、Gemini 与 OpenAI 缺工具结果时返回
+  409 并保留停驻 turn、同一 content 内 `functionResponse` 与 text 共存、断连回收。
+- `biome check src/lib/agy-forwarder`：28 个文件通过。
+- 本轮未执行真实账号的上游推理；缓存命中、额度和 Google 上游行为的结论仍属于
+  待验证项。
+
 ## 2026-12-14 - 官方 dev 同步与 AGY 工具轮修复
 
 ### 官方更新合并
