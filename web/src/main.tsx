@@ -47,6 +47,9 @@ const queryClient = new QueryClient({
   queryCache: new QueryCache({
     onError: (error) => {
       if (error instanceof ApiError && error.status === 401) return
+      // Legacy CRAG is off by default; the wrap page still polls its host
+      // status, so treat `crag_disabled` as an expected state, not an error.
+      if (error instanceof ApiError && error.code === 'crag_disabled') return
       handleServerError(error)
     },
   }),
