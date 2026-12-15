@@ -10,6 +10,46 @@
 - “测试通过”只代表当次自动化覆盖，不能替代账号级真实上游验证。
 - 涉及默认值、环境变量或密钥路由的变更，要同时更新 `docs/agy-forwarder.md`。
 
+## 2026-12-15 - 官方 2.0.208 同步、AGY 1.5.31 与迁移编号修复
+
+### 官方更新合并
+
+- 将官方 `origin/dev`（`v2.0.208`，含 #4286）合并到 `vm-dev`，生成
+  `v2.0.208.1` 热修镜像。官方新增 Rust `kin-gateway` 默认入口、Rust 控制面与
+  Gemini/Codex 协议修复。
+- 由于本地 `gemini_channel=agy` 路由仍由 Node 实现，Rust `kin-gateway` 尚未识别
+  该通道；生产 compose 显式设置 `KIN_LEGACY_NODE=1`，继续使用 Node 控制面，
+  避免 AGY 请求被 Rust 数据面分流到 CRAG。
+
+### AGY CLI 1.5.31
+
+- 生产 `AGY_HOME` 从 `1.5.30` 升级到官方稳定版 `1.5.31`。该版本修复长会话本地
+  SQLite 会话库的无变化写入和索引重复更新，降低磁盘写放大。
+- `1.5.31` 新增 `modelProvider=gemini` 与 `GEMINI_API_KEY` 一致性校验；生产
+  `AGY_HOME` 不写该字段，继续使用 Google OAuth。若本地 `settings.json` 显式写了
+  `modelProvider: gemini`，升级后会启动失败。
+- 已验证 `1.5.31` 能读取生产登录态；离线代理测试在 1.5.30/1.5.31 都会先访问
+  `oauth2.googleapis.com` 刷新 token，这是测试代理预期差异。未发起真实上游推理。
+
+### 数据库迁移编号
+
+- 修复合并后 `037_gemini_agy_channel.sql` 与官方
+  `037_client_policy_and_device_cooldowns.sql` 前缀冲突导致服务无法启动的问题。
+- 本地 AGY 迁移改为 `900_gemini_agy_channel.sql`，避开官方后续连续编号。
+  迁移器启动时会把旧的 `037_gemini_agy_channel.sql` 记录自动改记为 `900`，
+  然后正常应用官方 `037/038`；在临时 PostgreSQL 库中验证通过。
+- 生产库确认 `037/038/900` 均已记录，`api_keys.gemini_channel` 与
+  `policy_device_cooldowns` 均存在。
+
+### 验证记录
+
+- `npm run test:agy-forwarder`：126 个测试，119 通过，7 个真实上游测试跳过，0 失败。
+- 临时 PG 库迁移回放：旧 AGY 037 自动改号、官方 037/038 应用、重复执行幂等。
+- 生产容器：`vm2api-local:v2.0.208.1`，agy `1.5.31`，AGY 账号探测
+  `signed_in=true`，`/` 与 `/cc` 返回 200。
+- 官方 `test/unit/data-ownership.test.mjs` 仍把双写表数量写死为 13，而官方契约
+  实际为 57；这是 `origin/dev` 自带陈旧断言，本次未改动。
+
 ## 2026-12-15 - 官方 2.0.205 同步与停驻工具轮续接修复
 
 ### 官方更新合并

@@ -98,6 +98,9 @@ AGY_MAX_SESSIONS_PER_KEY=24
   和已安装版本。
 - 容器内不要覆盖现有的 `src/config/routing.json`。该文件会从宿主机挂载，并参与
   sticky/session 策略。
+- 当前本地 AGY 通道由 Node 控制面处理，尚未接入 Rust `kin-gateway` 数据面。
+  在官方 `v2.0.208+` 上部署时必须设置 `KIN_LEGACY_NODE=1`，否则默认的 Rust
+  网关会把 Gemini 分组请求分流到自己的通道，绕过 AGY forwarder。
 
 ### 代理
 
