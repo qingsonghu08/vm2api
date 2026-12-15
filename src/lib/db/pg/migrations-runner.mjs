@@ -19,6 +19,11 @@ const DEFAULT_MAX_LOCK_RETRIES = 5
 const DEFAULT_LOCK_RETRY_DELAY_MS = 400
 const TRANSIENT_PG_CODES = new Set(['57P03', '57P01', '57P02', '08001', '08003', '08006', '53300'])
 const TRANSIENT_NODE_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'ENOTFOUND'])
+const LEGACY_AGY_MIGRATION_VERSION = '037'
+const LEGACY_AGY_MIGRATION_NAME = '037_gemini_agy_channel.sql'
+const AGY_MIGRATION_VERSION = '900'
+const AGY_MIGRATION_NAME = '900_gemini_agy_channel.sql'
+const OFFICIAL_037_MIGRATION_NAME = '037_client_policy_and_device_cooldowns.sql'
 
 function resolveLockTimeoutMs(explicit) {
   const raw = explicit !== undefined ? explicit : process.env.VM2API_PG_MIGRATION_LOCK_TIMEOUT_MS
@@ -199,6 +204,28 @@ export function listPgMigrationFiles(migrationsDir = PG_MIGRATIONS_DIR) {
   return files
 }
 
+async function reconcileLegacyAgyMigration(client, { files, applied, existingRows }) {
+  if (!files.includes(OFFICIAL_037_MIGRATION_NAME) || !files.includes(AGY_MIGRATION_NAME)) return
+  const legacy = existingRows.find(
+    (row) =>
+      String(row.version) === LEGACY_AGY_MIGRATION_VERSION && String(row.name || '') === LEGACY_AGY_MIGRATION_NAME,
+  )
+  if (!legacy) return
+  if (!applied.has(AGY_MIGRATION_VERSION)) {
+    await client.query(
+      'UPDATE schema_migrations SET version = $1, name = $2 WHERE version = $3 AND name = $4',
+      [AGY_MIGRATION_VERSION, AGY_MIGRATION_NAME, LEGACY_AGY_MIGRATION_VERSION, LEGACY_AGY_MIGRATION_NAME],
+    )
+    applied.set(AGY_MIGRATION_VERSION, String(legacy.checksum || ''))
+  } else {
+    await client.query('DELETE FROM schema_migrations WHERE version = $1 AND name = $2', [
+      LEGACY_AGY_MIGRATION_VERSION,
+      LEGACY_AGY_MIGRATION_NAME,
+    ])
+  }
+  applied.delete(LEGACY_AGY_MIGRATION_VERSION)
+}
+
 /**
  * Apply all pending PostgreSQL migrations in filename order.
  * Files ending with `_notx.sql` execute statement-by-statement outside a transaction
@@ -233,8 +260,9 @@ export async function applyPgMigrations(
         applied_at TEXT
       )
     `)
-    const existingRes = await client.query('SELECT version, checksum FROM schema_migrations')
+    const existingRes = await client.query('SELECT version, name, checksum FROM schema_migrations')
     const applied = new Map(existingRes.rows.map((r) => [String(r.version), String(r.checksum || '')]))
+    await reconcileLegacyAgyMigration(client, { files, applied, existingRows: existingRes.rows })
 
     const results = []
     for (const file of files) {
