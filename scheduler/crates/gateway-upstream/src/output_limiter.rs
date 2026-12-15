@@ -132,6 +132,7 @@ impl ClientOutputLimiter {
                 call_id,
                 name,
                 signature,
+                is_custom,
             } => {
                 self.flush_pending_text(out);
                 if self.triggered {
@@ -153,6 +154,7 @@ impl ClientOutputLimiter {
                     call_id,
                     name,
                     signature,
+                    is_custom,
                 });
             }
             FlatStreamEvent::ToolCallArgsDelta {
@@ -428,16 +430,16 @@ fn char_token_units(ch: char) -> u64 {
     if ch.is_ascii() {
         match ch {
             ' ' | '\t' => 2,
-            '\n' | '\r' => 6,
+            '\n' | '\r' => 4,
             '0'..='9' => 4,
             'a'..='z' | 'A'..='Z' => 3,
-            _ => 6,
+            _ => 4,
         }
     } else {
         match ch.len_utf8() {
             2 => 6,
-            3 => 12,
-            _ => 18,
+            3 => 8,
+            _ => 12,
         }
     }
 }
@@ -635,6 +637,7 @@ mod tests {
                 call_id: "toolu_1".to_owned(),
                 name: "read".to_owned(),
                 signature: None,
+                is_custom: false,
             },
             &mut out,
         );

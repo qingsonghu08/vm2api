@@ -23,7 +23,7 @@ use gateway_ir::{
     AttemptDraft, CanonicalStreamError, DirectiveOrigin, DirectivePos, DirectiveRole, FlatBlock,
     FlatMedia, FlatRole, FlatStopReason, FlatStreamEvent, FlatToolDef, FlatUsage, MediaKind,
     MediaSource, OfficialHarnessKind, SealedBlob, SlotContext, SystemDirective, ThinkingMode,
-    ToolChoice, VendorProto, WireProtocol,
+    ToolChoice, VendorProto, WireProtocol, extract_custom_tool_raw_input,
 };
 use gateway_proto::wire::error_localize::is_context_length_exceeded_message;
 use gateway_proto::wire::openai_responses::{
@@ -33,7 +33,7 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// Exact 13-header allowlist forwarded to `kin-codex-kernel` (`src/lib/protocol/handle-codex.mjs`).
@@ -789,6 +789,40 @@ fn flat_tool_to_responses_value(
         return None;
     }
     let upstream_name = draft.id_map.to_upstream_tool_name(trimmed_name);
+    if tool.custom_tool {
+        if let Some(Value::Object(raw)) = &tool.raw_server_spec {
+            if raw.get("type").and_then(Value::as_str) == Some("custom")
+                && !raw.contains_key("custom")
+            {
+                let mut obj = raw.clone();
+                obj.insert("type".to_owned(), Value::String("custom".to_owned()));
+                obj.insert("name".to_owned(), Value::String(upstream_name.to_owned()));
+                if upstream_name.contains("__") {
+                    obj.remove("namespace");
+                }
+                if let Some(desc) = &tool.description {
+                    obj.insert("description".to_owned(), Value::String(desc.clone()));
+                } else {
+                    obj.remove("description");
+                }
+                return Some(Value::Object(obj));
+            }
+        }
+        let mut obj = Map::new();
+        obj.insert("type".to_owned(), Value::String("custom".to_owned()));
+        obj.insert("name".to_owned(), Value::String(upstream_name.to_owned()));
+        if let Some(desc) = &tool.description {
+            obj.insert("description".to_owned(), Value::String(desc.clone()));
+        }
+        if let Some(fmt) = tool.raw_server_spec.as_ref().and_then(|raw| {
+            raw.get("custom")
+                .and_then(|c| c.get("format"))
+                .or_else(|| raw.get("format"))
+        }) {
+            obj.insert("format".to_owned(), fmt.clone());
+        }
+        return Some(Value::Object(obj));
+    }
     let parameters = if tool.input_schema.is_object() {
         tool.input_schema.clone()
     } else {
@@ -829,6 +863,33 @@ fn flat_tool_to_responses_value(
     Some(Value::Object(obj))
 }
 
+fn is_draft_custom_tool_name(draft: &AttemptDraft, name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if draft.passthrough().custom_tool_names.contains(trimmed) {
+        return true;
+    }
+    let upstream_target = draft.id_map.to_upstream_tool_name(trimmed);
+    let client_target = draft.id_map.to_client_tool_name(trimmed);
+    if draft
+        .passthrough()
+        .custom_tool_names
+        .contains(client_target)
+    {
+        return true;
+    }
+    draft.tools().iter().any(|t| {
+        t.custom_tool && {
+            let tn = t.name.trim();
+            tn == trimmed
+                || tn == client_target
+                || draft.id_map.to_upstream_tool_name(tn) == upstream_target
+        }
+    })
+}
+
 pub(crate) fn build_responses_tool_choice(draft: &AttemptDraft, has_tools: bool) -> Option<Value> {
     match draft.tool_choice() {
         ToolChoice::Auto => {
@@ -848,8 +909,13 @@ pub(crate) fn build_responses_tool_choice(draft: &AttemptDraft, has_tools: bool)
                 has_tools.then(|| Value::String("required".to_owned()))
             } else {
                 let upstream_name = draft.id_map.to_upstream_tool_name(trimmed);
+                let choice_type = if is_draft_custom_tool_name(draft, trimmed) {
+                    "custom"
+                } else {
+                    "function"
+                };
                 Some(json!({
-                    "type": "function",
+                    "type": choice_type,
                     "name": upstream_name,
                 }))
             }
@@ -867,8 +933,13 @@ pub(crate) fn build_responses_tool_choice(draft: &AttemptDraft, has_tools: bool)
                 .map(|n| n.trim())
                 .filter(|n| !n.is_empty())
                 .map(|n| {
+                    let choice_type = if is_draft_custom_tool_name(draft, n) {
+                        "custom"
+                    } else {
+                        "function"
+                    };
                     json!({
-                        "type": "function",
+                        "type": choice_type,
                         "name": draft.id_map.to_upstream_tool_name(n),
                     })
                 })
@@ -950,6 +1021,36 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
     };
 
     let items = draft.items();
+    let mut custom_call_ids: HashSet<String> = draft
+        .passthrough()
+        .custom_tool_call_ids
+        .iter()
+        .cloned()
+        .collect();
+    for item in items {
+        match &item.block {
+            FlatBlock::ToolCall { call_id, name, .. } => {
+                if !call_id.is_empty()
+                    && (custom_call_ids.contains(call_id.as_str())
+                        || is_draft_custom_tool_name(draft, name))
+                {
+                    custom_call_ids.insert(call_id.clone());
+                }
+            }
+            FlatBlock::ToolResult {
+                call_id, tool_name, ..
+            } => {
+                if !call_id.is_empty()
+                    && tool_name
+                        .as_deref()
+                        .is_some_and(|n| is_draft_custom_tool_name(draft, n))
+                {
+                    custom_call_ids.insert(call_id.clone());
+                }
+            }
+            _ => {}
+        }
+    }
     let mut pending_user_parts: Vec<Value> = Vec::new();
     let mut promoted_tool_attachments: Vec<Value> = Vec::new();
     let mut pending_asst_texts: Vec<Value> = Vec::new();
@@ -1006,6 +1107,7 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                     }
                     FlatBlock::ToolResult {
                         call_id,
+                        tool_name,
                         output_text,
                         attachments,
                         ..
@@ -1017,8 +1119,16 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                             &mut promoted_tool_attachments,
                         );
                         let upstream_call_id = draft.id_map.to_upstream_tool_id(call_id);
+                        let is_custom_output = custom_call_ids.contains(call_id.as_str())
+                            || tool_name
+                                .as_deref()
+                                .is_some_and(|n| is_draft_custom_tool_name(draft, n));
                         input.push(json!({
-                            "type": "function_call_output",
+                            "type": if is_custom_output {
+                                "custom_tool_call_output"
+                            } else {
+                                "function_call_output"
+                            },
                             "call_id": upstream_call_id,
                             "output": output_text,
                         }));
@@ -1078,17 +1188,28 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                         flush_asst(&mut input, &mut pending_asst_texts);
                         let upstream_call_id = draft.id_map.to_upstream_tool_id(call_id);
                         let upstream_name = draft.id_map.to_upstream_tool_name(name);
-                        let arguments = if args_json.trim().is_empty() {
-                            "{}"
+                        let is_custom_call = custom_call_ids.contains(call_id.as_str())
+                            || is_draft_custom_tool_name(draft, name);
+                        if is_custom_call {
+                            input.push(json!({
+                                "type": "custom_tool_call",
+                                "call_id": upstream_call_id,
+                                "name": upstream_name,
+                                "input": extract_custom_tool_raw_input(args_json),
+                            }));
                         } else {
-                            args_json.as_str()
-                        };
-                        input.push(json!({
-                            "type": "function_call",
-                            "call_id": upstream_call_id,
-                            "name": upstream_name,
-                            "arguments": arguments,
-                        }));
+                            let arguments = if args_json.trim().is_empty() {
+                                "{}"
+                            } else {
+                                args_json.as_str()
+                            };
+                            input.push(json!({
+                                "type": "function_call",
+                                "call_id": upstream_call_id,
+                                "name": upstream_name,
+                                "arguments": arguments,
+                            }));
+                        }
                     }
                     FlatBlock::Media(_)
                     | FlatBlock::ToolResult { .. }
@@ -1396,6 +1517,7 @@ struct ReasoningItemState {
 struct TextItemState {
     flat_index: u32,
     streamed_text: String,
+    annotations_sent: usize,
 }
 
 #[derive(Debug)]
@@ -1432,6 +1554,7 @@ pub struct ResponsesUpstreamEventDecoder {
     reasoning_slots: Vec<ReasoningItemState>,
     text_by_key: HashMap<String, usize>,
     text_slots: Vec<TextItemState>,
+    images_sent: std::collections::HashSet<String>,
     tool_by_key: HashMap<String, usize>,
     tool_slots: Vec<ToolCallItemState>,
     open_tool_slot: Option<usize>,
@@ -1533,6 +1656,7 @@ impl ResponsesUpstreamEventDecoder {
         self.text_slots.push(TextItemState {
             flat_index,
             streamed_text: String::new(),
+            annotations_sent: 0,
         });
         for k in keys.iter().flatten() {
             if !k.is_empty() {
@@ -1614,6 +1738,7 @@ impl ResponsesUpstreamEventDecoder {
             call_id: slot.call_id.clone(),
             name: slot.name.clone(),
             signature: None,
+            is_custom: slot.is_custom,
         });
         if slot.is_custom {
             out.push(FlatStreamEvent::ToolCallArgsDelta {
@@ -1960,7 +2085,80 @@ impl ResponsesUpstreamEventDecoder {
                             }
                         }
                     }
+                    let slot = &mut self.text_slots[t_idx];
+                    let mut offset = 0u64;
+                    let mut seen = 0usize;
+                    for part in item["content"].as_array().into_iter().flatten() {
+                        if !matches!(part["type"].as_str(), Some("output_text" | "text")) {
+                            continue;
+                        }
+                        for value in part["annotations"].as_array().into_iter().flatten() {
+                            if !matches!(
+                                value["type"].as_str(),
+                                Some(
+                                    "file_citation"
+                                        | "container_file_citation"
+                                        | "file_path"
+                                        | "url_citation"
+                                )
+                            ) {
+                                continue;
+                            }
+                            seen += 1;
+                            if seen <= slot.annotations_sent {
+                                continue;
+                            }
+                            let mut citation = value.clone();
+                            for key in ["start_index", "end_index", "index"] {
+                                if let Some(n) = citation[key].as_u64() {
+                                    citation[key] = Value::from(n.saturating_add(offset));
+                                }
+                            }
+                            out.push(FlatStreamEvent::TextCitation {
+                                index: slot.flat_index,
+                                citation,
+                            });
+                            slot.annotations_sent = seen;
+                        }
+                        offset += part["text"].as_str().unwrap_or("").chars().count() as u64;
+                    }
                 }
+            }
+            "image_generation_call" if is_done => {
+                if item["status"].as_str().is_some_and(|s| s != "completed") {
+                    return;
+                }
+                let Some(data) = item["result"].as_str().filter(|s| !s.trim().is_empty()) else {
+                    return;
+                };
+                if idx_key
+                    .iter()
+                    .chain(id_key.iter())
+                    .any(|key| self.images_sent.contains(key))
+                {
+                    return;
+                }
+                self.images_sent.extend(idx_key.into_iter().chain(id_key));
+                let mime = match item["output_format"].as_str() {
+                    Some("jpeg" | "jpg") => "image/jpeg",
+                    Some("webp") => "image/webp",
+                    _ => "image/png",
+                };
+                self.ensure_message_started(out);
+                out.push(FlatStreamEvent::MediaOutput {
+                    index: self.alloc_index(),
+                    media: FlatMedia {
+                        kind: MediaKind::Image,
+                        media_type: CompactString::from(mime),
+                        source: MediaSource::Base64 {
+                            data: data.to_owned(),
+                        },
+                        detail: None,
+                        filename: None,
+                        context: None,
+                        citations: None,
+                    },
+                });
             }
             "web_search_call" if is_done => {
                 self.ensure_message_started(out);
@@ -2734,6 +2932,106 @@ mod tests {
     }
 
     #[test]
+    fn responses_generated_artifacts_survive_stream_and_aggregate() {
+        use gateway_proto::wire::ClientResponseRenderer;
+        use gateway_proto::wire::openai_responses::{
+            OpenAiResponsesResponseRenderer, OpenAiResponsesStreamEncoder,
+        };
+        let citation = json!({"type":"container_file_citation","container_id":"cn_1",
+            "file_id":"file_1","filename":"report.csv","start_index":0,"end_index":10});
+        let text = json!({"type":"message","id":"msg_1","role":"assistant","phase":"final_answer",
+            "content":[{"type":"output_text","text":"report.csv","annotations":[citation]}]});
+        let image = json!({"type":"image_generation_call","id":"ig_1","status":"completed",
+            "output_format":"png","result":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="});
+        for compact in [false, true] {
+            let mut decoder = ResponsesUpstreamEventDecoder::new();
+            let mut events = Vec::new();
+            for frame in [
+                json!({"type":"response.created","response":{"id":"resp_1","model":"test"}}),
+                json!({"type":"response.output_item.done","output_index":0,"item":text}),
+                json!({"type":"response.output_item.done","output_index":1,"item":image}),
+                json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":if compact {json!([])} else {json!([text,image])}}}),
+            ] {
+                decoder
+                    .decode_chunk(None, &frame.to_string(), &mut events)
+                    .unwrap();
+            }
+            decoder.finish(&mut events).unwrap();
+            let mut encoder = OpenAiResponsesStreamEncoder::new_websocket();
+            let mut collector = FlatResultCollector::new();
+            let mut frames = Vec::<Value>::new();
+            for event in events {
+                collector.push(event.clone());
+                for raw in encoder.encode_ws_frames(event).unwrap() {
+                    frames.push(serde_json::from_str(&raw).unwrap());
+                }
+            }
+            let body = OpenAiResponsesResponseRenderer
+                .render(&collector.finish().unwrap())
+                .unwrap();
+            let rendered: Value = serde_json::from_slice(&body.body).unwrap();
+            let stream = frames
+                .iter()
+                .find(|val| val["type"] == "response.completed")
+                .unwrap();
+            for result in [&stream["response"], &rendered] {
+                assert_eq!(result["output"].as_array().unwrap().len(), 2);
+                assert_eq!(
+                    result["output"][0]["content"][0]["annotations"],
+                    json!([citation])
+                );
+                assert_eq!(result["output"][1]["result"], image["result"]);
+            }
+            assert_eq!(
+                frames
+                    .iter()
+                    .filter(|f| f["type"] == "response.output_text.annotation.added")
+                    .count(),
+                1
+            );
+            // Cross-protocol safety: OpenAI Responses annotations must not leak into Anthropic wire output.
+            use gateway_proto::wire::ClientStreamEncoder;
+            use gateway_proto::wire::anthropic::{
+                AnthropicResponseRenderer, AnthropicStreamEncoder,
+            };
+            let mut ant_enc = AnthropicStreamEncoder::new();
+            let mut ant_sse = String::new();
+            let mut decoder2 = ResponsesUpstreamEventDecoder::new();
+            let mut events2 = Vec::new();
+            for frame in [
+                json!({"type":"response.created","response":{"id":"resp_1","model":"test"}}),
+                json!({"type":"response.output_item.done","output_index":0,"item":text}),
+                json!({"type":"response.completed","response":{"id":"resp_1","status":"completed","output":if compact {json!([])} else {json!([text])}}}),
+            ] {
+                decoder2
+                    .decode_chunk(None, &frame.to_string(), &mut events2)
+                    .unwrap();
+            }
+            decoder2.finish(&mut events2).unwrap();
+            let mut ant_col = FlatResultCollector::new();
+            for event in events2 {
+                ant_col.push(event.clone());
+                let mut buf = bytes::BytesMut::new();
+                ant_enc.encode(event, &mut buf).unwrap();
+                ant_sse.push_str(&String::from_utf8_lossy(&buf));
+            }
+            assert!(
+                !ant_sse.contains("citations_delta")
+                    && !ant_sse.contains("container_file_citation"),
+                "OpenAI annotation leaked into Anthropic SSE: {ant_sse}"
+            );
+            let ant_body = AnthropicResponseRenderer
+                .render(&ant_col.finish().unwrap())
+                .unwrap();
+            let ant_json: Value = serde_json::from_slice(&ant_body.body).unwrap();
+            assert!(
+                ant_json["content"][0].get("citations").is_none(),
+                "OpenAI annotation leaked into Anthropic JSON: {ant_json}"
+            );
+        }
+    }
+
+    #[test]
     fn responses_decoder_streams_sealed_reasoning_tools_usage_and_guards_mismatch() {
         let mut decoder = ResponsesUpstreamEventDecoder::new();
         let mut events = Vec::new();
@@ -3308,6 +3606,271 @@ mod tests {
             failed_events
                 .iter()
                 .any(|e| matches!(e, FlatStreamEvent::Error(_)))
+        );
+    }
+
+    #[test]
+    fn codex_oauth_preserves_custom_tools_tool_choice_history_and_decodes_custom_tool_call() {
+        use gateway_ir::FlatResultCollector;
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::openai_responses::{
+            OpenAiResponsesResponseRenderer, OpenAiResponsesStreamEncoder,
+            OpenAiResponsesWireParser,
+        };
+
+        let raw_req = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "tools": [
+                { "type": "custom", "name": "exec" },
+                {
+                    "type": "custom",
+                    "name": "apply_patch",
+                    "description": "Patch files",
+                    "format": { "type": "grammar", "syntax": "lark", "definition": "start: /.+/" }
+                },
+                {
+                    "type": "function",
+                    "name": "read_file",
+                    "description": "Read file",
+                    "parameters": { "type": "object", "properties": { "path": { "type": "string" } } }
+                }
+            ],
+            "tool_choice": { "type": "custom", "name": "exec" },
+            "input": [
+                { "type": "message", "role": "user", "content": "Execute JS and read Cargo.toml" },
+                {
+                    "type": "custom_tool_call",
+                    "id": "ctc_1",
+                    "call_id": "call_exec_1",
+                    "name": "exec",
+                    "input": "console.log(6 * 7)\n"
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "call_exec_1",
+                    "output": "42\n"
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_2",
+                    "call_id": "call_read_2",
+                    "name": "read_file",
+                    "arguments": "{\"path\":\"Cargo.toml\"}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_read_2",
+                    "output": "[package]"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let norm = OpenAiResponsesWireParser
+            .parse_normalized(&raw_req, &HeaderMap::new())
+            .unwrap();
+        let builder = CodexOAuthBuilder::default();
+        let ctx = SlotContext {
+            slot_id: CompactString::const_new("slot-codex-1"),
+            account_id: CompactString::const_new("acct-codex-1"),
+            ..SlotContext::default()
+        };
+        let draft = AttemptDraft::from_shared(Arc::new(norm.clone()));
+        let outbound = builder.fill(&draft, &ctx).unwrap();
+
+        // 1. Outbound tools preserve freeform `"type": "custom"` (without bogus `parameters` / `strict`).
+        assert_eq!(
+            outbound.payload.tools[0],
+            json!({ "type": "custom", "name": "exec" })
+        );
+        assert_eq!(
+            outbound.payload.tools[1],
+            json!({
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Patch files",
+                "format": { "type": "grammar", "syntax": "lark", "definition": "start: /.+/" }
+            })
+        );
+        assert_eq!(outbound.payload.tools[2]["type"], "function");
+
+        // 2. Outbound `tool_choice` preserves `"type": "custom"` (and inside `allowed_tools`).
+        assert_eq!(
+            outbound.payload.tool_choice,
+            Some(json!({ "type": "custom", "name": "exec" }))
+        );
+        let mut allowed_req = norm.clone();
+        allowed_req.tool_choice = ToolChoice::Allowed {
+            submode: CompactString::const_new("auto"),
+            tools: vec!["exec".to_owned(), "read_file".to_owned()],
+        };
+        let allowed_out = builder
+            .fill(&AttemptDraft::from_shared(Arc::new(allowed_req)), &ctx)
+            .unwrap();
+        assert_eq!(
+            allowed_out.payload.tool_choice,
+            Some(json!({
+                "type": "allowed_tools",
+                "mode": "auto",
+                "tools": [
+                    { "type": "custom", "name": "exec" },
+                    { "type": "function", "name": "read_file" }
+                ]
+            }))
+        );
+
+        // 3. Outbound `input` history preserves `custom_tool_call` + `custom_tool_call_output`,
+        // even on a later turn where `tools` is omitted.
+        assert_eq!(
+            outbound.payload.input[1],
+            json!({
+                "type": "custom_tool_call",
+                "call_id": "call_exec_1",
+                "name": "exec",
+                "input": "console.log(6 * 7)\n"
+            })
+        );
+        assert_eq!(
+            outbound.payload.input[2],
+            json!({
+                "type": "custom_tool_call_output",
+                "call_id": "call_exec_1",
+                "output": "42\n"
+            })
+        );
+        assert_eq!(outbound.payload.input[3]["type"], "function_call");
+        assert_eq!(outbound.payload.input[4]["type"], "function_call_output");
+
+        let mut toolless_followup = norm.clone();
+        toolless_followup.tools.clear();
+        toolless_followup.tool_choice = ToolChoice::Auto;
+        let toolless_out = builder
+            .fill(
+                &AttemptDraft::from_shared(Arc::new(toolless_followup)),
+                &ctx,
+            )
+            .unwrap();
+        assert_eq!(toolless_out.payload.input[1]["type"], "custom_tool_call");
+        assert_eq!(
+            toolless_out.payload.input[2]["type"],
+            "custom_tool_call_output"
+        );
+
+        // 4. End-to-end upstream Codex SSE `custom_tool_call` -> `ResponsesUpstreamEventDecoder`
+        // -> `OpenAiResponsesStreamEncoder` & `OpenAiResponsesResponseRenderer`.
+        let upstream_frames = [
+            json!({
+                "type": "response.created",
+                "response": { "id": "resp_e2e_1", "model": "gpt-5.4" }
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": "ctc_up_1",
+                    "type": "custom_tool_call",
+                    "status": "in_progress",
+                    "call_id": "call_up_1",
+                    "name": "exec",
+                    "input": ""
+                }
+            }),
+            json!({
+                "type": "response.custom_tool_call_input.delta",
+                "output_index": 0,
+                "item_id": "ctc_up_1",
+                "delta": "const a = 21;\n"
+            }),
+            json!({
+                "type": "response.custom_tool_call_input.delta",
+                "output_index": 0,
+                "item_id": "ctc_up_1",
+                "delta": "console.log(a * 2);"
+            }),
+            json!({
+                "type": "response.custom_tool_call_input.done",
+                "output_index": 0,
+                "item_id": "ctc_up_1",
+                "input": "const a = 21;\nconsole.log(a * 2);"
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "ctc_up_1",
+                    "type": "custom_tool_call",
+                    "status": "completed",
+                    "call_id": "call_up_1",
+                    "name": "exec",
+                    "input": "const a = 21;\nconsole.log(a * 2);"
+                }
+            }),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_e2e_1",
+                    "model": "gpt-5.4",
+                    "status": "completed",
+                    "output": [{
+                        "id": "ctc_up_1",
+                        "type": "custom_tool_call",
+                        "status": "completed",
+                        "call_id": "call_up_1",
+                        "name": "exec",
+                        "input": "const a = 21;\nconsole.log(a * 2);"
+                    }],
+                    "usage": { "input_tokens": 10, "output_tokens": 12, "total_tokens": 22 }
+                }
+            }),
+        ];
+
+        let mut dec = ResponsesUpstreamEventDecoder::new();
+        let mut flat_events = Vec::new();
+        for f in &upstream_frames {
+            dec.decode_chunk(None, &f.to_string(), &mut flat_events)
+                .unwrap();
+        }
+        dec.finish(&mut flat_events).unwrap();
+        assert!(flat_events.iter().any(|e| matches!(
+            e,
+            FlatStreamEvent::ToolCallStart {
+                call_id,
+                name,
+                is_custom: true,
+                ..
+            } if call_id == "call_up_1" && name == "exec"
+        )));
+
+        let mut enc = OpenAiResponsesStreamEncoder::new_websocket()
+            .with_custom_tools(norm.effective_custom_tool_names());
+        let mut col = FlatResultCollector::new();
+        let mut client_frames: Vec<Value> = Vec::new();
+        for ev in flat_events {
+            col.push(ev.clone());
+            for raw_line in enc.encode_ws_frames(ev).unwrap() {
+                client_frames.push(serde_json::from_str(&raw_line).unwrap());
+            }
+        }
+        assert!(
+            !client_frames
+                .iter()
+                .any(|f| f["type"] == "response.function_call_arguments.delta"
+                    || f["type"] == "response.function_call_arguments.done")
+        );
+        let done_ev = client_frames
+            .iter()
+            .find(|f| f["type"] == "response.custom_tool_call_input.done")
+            .unwrap();
+        assert_eq!(done_ev["input"], "const a = 21;\nconsole.log(a * 2);");
+
+        let rendered = OpenAiResponsesResponseRenderer
+            .render_with_custom_tools(&col.finish().unwrap(), &norm.effective_custom_tool_names())
+            .unwrap();
+        let rendered_json: Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(rendered_json["output"][0]["type"], "custom_tool_call");
+        assert_eq!(
+            rendered_json["output"][0]["input"],
+            "const a = 21;\nconsole.log(a * 2);"
         );
     }
 }

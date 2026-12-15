@@ -108,6 +108,8 @@ const BETA_CACHE_DIAGNOSIS: &str = "cache-diagnosis-2026-04-07";
 const BETA_CONTEXT_1M: &str = "context-1m-2025-08-07";
 const BETA_COMPACT_20260904: &str = "compact-2026-09-04";
 const BETA_STRUCTURED_OUTPUTS: &str = "structured-outputs-2025-12-15";
+const BETA_INLINE_TOOLS: &str = "inline-tools-2026-09-15";
+const BETA_TASK_BUDGETS: &str = "task-budgets-2026-03-13";
 
 const DEFAULT_15_BETAS: &[&str] = &[
     BETA_CLAUDE_CODE,
@@ -603,7 +605,7 @@ impl CcNativeBuilder {
             &draft.params().thinking,
         );
         let has_unsigned_open_loop_assistant =
-            has_assistant_without_signed_thinking_in_open_loop(draft);
+            has_assistant_without_signed_thinking_in_open_loop(draft, ctx);
         let thinking_val = build_cc_thinking_value(
             &model_lower,
             &draft.params().thinking,
@@ -622,6 +624,11 @@ impl CcNativeBuilder {
         let compact_beta = detect_required_compact_beta(draft);
         let wants_structured_outputs = draft.params().response_format.is_some()
             || draft.tools().iter().any(|t| t.strict == Some(true));
+        let top_level_task_budget = draft
+            .passthrough()
+            .extra_fields
+            .get("output_config_task_budget")
+            .filter(|v| !v.is_null());
 
         // 5. Build ordered `anthropic-beta` token list (16 interactive `cli` default / 16 haiku-5 /
         //    11 haiku-4-5 / 15 auto with `thinking-display-updates-2026-08-18`) plus conditional
@@ -639,6 +646,12 @@ impl CcNativeBuilder {
             wants_1m_context,
             &rejected_betas,
         );
+        if top_level_task_budget.is_some()
+            && !rejected_betas.contains(BETA_TASK_BUDGETS)
+            && !active_betas.iter().any(|b| b == BETA_TASK_BUDGETS)
+        {
+            active_betas.push(BETA_TASK_BUDGETS.to_owned());
+        }
         if has_unsigned_open_loop_assistant && thinking_val.is_none() {
             active_betas.retain(|b| {
                 let lower = b.to_ascii_lowercase();
@@ -880,10 +893,13 @@ impl CcNativeBuilder {
             None
         } else if let Some(mut existing) = draft.passthrough().anthropic_context_management.clone()
         {
-            if !allow_compact_20260112 || !allow_compact_20260904 {
+            if !thinking_active || !allow_compact_20260112 || !allow_compact_20260904 {
                 if let Some(edits) = existing.get_mut("edits").and_then(Value::as_array_mut) {
                     edits.retain(|e| {
                         let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
+                        if !thinking_active && ty.starts_with("clear_thinking_") {
+                            return false;
+                        }
                         if !allow_compact_20260112 && ty.eq_ignore_ascii_case("compact_20260112") {
                             return false;
                         }
@@ -911,9 +927,13 @@ impl CcNativeBuilder {
             None
         };
 
+        let allow_task_budgets = active_beta_lower.contains(BETA_TASK_BUDGETS);
         let output_config_val = build_top_level_output_config(
             resolved_effort.as_deref(),
             draft.params().response_format.as_ref(),
+            allow_task_budgets
+                .then_some(top_level_task_budget)
+                .flatten(),
             is_count_tokens,
         );
 
@@ -1011,6 +1031,18 @@ impl CcNativeBuilder {
             tools_val.as_deref().unwrap_or_default(),
         ) {
             messages = rectified;
+        }
+        // Assembly may fold away tool changes, so gate the beta on the final wire blocks.
+        if !rejected_betas.contains(BETA_INLINE_TOOLS)
+            && messages
+                .iter()
+                .filter_map(|msg| msg.get("content").and_then(Value::as_array))
+                .flatten()
+                .any(|block| {
+                    block["type"] == "tool_addition" && block["tool"]["type"] == "tool_definition"
+                })
+        {
+            active_betas.push(BETA_INLINE_TOOLS.to_owned());
         }
         let payload = CcNativeMessagesPayload {
             model: wire_model.clone(),
@@ -2642,8 +2674,21 @@ fn assemble_cc_messages(
                 op,
                 InlineToolOp::ToolAddition { .. } | InlineToolOp::ToolRemoval { .. }
             ) {
+                let mut emitted = false;
                 if allow_mid_conv_tools {
-                    if let Some(op_val) = serialize_inline_tool_op(op, rejected_betas, spec) {
+                    if let Some(mut op_val) = serialize_inline_tool_op(op, rejected_betas, spec) {
+                        if let (Some(item_ttl), Some(obj)) =
+                            (item.cache_ttl, op_val.as_object_mut())
+                        {
+                            let effective_ttl = item_ttl.resolve_with_default(default_ttl);
+                            obj.insert(
+                                "cache_control".to_owned(),
+                                json!({
+                                    "type": "ephemeral",
+                                    "ttl": effective_ttl.as_str(),
+                                }),
+                            );
+                        }
                         staged.push(StagedMessage::MidSystem {
                             directive: Box::new(SystemDirective {
                                 origin: DirectiveOrigin::MidTurnContext,
@@ -2656,6 +2701,16 @@ fn assemble_cc_messages(
                             }),
                             extra_inline_blocks: vec![op_val],
                         });
+                        emitted = true;
+                    }
+                }
+                if !emitted {
+                    if let Some(ttl) = item.cache_ttl {
+                        if staged_has_preceding_content(&staged) {
+                            staged.push(StagedMessage::CarryBreakpoint(
+                                CacheControlMark::ephemeral(ttl),
+                            ));
+                        }
                     }
                 }
                 if let Some(entries) = after_item_dirs.remove(&idx) {
@@ -2935,6 +2990,20 @@ fn assemble_cc_messages(
                         let reminder_blk =
                             make_text_block_no_global_scope(wrapped, cc_mark, default_ttl);
                         fold_reminder_into_nearest_user(&mut out_messages, reminder_blk);
+                    } else if let Some(cc) = extra_inline_blocks.iter().rev().find_map(|blk| {
+                        let cc_obj = blk.get("cache_control")?.as_object()?;
+                        let ttl = match cc_obj.get("ttl").and_then(Value::as_str) {
+                            Some("1h") => CacheTtl::OneHour,
+                            Some("5m") => CacheTtl::FiveMin,
+                            _ => CacheTtl::Omitted,
+                        };
+                        Some(CacheControlMark::ephemeral(ttl))
+                    }) {
+                        attach_carried_breakpoint_to_out_messages(
+                            &mut out_messages,
+                            &cc,
+                            default_ttl,
+                        );
                     }
                     // Preserve any valid `output_config` as a pure-control `content: []` turn (C3 Rule 3).
                     if allow_per_turn_control {
@@ -3399,9 +3468,30 @@ fn serialize_inline_tool_op(
         InlineToolOp::ToolAddition { definition } => {
             let mut def = definition.clone();
             strip_rejected_tool_beta_fields_in_value(&mut def, rejected_betas, spec);
-            let wrapped = if def["type"] == "tool_reference"
-                || (def.get("type").is_some() && def.get("definition").is_some())
-            {
+            let wrapped = if def.get("type").and_then(Value::as_str) == Some("tool_reference") {
+                if let Some(obj) = def.as_object_mut() {
+                    if obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                    {
+                        if let Some(tn) = obj
+                            .remove("tool_name")
+                            .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+                            .filter(|s| !s.is_empty())
+                        {
+                            obj.insert("name".to_owned(), Value::String(tn));
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        obj.remove("tool_name");
+                    }
+                }
+                def
+            } else if def.get("type").is_some() && def.get("definition").is_some() {
                 def
             } else {
                 json!({
@@ -3414,10 +3504,19 @@ fn serialize_inline_tool_op(
                 "tool": wrapped,
             }))
         }
-        InlineToolOp::ToolRemoval { tool_name } => Some(json!({
-            "type": "tool_removal",
-            "tool_name": tool_name,
-        })),
+        InlineToolOp::ToolRemoval { tool_name } => {
+            let name = tool_name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "type": "tool_removal",
+                "tool": {
+                    "type": "tool_reference",
+                    "name": name,
+                },
+            }))
+        }
         InlineToolOp::ToolReference { tool_name, payload } => {
             let mut obj = Map::new();
             obj.insert(
@@ -3532,6 +3631,15 @@ fn build_cc_tools_array(
         if let Some(strict) = tool.strict {
             if !rejected_tool_fields.contains("strict") {
                 obj.insert("strict".to_owned(), Value::Bool(strict));
+            }
+        }
+        if let Some(Value::Object(raw_spec)) = &tool.raw_server_spec {
+            for field in ["allowed_callers", "input_examples"] {
+                if !rejected_tool_fields.contains(field) {
+                    if let Some(val) = raw_spec.get(field).filter(|v| !v.is_null()) {
+                        obj.insert(field.to_owned(), val.clone());
+                    }
+                }
             }
         }
         // Deferred tools must never carry `cache_control`.
@@ -4249,7 +4357,10 @@ fn resolve_cc_max_tokens(
     chosen.max(1)
 }
 
-fn has_assistant_without_signed_thinking_in_open_loop(draft: &AttemptDraft) -> bool {
+pub(crate) fn has_assistant_without_signed_thinking_in_open_loop(
+    draft: &AttemptDraft,
+    ctx: &SlotContext,
+) -> bool {
     let items = draft.items();
     if items.is_empty() {
         return false;
@@ -4286,7 +4397,8 @@ fn has_assistant_without_signed_thinking_in_open_loop(draft: &AttemptDraft) -> b
         return false;
     }
 
-    // Check every Assistant turn inside `[open_start..]` to verify it begins with signed/sealed thinking.
+    // Check every Assistant turn inside `[open_start..]` to verify it begins with signed/sealed thinking
+    // (or a native Anthropic opaque server block such as `compaction`, `server_tool_use`, `mcp_tool_use`).
     let mut pos = open_start;
     while pos < items.len() {
         let role = items[pos].role;
@@ -4295,7 +4407,7 @@ fn has_assistant_without_signed_thinking_in_open_loop(draft: &AttemptDraft) -> b
             pos += 1;
         }
         if role == FlatRole::Assistant {
-            let first_has_signed_thinking = matches!(
+            let first_ok = matches!(
                 &items[start].block,
                 FlatBlock::Thinking {
                     signature: Some(sig),
@@ -4307,8 +4419,26 @@ fn has_assistant_without_signed_thinking_in_open_loop(draft: &AttemptDraft) -> b
                     sealed: Some(SealedBlob::AnthropicRedactedThinking { .. }),
                     ..
                 }
+            ) || matches!(
+                &items[start].block,
+                FlatBlock::Thinking {
+                    sealed: Some(SealedBlob::Opaque {
+                        proto: VendorProto::Anthropic,
+                        payload,
+                    }),
+                    ..
+                } if match payload.get("type").and_then(Value::as_str) {
+                    Some("compaction") => ctx.sticky_rejected_betas.is_empty()
+                        || detect_required_compact_beta(draft).is_some_and(|beta| {
+                            !ctx.sticky_rejected_betas.iter().any(|rejected| {
+                                rejected.trim().eq_ignore_ascii_case(beta)
+                            })
+                        }),
+                    Some("server_tool_use" | "mcp_tool_use") => true,
+                    _ => false,
+                }
             );
-            if !first_has_signed_thinking {
+            if !first_ok {
                 return true;
             }
         }
@@ -4439,6 +4569,7 @@ fn sanitize_turn_output_config(raw: &Value, allow_effort: bool) -> Option<Value>
 fn build_top_level_output_config(
     effort: Option<&str>,
     response_format: Option<&Value>,
+    task_budget: Option<&Value>,
     is_count_tokens: bool,
 ) -> Option<Value> {
     if is_count_tokens {
@@ -4452,6 +4583,9 @@ fn build_top_level_output_config(
         if let Some(schema_fmt) = convert_response_format_to_anthropic(fmt) {
             out.insert("format".to_owned(), schema_fmt);
         }
+    }
+    if let Some(tb) = task_budget {
+        out.insert("task_budget".to_owned(), tb.clone());
     }
     (!out.is_empty()).then_some(Value::Object(out))
 }
@@ -4474,7 +4608,7 @@ fn convert_response_format_to_anthropic(fmt: &Value) -> Option<Value> {
     None
 }
 
-fn ensure_additional_properties_false(node: &mut Value, depth: usize) {
+pub(crate) fn ensure_additional_properties_false(node: &mut Value, depth: usize) {
     if depth > 12 {
         return;
     }
@@ -6001,6 +6135,7 @@ impl ClaudeUpstreamEventDecoder {
                     call_id,
                     name,
                     signature,
+                    is_custom: false,
                 });
             }
             "server_tool_use" | "mcp_tool_use" => {
@@ -7798,6 +7933,273 @@ mod tests {
     }
 
     #[test]
+    fn cc_native_adds_inline_tools_beta_for_inline_definitions() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        const INLINE_BETA: &str = "inline-tools-2026-09-15";
+        let definition = json!({
+            "type": "tool_definition",
+            "definition": {"name": "Lookup", "input_schema": {"type": "object"}}
+        });
+        let reference = json!({"type": "tool_reference", "tool_name": "Lookup"});
+        for (tool, inbound, rejected, expected) in [
+            (&definition, true, false, 1),
+            (&definition, false, false, 1),
+            (&reference, false, false, 0),
+            (&definition, true, true, 0),
+        ] {
+            let tools = if tool == &reference {
+                json!([definition["definition"]])
+            } else {
+                json!([])
+            };
+            let raw = serde_json::to_vec(&json!({
+                "model": "claude-fable-5-2",
+                "max_tokens": 1024,
+                "tools": tools,
+                "messages": [
+                    {"role": "user", "content": "Look this up"},
+                    {"role": "system", "content": [{"type": "tool_addition", "tool": tool}]},
+                    {"role": "assistant", "content": "I can use Lookup."},
+                    {"role": "user", "content": "Use Lookup"}
+                ]
+            }))
+            .unwrap();
+            let mut headers = HeaderMap::new();
+            if inbound {
+                headers.insert("anthropic-beta", INLINE_BETA.parse().unwrap());
+            }
+            let request = AnthropicWireParser
+                .parse_normalized(&raw, &headers)
+                .unwrap();
+            let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-inline-tools");
+            if rejected {
+                ctx.sticky_rejected_betas.push(INLINE_BETA.to_owned());
+            }
+            let out = CcNativeBuilder
+                .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
+                .unwrap();
+            assert!(out.payload.messages.iter().any(|message| {
+                message["role"] == "system"
+                    && message["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|block| {
+                            block["type"] == "tool_addition"
+                                && block["tool"]["type"] == tool["type"]
+                        })
+                    })
+            }));
+            let betas = out.headers["anthropic-beta"].to_str().unwrap();
+            assert_eq!(
+                betas.split(',').filter(|beta| *beta == INLINE_BETA).count(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn cc_native_roundtrips_inline_tool_addition_and_tool_removal_wire_schema() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 1024,
+            "tools": [
+                {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-5-5"},
+                {
+                    "name": "mcp__docs__search",
+                    "description": "Search docs",
+                    "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}
+                }
+            ],
+            "messages": [
+                {"role": "user", "content": "Start investigation"},
+                {"role": "assistant", "content": "Ready to investigate."},
+                {"role": "user", "content": "Investigate issue"},
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "Updating available tools for this turn."},
+                        {
+                            "type": "tool_addition",
+                            "tool": {"type": "tool_reference", "name": "mcp__docs__search"}
+                        },
+                        {
+                            "type": "tool_addition",
+                            "tool": {
+                                "type": "tool_definition",
+                                "definition": {
+                                    "name": "mcp__inline__lookup",
+                                    "description": "Inline lookup",
+                                    "input_schema": {"type": "object"}
+                                }
+                            },
+                            "cache_control": {"type": "ephemeral", "ttl": "1h"}
+                        },
+                        {
+                            "type": "tool_removal",
+                            "tool": {"type": "tool_reference", "name": "advisor"},
+                            "cache_control": {"type": "ephemeral", "ttl": "5m"}
+                        }
+                    ]
+                },
+                {"role": "assistant", "content": "Got it, continuing without advisor."},
+                {"role": "user", "content": "Now drop the MCP search tool too."},
+                {
+                    "role": "system",
+                    "content": [
+                        {"type": "text", "text": "Tool set narrowed at end of turn."},
+                        {
+                            "type": "tool_removal",
+                            "tool": {"type": "tool_reference", "name": "mcp__docs__search"},
+                            "cache_control": {"type": "ephemeral", "ttl": "5m"}
+                        },
+                        {
+                            "type": "tool_removal",
+                            "tool": {"type": "tool_reference", "name": ""}
+                        }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+
+        let headers = HeaderMap::new();
+        let request = AnthropicWireParser
+            .parse_normalized(&raw, &headers)
+            .unwrap();
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-tool-removal-rt");
+        ctx.persona_preset = Some(CompactString::const_new("custom"));
+        let out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
+            .unwrap();
+
+        // Every non-directive `role: "system"` message must precede an `assistant` message or end the array.
+        for (i, msg) in out.payload.messages.iter().enumerate() {
+            if msg["role"] == "system"
+                && msg["content"].as_array().is_some_and(|arr| !arr.is_empty())
+            {
+                let next_role = out
+                    .payload
+                    .messages
+                    .get(i + 1)
+                    .and_then(|m| m["role"].as_str());
+                assert!(
+                    matches!(next_role, None | Some("assistant")),
+                    "non-empty role=system at index {i} must precede assistant or end array, next={next_role:?}: {:?}",
+                    out.payload.messages
+                );
+            }
+        }
+
+        // Mid-conversation `role: "system"` turn (preceding `assistant`, matching PH24 `messages[19]`):
+        // preserves text + tool_addition (tool_reference & tool_definition) + tool_removal (advisor).
+        let mid_sys = &out.payload.messages[3];
+        assert_eq!(mid_sys["role"], "system");
+        assert_eq!(out.payload.messages[4]["role"], "assistant");
+        let mid_blocks = mid_sys["content"].as_array().unwrap();
+        assert_eq!(
+            mid_blocks.len(),
+            4,
+            "expected text + 2 additions + 1 removal: {mid_blocks:?}"
+        );
+        assert_eq!(mid_blocks[0]["type"], "text");
+        assert_eq!(mid_blocks[1]["type"], "tool_addition");
+        assert_eq!(mid_blocks[1]["tool"]["type"], "tool_reference");
+        assert_eq!(mid_blocks[1]["tool"]["name"], "mcp__docs__search");
+        assert!(mid_blocks[1]["tool"].get("tool_name").is_none());
+
+        assert_eq!(mid_blocks[2]["type"], "tool_addition");
+        assert_eq!(mid_blocks[2]["tool"]["type"], "tool_definition");
+        assert_eq!(
+            mid_blocks[2]["tool"]["definition"]["name"],
+            "mcp__inline__lookup"
+        );
+        assert_eq!(mid_blocks[2]["cache_control"]["type"], "ephemeral");
+        assert_eq!(mid_blocks[2]["cache_control"]["ttl"], "1h");
+
+        let advisor_removal = &mid_blocks[3];
+        assert_eq!(advisor_removal["type"], "tool_removal");
+        assert_eq!(advisor_removal["tool"]["type"], "tool_reference");
+        assert_eq!(advisor_removal["tool"]["name"], "advisor");
+        assert!(
+            advisor_removal.get("tool_name").is_none(),
+            "tool_removal must never emit illegal top-level tool_name: {advisor_removal:?}"
+        );
+        assert_eq!(advisor_removal["cache_control"]["type"], "ephemeral");
+        assert_eq!(advisor_removal["cache_control"]["ttl"], "5m");
+
+        // Trailing `role: "system"` turn (end of messages array):
+        // preserves text + MCP tool_removal (with cache_control), and skips empty tool_removal.
+        let tail_sys = out.payload.messages.last().unwrap();
+        assert_eq!(tail_sys["role"], "system");
+        let tail_blocks = tail_sys["content"].as_array().unwrap();
+        assert_eq!(
+            tail_blocks.len(),
+            2,
+            "empty tool_removal must be omitted: {tail_blocks:?}"
+        );
+        assert_eq!(tail_blocks[0]["type"], "text");
+        let mcp_removal = &tail_blocks[1];
+        assert_eq!(mcp_removal["type"], "tool_removal");
+        assert_eq!(mcp_removal["tool"]["type"], "tool_reference");
+        assert_eq!(mcp_removal["tool"]["name"], "mcp__docs__search");
+        assert!(mcp_removal.get("tool_name").is_none());
+        assert_eq!(mcp_removal["cache_control"]["type"], "ephemeral");
+    }
+
+    #[test]
+    fn cc_native_does_not_emit_illegal_system_tool_removal_between_user_messages() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 1024,
+            "tools": [
+                {"type": "advisor_20260301", "name": "advisor", "model": "claude-opus-5-5"}
+            ],
+            "messages": [
+                {"role": "user", "content": "First user message"},
+                {
+                    "role": "system",
+                    "content": [
+                        {
+                            "type": "tool_removal",
+                            "tool": {"type": "tool_reference", "name": "advisor"},
+                            "cache_control": {"type": "ephemeral", "ttl": "1h"}
+                        }
+                    ]
+                },
+                {"role": "user", "content": "Second user message"}
+            ]
+        }))
+        .unwrap();
+
+        let request = AnthropicWireParser
+            .parse_normalized(&raw, &HeaderMap::new())
+            .unwrap();
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-tool-removal-sandwich");
+        let out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
+            .unwrap();
+
+        assert!(
+            out.payload.messages.iter().all(|m| m["role"] != "system"),
+            "must not emit role=system between two user turns: {:?}",
+            out.payload.messages
+        );
+        assert!(
+            out.payload.messages.iter().any(|m| {
+                m["role"] == "user"
+                    && m["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|b| b.get("cache_control").is_some())
+                    })
+            }),
+            "carried cache_control from dropped tool_removal must survive on preceding user turn: {:?}",
+            out.payload.messages
+        );
+    }
+
+    #[test]
     fn cc_native_preserves_anthropic_opaque_compact_beta_text_docs_and_request_classes() {
         // Bug #1 + Bug #2 + Bug #3 + Bug #4 comprehensive positive & negative coverage.
         let mut facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-5-5", true);
@@ -8029,11 +8431,8 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(!rej_betas.contains(BETA_COMPACT_20260112));
-        let rej_edits = out_rej.payload.context_management.as_ref().unwrap()["edits"]
-            .as_array()
-            .unwrap();
-        assert_eq!(rej_edits.len(), 1);
-        assert_eq!(rej_edits[0]["type"], "clear_thinking_20251015");
+        assert!(out_rej.payload.thinking.is_none());
+        assert!(out_rej.payload.context_management.is_none());
 
         // Bug #3: top-level and tool_result `document` `source.type == "text"` preserved; PDF stays `"base64"`.
         let user0_blocks = out.payload.messages[0]["content"].as_array().unwrap();
@@ -8464,6 +8863,54 @@ mod tests {
             out48.payload.context_management.is_some(),
             "opus-4-8 with adaptive thinking may include clear_thinking_20251015"
         );
+    }
+
+    #[test]
+    fn unsigned_open_tool_loop_drops_clear_thinking_but_keeps_other_edits() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-33");
+        let clear = json!({"type": "clear_thinking_20251015", "keep": "all"});
+        let compact = json!({"type": "compact_20260112"});
+        for (signed, keep_compact) in [(false, false), (false, true), (true, true)] {
+            let thinking = if signed {
+                json!({"type": "thinking", "thinking": "check", "signature": "sig_acct_12345678901234567890"})
+            } else {
+                json!({"type": "thinking", "thinking": "check"})
+            };
+            let mut edits = vec![clear.clone()];
+            if keep_compact {
+                edits.push(compact.clone());
+            }
+            let raw = serde_json::to_vec(&json!({
+                "model": "claude-opus-4-8",
+                "max_tokens": 64000,
+                "thinking": {"type": "adaptive", "display": "updates"},
+                "context_management": {"edits": edits},
+                "messages": [
+                    {"role": "user", "content": "Check the file"},
+                    {"role": "assistant", "content": [thinking,
+                        {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {}}]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]}
+                ]
+            }))
+            .unwrap();
+            let request = AnthropicWireParser
+                .parse_normalized(&raw, &HeaderMap::new())
+                .unwrap();
+            let out = CcNativeBuilder
+                .fill(&AttemptDraft::from_shared(Arc::new(request)), &ctx)
+                .unwrap();
+
+            assert_eq!(out.payload.thinking.is_some(), signed);
+            let expected = match (signed, keep_compact) {
+                (true, _) => Some(json!({"edits": edits})),
+                (false, true) => Some(json!({"edits": [compact]})),
+                (false, false) => None,
+            };
+            assert_eq!(out.payload.context_management, expected);
+        }
     }
 
     #[test]
@@ -9213,6 +9660,7 @@ mod tests {
             eager_input_streaming: None,
             cache_ttl: Some(CacheTtl::OneHour),
             cache_scope: None,
+            custom_tool: false,
             server_tool_type: None,
             raw_server_spec: None,
         });
@@ -9293,6 +9741,7 @@ mod tests {
             false,
         ));
         shm_req_tools.tools.push(FlatToolDef {
+            custom_tool: false,
             name: "read_file".to_owned(),
             description: Some("Read a file".to_owned()),
             input_schema: json!({"type": "object", "properties": {}}),
@@ -10821,5 +11270,115 @@ mod tests {
             json!({ "type": "ephemeral", "ttl": "5m" }),
             "cache_control (including ttl) must migrate back onto preceding tool_result"
         );
+    }
+
+    #[test]
+    fn cc_native_preserves_custom_tool_metadata_task_budget_and_compaction_open_loop_thinking() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        req.params.thinking = ThinkingMode::Adaptive { display: None };
+        req.passthrough.extra_fields.insert(
+            "output_config_task_budget".to_owned(),
+            json!({ "total": 50000 }),
+        );
+        req.tools.push(FlatToolDef {
+            custom_tool: false,
+            name: "run_sql".to_owned(),
+            description: Some("Query SQL".to_owned()),
+            input_schema: json!({ "type": "object", "properties": { "q": { "type": "string" } } }),
+            server_tool_type: None,
+            raw_server_spec: Some(json!({
+                "name": "run_sql",
+                "allowed_callers": ["code_execution_20250825"],
+                "input_examples": [{ "q": "SELECT 1" }]
+            })),
+            strict: None,
+            defer_loading: false,
+            eager_input_streaming: None,
+            cache_ttl: None,
+            cache_scope: None,
+        });
+        req.items = vec![
+            FlatItem::user_text(0, "continue after compaction"),
+            FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::Thinking {
+                    text: None,
+                    signature: None,
+                    sealed: Some(SealedBlob::Opaque {
+                        proto: VendorProto::Anthropic,
+                        payload: json!({ "type": "compaction", "content": "summary" }),
+                    }),
+                },
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::ToolCall {
+                    call_id: "toolu_1".to_owned(),
+                    name: "run_sql".to_owned(),
+                    args_json: "{\"q\":\"SELECT 1\"}".to_owned(),
+                    signature: None,
+                },
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+            FlatItem {
+                turn_index: 2,
+                role: FlatRole::User,
+                block: FlatBlock::ToolResult {
+                    call_id: "toolu_1".to_owned(),
+                    tool_name: Some("run_sql".to_owned()),
+                    output_text: "1".to_owned(),
+                    attachments: Vec::new(),
+                    loaded_tools: Vec::new(),
+                    is_error: false,
+                },
+                cache_ttl: None,
+                cache_scope: None,
+                block_boundary: false,
+                is_system_context: false,
+                readonly_protected: false,
+            },
+        ];
+        req.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-1");
+        let out = CcNativeBuilder
+            .fill_with_options(&draft, &ctx, &CcNativeBuildOptions::default())
+            .unwrap();
+
+        assert!(
+            out.payload.thinking.is_some(),
+            "leading compaction opaque block in open loop must not disable thinking"
+        );
+        let tools = out.payload.tools.as_ref().unwrap();
+        assert_eq!(
+            tools[0]["allowed_callers"],
+            json!(["code_execution_20250825"])
+        );
+        assert_eq!(tools[0]["input_examples"], json!([{ "q": "SELECT 1" }]));
+        assert_eq!(
+            out.payload.output_config.as_ref().unwrap()["task_budget"],
+            json!({ "total": 50000 })
+        );
+        let beta_hdr = out
+            .headers
+            .get("anthropic-beta")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(beta_hdr.contains(BETA_TASK_BUDGETS));
     }
 }

@@ -293,6 +293,7 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
         session_idle_ttl_seconds: 900,
       },
       gemini: {
+        attach_native_side_requests: true,
         pool: { accounts_per_daemon: 2 },
       },
       oauth: {
@@ -340,8 +341,8 @@ describe('P1-02: StickyPane copy distinguishes routing affinity from seat occupa
         onChange={() => {}}
       />
     )
-    expect(html).toContain('单轮结束即释放并发位')
-    expect(html).toContain('仅记忆 session → 实例路由亲和，不占并发位')
+    expect(html).toContain('单轮结束即释放会话占位')
+    expect(html).toContain('仅记忆 session → 实例路由亲和，不占会话占位')
     expect(html).toContain('协议 → 实例空闲超时')
     expect(html).not.toContain('session 占着的槽位跟这个绑定一起留')
     expect(html).not.toContain('也是请求结束后 session 继续占槽的时间')

@@ -47,7 +47,11 @@
   ],
   "rust_infra_crates": [
    "proxy-core",
-   "proxy-daemon"
+   "proxy-daemon",
+   "vm2-jscompat",
+   "vm2-core",
+   "vm2-jobs",
+   "vm2-store"
   ],
   "retained_python_runtime": [
    "scripts/claude-setup-token-pty.py",
@@ -123,7 +127,7 @@
    "id": "I1-inference",
    "phase": 1,
    "title": "Inference dataplane (Anthropic, OpenAI Chat/Responses, Gemini, Google AI Plan)",
-   "state": "node",
+   "state": "rust",
    "route_groups": ["inference"],
    "tables": [
     "request_attempts",
@@ -163,7 +167,11 @@
     "gateway-platform",
     "gateway-risk",
     "gateway-upstream",
-    "gateway-bin"
+    "gateway-bin",
+    "vm2-admission",
+    "vm2-review",
+    "vm2-risk",
+    "vm2-gate"
    ],
    "web_features": []
   },
@@ -171,7 +179,7 @@
    "id": "I2-scheduler-controller",
    "phase": 1,
    "title": "Scheduler controller (ConfigSnapshot compilation, telemetry loop, persistence drain)",
-   "state": "node",
+   "state": "rust",
    "route_groups": [],
    "tables": [
     "scheduler_credential_health_states",
@@ -199,7 +207,9 @@
     "credential-health",
     "scheduler-daemon",
     "gateway-store",
-    "gateway-bin"
+    "gateway-bin",
+    "vm2-sched-helpers",
+    "vm2-schedcfg"
    ],
    "web_features": ["pools"]
   },
@@ -217,8 +227,7 @@
     "src/lib/core/totp.mjs",
     "src/lib/http/web-dist.mjs"
    ],
-   "rust_crates": [],
-   "rust_planned_crates": ["cp-common", "cp-core"],
+   "rust_crates": ["vm2-panel"],
    "web_features": ["auth", "welcome", "overview", "account"]
   },
   {
@@ -236,8 +245,7 @@
     "src/lib/core/intercept.mjs",
     "src/lib/db/repos/settings-repo.mjs"
    ],
-   "rust_crates": [],
-   "rust_planned_crates": ["cp-config"],
+   "rust_crates": ["vm2-catalog"],
    "web_features": ["settings", "specs", "models"]
   },
   {
@@ -251,6 +259,7 @@
     "evidence_files",
     "jev_usage_events",
     "jev_usage_totals",
+    "policy_device_cooldowns",
     "refusal_device_blocks",
     "refusal_evidence_logs",
     "refusal_guards",
@@ -287,7 +296,6 @@
     "src/lib/db/repos/usage-logs-view.mjs"
    ],
    "rust_crates": ["gateway-store"],
-   "rust_planned_crates": ["cp-logs"],
    "web_features": ["logs", "statistics", "errors", "risk"]
   },
   {
@@ -316,7 +324,6 @@
     "src/lib/db/repos/users-repo.mjs"
    ],
    "rust_crates": ["gateway-store"],
-   "rust_planned_crates": ["cp-access"],
    "web_features": ["users", "keys"]
   },
   {
@@ -355,8 +362,7 @@
     "src/lib/db/repos/api-endpoints-repo.mjs",
     "src/lib/db/repos/proxies-repo.mjs"
    ],
-   "rust_crates": [],
-   "rust_planned_crates": ["cp-accounts"],
+   "rust_crates": ["vm2-monitors", "vm2-proxyprobe"],
    "web_features": ["proxies", "api-endpoints", "anthropic"]
   },
   {
@@ -374,6 +380,8 @@
     "src/lib/admin/backup-core.mjs",
     "src/lib/admin/backup-service.mjs",
     "src/lib/admin/backup-worker.mjs",
+    "src/lib/admin/codex-kernel-maintenance.mjs",
+    "src/lib/admin/codex-kernel-updates.json",
     "src/lib/admin/kernel-catalog.mjs",
     "src/lib/admin/notify.mjs",
     "src/lib/admin/notify/",
@@ -383,8 +391,7 @@
     "src/lib/db/repos/backup-repo.mjs",
     "src/lib/db/repos/notify-audit-repo.mjs"
    ],
-   "rust_crates": [],
-   "rust_planned_crates": ["cp-ops"],
+   "rust_crates": ["vm2-notify"],
    "web_features": ["database", "system", "wrap"]
   },
   {
@@ -407,8 +414,7 @@
     "src/lib/db/repos/codex-runtime-repo.mjs",
     "src/lib/db/repos/credential-lifecycles-repo.mjs"
    ],
-   "rust_crates": [],
-   "rust_planned_crates": ["cp-oauth"],
+   "rust_crates": ["vm2-oauth"],
    "web_features": ["import", "lifecycles"]
   },
   {
@@ -425,7 +431,7 @@
     "src/lib/admin/agy-panel.mjs",
     "src/lib/admin/crag-feature.mjs"
    ],
-   "rust_crates": ["gateway-bin"],
+   "rust_crates": ["gateway-bin", "vm2-gemini-admin"],
    "rust_planned_crates": ["cp-gemini"],
    "web_features": ["agy"]
   },
@@ -450,8 +456,7 @@
     "src/lib/admin/pricing.mjs",
     "src/lib/db/repos/redeem-codes-repo.mjs"
    ],
-   "rust_crates": [],
-   "rust_planned_crates": ["cp-billing"],
+   "rust_crates": ["vm2-crag"],
    "web_features": ["billing"]
   },
   {
@@ -479,6 +484,7 @@
     "src/lib/admin/vm-test-chat.mjs",
     "src/lib/admin/vm-test-preheat-window.mjs",
     "src/lib/admin/vm-test-schedule.mjs",
+    "src/lib/transport/codex-kernel-selection.mjs",
     "src/lib/transport/codex-kernel-supervisor.mjs",
     "src/lib/transport/kernel-watchdog.mjs",
     "src/lib/transport/rust-kernel-supervisor.mjs",
@@ -487,8 +493,14 @@
     "src/lib/db/repos/vm-pools-repo.mjs",
     "src/lib/db/repos/vms-repo.mjs"
    ],
-   "rust_crates": [],
-   "rust_planned_crates": ["cp-vm", "cp-cluster"],
+   "rust_crates": [
+    "vm2-slot",
+    "vm2-slotjobs",
+    "vm2-cluster",
+    "vm2-kernelops",
+    "vm2-hostports",
+    "vm2-jobports"
+   ],
    "web_features": ["vm", "fleet", "cluster", "afo"]
   }
  ]

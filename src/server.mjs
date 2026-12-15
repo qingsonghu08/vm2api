@@ -157,6 +157,12 @@ import { SchedulerPoolsRepo } from './lib/db/repos/scheduler-pools-repo.mjs'
 import { GeminiOwnersRepo } from './lib/db/repos/gemini-owners-repo.mjs'
 import { bootstrapSchedulerPools } from './lib/db/repos/scheduler-pools-repo.mjs'
 import { createSchedulerRuntime, formatNodeKey, parseNodeKey } from './lib/scheduler/scheduler-runtime.mjs'
+import {
+  createCodexQuotaCooldownRevalidation,
+  normalizeQuotaCooldownRevalidationConfig,
+} from './lib/scheduler/quota-cooldown-revalidation.mjs'
+import { queryOpenaiQuota } from './lib/oauth/openai-quota.mjs'
+import { codexUserAgentOverride, normalizeCodexRouting } from './lib/protocol/codex-route.mjs'
 import { createDailySessionGate } from './lib/pool/daily-session-gate.mjs'
 import { SettingsRepo } from './lib/db/repos/settings-repo.mjs'
 import { ApiEndpointStore } from './lib/admin/api-endpoints.mjs'
@@ -670,6 +676,7 @@ let cliNodeGuard = null
 let cragZombieGuard = null
 let deadSlotReaper = null
 let usageProbeMonitor = null
+let quotaCooldownRevalidationMonitor = null
 let geminiUsageProbeMonitor = null
 let warmupMonitor = null
 let catalogMonitor = null
@@ -737,6 +744,9 @@ const routingRt = createRoutingRuntime({
   },
   get usageProbeMonitor() {
     return usageProbeMonitor
+  },
+  get quotaCooldownRevalidationMonitor() {
+    return quotaCooldownRevalidationMonitor
   },
   get geminiUsageProbeMonitor() {
     return geminiUsageProbeMonitor
@@ -810,6 +820,9 @@ if (routingConfig.official_cc) {
 }
 routingConfig.health_probe = normalizeHealthProbeConfig(routingConfig.health_probe)
 routingConfig.usage_probe = normalizeUsageProbeConfig(routingConfig.usage_probe)
+routingConfig.quota_cooldown_revalidation = normalizeQuotaCooldownRevalidationConfig(
+  routingConfig.quota_cooldown_revalidation,
+)
 routingConfig.warmup = normalizeWarmupConfig(routingConfig.warmup)
 routingConfig.crag_zombie_guard = normalizeCragZombieGuardConfig(routingConfig.crag_zombie_guard)
 routingConfig.dead_slot_reap = normalizeDeadSlotReapConfig(routingConfig.dead_slot_reap)
@@ -1381,6 +1394,9 @@ backupService.onRestored(async (db) => {
   }
   routingConfig.health_probe = normalizeHealthProbeConfig(routingConfig.health_probe)
   routingConfig.usage_probe = normalizeUsageProbeConfig(routingConfig.usage_probe)
+  routingConfig.quota_cooldown_revalidation = normalizeQuotaCooldownRevalidationConfig(
+    routingConfig.quota_cooldown_revalidation,
+  )
   routingConfig.warmup = normalizeWarmupConfig(routingConfig.warmup)
   routingConfig.crag_zombie_guard = normalizeCragZombieGuardConfig(routingConfig.crag_zombie_guard)
   routingConfig.dead_slot_reap = normalizeDeadSlotReapConfig(routingConfig.dead_slot_reap)
@@ -1415,6 +1431,7 @@ backupService.onRestored(async (db) => {
   deadSlotReaper?.setConfig?.(routingConfig.dead_slot_reap)
   configureSlotCapacity(routingConfig.slot_capacity)
   usageProbeMonitor?.setConfig(routingConfig.usage_probe)
+  quotaCooldownRevalidationMonitor?.setConfig(routingConfig.quota_cooldown_revalidation)
   warmupMonitor?.setConfig(routingConfig.warmup)
   notifyMonitor?.setConfig(routingConfig.notify)
 
@@ -1890,6 +1907,7 @@ const handleKeySelf = createKeySelfHandler({
 // Issued tool calls outlive a restart, so returning long sessions keep their upstream cache prefix.
 const issuedToolReplayStore = createIssuedToolReplayStore({ dir: path.join(dataDir, 'issued-tool-replay') })
 const { handleProtocol, handleSearch, handleImages } = createHandleProtocol({
+  getAttemptsRepo: () => attemptsRepo,
   issuedToolReplayStore,
   // The public handler routes `/v1/messages` itself and answers in the Anthropic
   // shape. Rewriting req.url into the session path made the response carry
@@ -2305,6 +2323,30 @@ geminiUsageProbeMonitor = createGeminiPanelUsageProbeMonitor({
   getRoutingConfig: () => routingConfig,
 })
 geminiScheduler.usageProbeMonitor = geminiUsageProbeMonitor
+// A Codex slot that hit a quota window is parked until the reset the upstream announced,
+// which can be days out; this rechecks such a parked slot out of band and releases it as
+// soon as a fresh usage sample shows both windows recovered (see the module header).
+quotaCooldownRevalidationMonitor = createCodexQuotaCooldownRevalidation({
+  config: routingConfig.quota_cooldown_revalidation,
+  getSchedulerRuntime: () => schedulerRuntime || poolScheduler?.schedulerRuntime,
+  // Same read-only usage call as the panel's `POST /api/panel/vms/:id/probe`.
+  probeOne: (vmId) =>
+    queryOpenaiQuota({
+      projectRoot: cfg.paths.project,
+      vmId,
+      rotate: true,
+      policy: normalizeCodexRouting(routingConfig.codex).quota,
+      userAgent: codexUserAgentOverride(routingConfig) || '',
+      slotRegistry,
+      lifecycleTracker,
+    }),
+  accountQuota,
+  formatNodeKey,
+  logger: {
+    info: (line) => console.log(line),
+    warn: (line) => console.warn(line),
+  },
+})
 const handleGeminiPublic = createGeminiPublicHandler({
   json,
   readBody,
@@ -2477,6 +2519,9 @@ const handlePanel = createPanelHandler({
   get usageProbeMonitor() {
     return usageProbeMonitor
   },
+  get quotaCooldownRevalidationMonitor() {
+    return quotaCooldownRevalidationMonitor
+  },
   get geminiUsageProbeMonitor() {
     return geminiUsageProbeMonitor
   },
@@ -2593,6 +2638,9 @@ function stopLeaderJobs() {
   } catch {}
   try {
     usageProbeMonitor?.stop?.()
+  } catch {}
+  try {
+    quotaCooldownRevalidationMonitor?.stop?.()
   } catch {}
   try {
     geminiUsageProbeMonitor?.stop?.()
@@ -4043,6 +4091,11 @@ server.listen(cfg.port, cfg.host, () => {
       usageProbeMonitor?.start?.({ immediate: true })
     } catch (e) {
       console.warn('[usage-probe] start failed', e?.message || e)
+    }
+    try {
+      quotaCooldownRevalidationMonitor?.start?.({ immediate: true })
+    } catch (e) {
+      console.warn('[quota-cooldown-revalidation] start failed', e?.message || e)
     }
     try {
       warmupMonitor?.start?.()

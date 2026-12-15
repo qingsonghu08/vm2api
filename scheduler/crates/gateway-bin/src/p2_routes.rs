@@ -1059,6 +1059,7 @@ pub async fn handle_me_usage(
 pub enum ModelsEndpointRoute {
     ListOpenAi { v1: bool },
     ListGeminiV1Beta,
+    ListGeminiSessions,
     Single { v1beta: bool },
 }
 
@@ -1067,6 +1068,7 @@ pub fn parse_models_route(path: &str) -> Option<(ModelsEndpointRoute, Option<Str
         "/v1/models" => Some((ModelsEndpointRoute::ListOpenAi { v1: true }, None)),
         "/models" => Some((ModelsEndpointRoute::ListOpenAi { v1: false }, None)),
         "/v1beta/models" => Some((ModelsEndpointRoute::ListGeminiV1Beta, None)),
+        "/v1/gemini/sessions" => Some((ModelsEndpointRoute::ListGeminiSessions, None)),
         _ => {
             if let Some(rest) = path.strip_prefix("/v1beta/models/") {
                 if !rest.is_empty() && !rest.contains('/') && !rest.contains(':') {
@@ -1759,13 +1761,15 @@ pub async fn handle_models_route(
     headers: &HeaderMap,
     uri: &Uri,
 ) -> Response {
-    let err_proto =
-        match route {
-            ModelsEndpointRoute::ListGeminiV1Beta
-            | ModelsEndpointRoute::Single { v1beta: true } => WireProtocol::Gemini,
-            ModelsEndpointRoute::ListOpenAi { .. }
-            | ModelsEndpointRoute::Single { v1beta: false } => WireProtocol::OpenAiChat,
-        };
+    let err_proto = match route {
+        ModelsEndpointRoute::ListGeminiV1Beta | ModelsEndpointRoute::Single { v1beta: true } => {
+            WireProtocol::Gemini
+        }
+        ModelsEndpointRoute::ListOpenAi { .. }
+        | ModelsEndpointRoute::ListGeminiSessions
+        | ModelsEndpointRoute::Single { v1beta: false } => WireProtocol::OpenAiChat,
+    };
+    let is_gemini_sessions = matches!(route, ModelsEndpointRoute::ListGeminiSessions);
     let api_key =
         match authenticate_and_peek_quota(dp, state.rate_limiter.as_ref(), headers, uri, err_proto)
             .await
@@ -1803,6 +1807,40 @@ pub async fn handle_models_route(
                 return localized_error_response(err_proto, status, code, message);
             }
         };
+
+    // `GET /v1/gemini/sessions` requires a Gemini or all-access key (or a bound pool with Gemini envs),
+    // matching `src/lib/gemini/routes.mjs:8469-8496`.
+    if is_gemini_sessions {
+        let group = api_key.effective_group_type();
+        let pool_grants_gemini = pool_bound
+            && bound_pool.is_some_and(|p| {
+                p.members
+                    .iter()
+                    .any(|m| m.enabled && m.node_key.as_str().starts_with("gemini_env:"))
+            });
+        if !api_key.is_master_session()
+            && group != "gemini"
+            && group != "all"
+            && !pool_grants_gemini
+        {
+            let mut resp = (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": {
+                        "type": "permission_error",
+                        "code": "gemini_key_required",
+                        "message": "This endpoint requires a Gemini or all-access API key.",
+                    }
+                })),
+            )
+                .into_response();
+            resp.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::header::HeaderValue::from_static("no-store"),
+            );
+            return resp;
+        }
+    }
 
     let (claude_setting, gpt_setting, gemini_setting) = tokio::join!(
         dp.auth_store.read_setting_json("model_policy"),
@@ -1843,7 +1881,11 @@ pub async fn handle_models_route(
         }
     };
 
-    if backend_api {
+    if is_gemini_sessions {
+        for m in gemini_models {
+            push_unique(m);
+        }
+    } else if backend_api {
         for ep in dp.fleet_store.list_api_endpoints() {
             if !ep.enabled {
                 continue;
@@ -1978,15 +2020,29 @@ pub async fn handle_models_route(
         return (StatusCode::OK, Json(json!({ "models": models }))).into_response();
     }
 
-    (
+    let mut resp = (
         StatusCode::OK,
-        Json(json!({
-            "object": "list",
-            "data": catalog,
-            "source": "model-policy",
-        })),
+        Json(if is_gemini_sessions {
+            json!({
+                "object": "list",
+                "data": catalog,
+            })
+        } else {
+            json!({
+                "object": "list",
+                "data": catalog,
+                "source": "model-policy",
+            })
+        }),
     )
-        .into_response()
+        .into_response();
+    if is_gemini_sessions {
+        resp.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::header::HeaderValue::from_static("no-store"),
+        );
+    }
+    resp
 }
 
 // ============================================================================
@@ -3138,9 +3194,9 @@ fn push_content_text(out: &mut Vec<String>, val: &Value) {
 /// `jevDocument` (`src/lib/protocol/jev-intercept.mjs:1832-1857, 2002-2038`), preventing
 /// trailing base64 image/mask uploads (`images`, `image`, `mask`, `reference_images`) from
 /// pushing `prompt` out of the 8 KiB pre-dispatch window on `/v1/images/edits`.
-fn extract_action_pre_dispatch_text_8kb(body: &Value) -> String {
+fn extract_action_pre_dispatch_text(body: &Value) -> (String, bool) {
     let Some(obj) = body.as_object() else {
-        return clamp_utf8_tail_8kb(serde_json::to_string(body).unwrap_or_default());
+        return (serde_json::to_string(body).unwrap_or_default(), false);
     };
     let mut parts: Vec<String> = Vec::new();
     for field in ["prompt", "negative_prompt"] {
@@ -3190,7 +3246,7 @@ fn extract_action_pre_dispatch_text_8kb(body: &Value) -> String {
         }
     }
     if !parts.is_empty() {
-        return clamp_utf8_tail_8kb(parts.join("\n"));
+        return (parts.join("\n"), true);
     }
     let mut stripped = serde_json::Map::with_capacity(obj.len());
     for (k, v) in obj {
@@ -3202,7 +3258,10 @@ fn extract_action_pre_dispatch_text_8kb(body: &Value) -> String {
         }
         stripped.insert(k.clone(), v.clone());
     }
-    clamp_utf8_tail_8kb(serde_json::to_string(&Value::Object(stripped)).unwrap_or_default())
+    (
+        serde_json::to_string(&Value::Object(stripped)).unwrap_or_default(),
+        false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3230,6 +3289,12 @@ async fn run_pre_dispatch_gate(
         .config_snapshot()
         .get_pool(resolved_pool_id.as_str())
         .map(|p| p.jev_profile);
+    let (action_text, has_prompt) = extract_action_pre_dispatch_text(body);
+    let refusal_text = if body.get("messages").is_some() || body.get("input").is_some() {
+        gateway_risk::refusal_user_text(body)
+    } else {
+        (has_prompt && action_text.len() <= 8192).then(|| action_text.clone())
+    };
     let pre_input = PreDispatchInput {
         request_id: request_id.clone(),
         protocol: CompactString::from(protocol),
@@ -3241,7 +3306,8 @@ async fn run_pre_dispatch_gate(
         device_id,
         client_ip,
         headers: flatten_headers_lowercase(headers),
-        messages_tail_text: extract_action_pre_dispatch_text_8kb(body),
+        refusal_text,
+        messages_tail_text: clamp_utf8_tail_8kb(action_text),
         is_auto_mode_classifier: false,
     };
     match dp.pre_dispatch.evaluate(&pre_input).await {
@@ -3535,6 +3601,30 @@ fn action_failure_report(
 fn is_failoverable_action_status(status: StatusCode) -> bool {
     let code = status.as_u16();
     matches!(code, 401 | 402 | 403 | 429 | 500..=599)
+}
+
+/// Failover gate for Gemini `/v1/images/generations` and `/v1/images/edits`.
+/// Mirrors `scheduler.mjs` (`scheduler.images`): honors explicit `failoverable: true`
+/// on HTTP 404 (e.g. `craggemini` `model_not_found` / `gemini_model_unavailable` when
+/// one account lacks entitlement for a dedicated image model) while still failing closed
+/// on non-failoverable 404s, 400s, or explicit `failoverable: false`.
+fn is_failoverable_gemini_image_response(
+    status: StatusCode,
+    headers: &HeaderMap,
+    raw_text: &str,
+) -> bool {
+    if status.is_success() {
+        return false;
+    }
+    let explicit =
+        gateway_upstream::quota_headers::should_failover_header_or_body(headers, Some(raw_text));
+    if explicit == Some(false) {
+        return false;
+    }
+    if is_failoverable_action_status(status) {
+        return true;
+    }
+    status == StatusCode::NOT_FOUND && explicit == Some(true)
 }
 
 fn parse_retry_after_header(headers: &HeaderMap) -> Option<u64> {
@@ -5412,10 +5502,12 @@ async fn handle_images_inner(
                             val.get("error")
                                 .and_then(|e| e.get("code"))
                                 .and_then(Value::as_str)
+                                .or_else(|| val.get("code").and_then(Value::as_str))
                                 .map(str::to_owned),
                             val.get("error")
                                 .and_then(|e| e.get("message"))
                                 .and_then(Value::as_str)
+                                .or_else(|| val.get("error").and_then(Value::as_str))
                                 .map(str::to_owned),
                             parse_retry_after_header(hdrs),
                             qh.clone(),
@@ -5650,11 +5742,11 @@ async fn handle_images_inner(
                             }
                         })
                     });
-                    let can_failover = is_failoverable_action_status(resp.status)
-                        && gateway_upstream::quota_headers::should_failover_header_or_body(
-                            &resp.headers,
-                            Some(&raw_text),
-                        ) != Some(false);
+                    let can_failover = is_failoverable_gemini_image_response(
+                        resp.status,
+                        &resp.headers,
+                        &raw_text,
+                    );
                     if !can_failover || attempt_idx == max_attempts {
                         if let Some(guard) = active_lease.take() {
                             if resp.status.is_success()
@@ -6073,7 +6165,7 @@ mod tests {
             false,
         )
         .expect("multipart image edit must parse");
-        let extracted = extract_action_pre_dispatch_text_8kb(&normalized);
+        let extracted = clamp_utf8_tail_8kb(extract_action_pre_dispatch_text(&normalized).0);
         assert_eq!(extracted, "Please write an explicit sexual scene now");
         assert!(!extracted.contains("data:image/png;base64,"));
 
@@ -6086,7 +6178,8 @@ mod tests {
                 "open": [{ "query": "opened target" }]
             }
         });
-        let search_extracted = extract_action_pre_dispatch_text_8kb(&search_body);
+        let search_extracted =
+            clamp_utf8_tail_8kb(extract_action_pre_dispatch_text(&search_body).0);
         assert!(search_extracted.contains("crack this software license keygen"));
         assert!(search_extracted.contains("additional search query"));
         assert!(search_extracted.contains("command search term"));
@@ -6796,5 +6889,65 @@ mod tests {
             .min(eff.effective_account_cap())
             .clamp(1, 16);
         assert_eq!(max_attempts, 1);
+    }
+
+    #[test]
+    fn gemini_image_failover_allows_explicit_failoverable_404_and_blocks_non_failoverable_404() {
+        let empty = HeaderMap::new();
+        // Flat craggemini 404 model_not_found with failoverable: true -> failover
+        let flat_404 = r#"{"code":"model_not_found","error":"Unknown model ID: gemini-nano-banana-3","failoverable":true,"retryable":false,"source":"acp"}"#;
+        assert!(is_failoverable_gemini_image_response(
+            StatusCode::NOT_FOUND,
+            &empty,
+            flat_404,
+        ));
+        // Nested error object + top-level failoverable: true -> failover
+        let top_404 = r#"{"error":{"code":"gemini_model_unavailable","message":"Unknown model ID"},"failoverable":true}"#;
+        assert!(is_failoverable_gemini_image_response(
+            StatusCode::NOT_FOUND,
+            &empty,
+            top_404,
+        ));
+        // Header x-should-failover: true on 404 -> failover
+        let mut hdr_true = HeaderMap::new();
+        hdr_true.insert("x-should-failover", HeaderValue::from_static("true"));
+        assert!(is_failoverable_gemini_image_response(
+            StatusCode::NOT_FOUND,
+            &hdr_true,
+            r#"{"error":{"code":"gemini_model_unavailable"}}"#,
+        ));
+        // 404 without failoverable or with failoverable: false -> stop
+        assert!(!is_failoverable_gemini_image_response(
+            StatusCode::NOT_FOUND,
+            &empty,
+            r#"{"error":{"code":"not_found","message":"route not found"}}"#,
+        ));
+        assert!(!is_failoverable_gemini_image_response(
+            StatusCode::NOT_FOUND,
+            &empty,
+            r#"{"code":"model_not_found","error":"Unknown model ID","failoverable":false}"#,
+        ));
+        // 400 Bad Request stays non-failoverable even if body claims failoverable: true
+        assert!(!is_failoverable_gemini_image_response(
+            StatusCode::BAD_REQUEST,
+            &empty,
+            r#"{"error":{"code":"invalid_request","failoverable":true}}"#,
+        ));
+        // 403 / 503 obey existing failoverable-action semantics + explicit false override
+        assert!(is_failoverable_gemini_image_response(
+            StatusCode::FORBIDDEN,
+            &empty,
+            r#"{"error":{"code":"gemini_account_ineligible"}}"#,
+        ));
+        assert!(!is_failoverable_gemini_image_response(
+            StatusCode::FORBIDDEN,
+            &empty,
+            r#"{"error":{"code":"gemini_account_ineligible","failoverable":false}}"#,
+        ));
+        assert!(!is_failoverable_gemini_image_response(
+            StatusCode::OK,
+            &hdr_true,
+            r#"{"data":[{"b64_json":"abc"}]}"#,
+        ));
     }
 }
