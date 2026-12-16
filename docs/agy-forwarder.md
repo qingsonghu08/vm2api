@@ -9,7 +9,7 @@ client -> vm2api agy forwarder -> official agy process (one-shot or resident)
        -> agy-managed Google OAuth -> Google
 ```
 
-The implementation lives in `src/lib/agy-forwarder`. It is intentionally
+The implementation lives in `legacy/node/src/lib/agy-forwarder`. It is intentionally
 separate from the existing CRAGGemini native-payload channel.
 
 Local behavior changes, compatibility notes, test coverage and unresolved issues
@@ -61,7 +61,7 @@ on the administrator's behalf; neither mode imports or copies OAuth tokens.
 
 ## Embedded mode inside vm2api
 
-`src/server.mjs` builds the same forwarder in-process, so a normal vm2api
+`legacy/node/src/server.mjs` builds the same forwarder in-process, so a normal vm2api
 deployment does not need a second listener, a forwarding token, or a hand-copied
 login. `AGY_FORWARD_TOKEN` is only required for the standalone
 `npm run start:agy-forwarder` listener; embedded mode calls the request handler

@@ -14,12 +14,12 @@ RUN pnpm build
 FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS helpers
 ENV CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 WORKDIR /src
-COPY api-kernel/go.mod api-kernel/go.sum ./api-kernel/
-COPY redact/go.mod redact/go.sum ./redact/
-RUN cd api-kernel && go mod download && cd ../redact && go mod download
-COPY api-kernel/ ./api-kernel/
-COPY redact/ ./redact/
-RUN cd api-kernel && go build -buildvcs=false -trimpath -o /out/kin-api-kernel ./cmd/kin-api-kernel \
+COPY legacy/go/api-kernel/go.mod legacy/go/api-kernel/go.sum ./legacy/go/api-kernel/
+COPY legacy/go/redact/go.mod legacy/go/redact/go.sum ./legacy/go/redact/
+RUN cd legacy/go/api-kernel && go mod download && cd ../redact && go mod download
+COPY legacy/go/api-kernel/ ./legacy/go/api-kernel/
+COPY legacy/go/redact/ ./legacy/go/redact/
+RUN cd legacy/go/api-kernel && go build -buildvcs=false -trimpath -o /out/kin-api-kernel ./cmd/kin-api-kernel \
   && cd ../redact && go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/kin-redact ./cmd/kin-redact
 
 FROM --platform=linux/amd64 ${RUST_IMAGE} AS scheduler
@@ -27,9 +27,12 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends musl-tools \
   && rm -rf /var/lib/apt/lists/* \
   && rustup target add --toolchain "${RUST_VERSION}" x86_64-unknown-linux-musl
-WORKDIR /src/scheduler
-COPY scheduler/ ./
-COPY src/config/claude-code-spec.json /src/src/config/claude-code-spec.json
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rust-toolchain.toml mise.toml ./
+COPY crates/ ./crates/
+COPY config/claude-code-spec.json ./config/claude-code-spec.json
+COPY migrations/ ./migrations/
+COPY legacy/node/src/lib/admin/codex-kernel-updates.json ./legacy/node/src/lib/admin/codex-kernel-updates.json
 RUN RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo build --release --locked --bin kin-scheduler --bin kin-gateway \
   && CC_x86_64_unknown_linux_musl=musl-gcc \
      RUSTFLAGS="-C target-feature=+crt-static" \
@@ -54,7 +57,10 @@ COPY --from=docker:27-cli /usr/local/bin/docker /usr/local/bin/docker
 WORKDIR /opt/vm2api
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
-COPY src ./src
+COPY legacy/node/src ./legacy/node/src
+COPY legacy/scripts ./legacy/scripts
+COPY config/ /opt/vm2api/config/
+COPY migrations/ /opt/vm2api/migrations/
 COPY scripts ./scripts
 COPY VERSION CHANGELOG.md ./
 COPY deploy/payload.json ./deploy/payload.json
@@ -72,8 +78,10 @@ COPY --from=payload /payload/share/crag/ /opt/vm2api/image-crag/
 COPY scripts/docker-entrypoint.sh /usr/local/bin/vm2api-entrypoint
 RUN chmod 755 /usr/local/bin/vm2api-entrypoint /opt/vm2api/image-bin/* \
   && /opt/vm2api/image-bin/kin-proxy --version \
-  && rm -f /opt/vm2api/src/lib/oauth/auth.js \
-  && cp -a /opt/vm2api/src/config /opt/vm2api/image-config \
+  && rm -f /opt/vm2api/legacy/node/src/lib/oauth/auth.js \
+  && cp -a /opt/vm2api/config /opt/vm2api/image-config \
+  && mkdir -p /opt/vm2api/src/lib/db/pg \
+  && ln -s /opt/vm2api/migrations /opt/vm2api/src/lib/db/pg/pg-migrations \
   && mkdir -p /opt/vm2api/vms /opt/vm2api/data /opt/vm2api/bin /opt/vm2api/share
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \

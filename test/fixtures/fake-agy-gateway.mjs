@@ -24,6 +24,6 @@ if (args[0] === 'login' && args.includes('--status')) {
   process.exit(0)
 }
 
-const fake = path.join(here, '../../src/lib/agy-forwarder/test/fixtures/fake-agy.mjs')
+const fake = path.join(here, '../../legacy/node/src/lib/agy-forwarder/test/fixtures/fake-agy.mjs')
 const child = spawn(process.execPath, [fake, ...args], { stdio: 'inherit' })
 child.on('exit', (code) => process.exit(code ?? 0))

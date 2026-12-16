@@ -10,6 +10,35 @@
 - “测试通过”只代表当次自动化覆盖，不能替代账号级真实上游验证。
 - 涉及默认值、环境变量或密钥路由的变更，要同时更新 `docs/agy-forwarder.md`。
 
+## 2026-12-16 - 官方 2.0.213 同步与 2.0.213.1 版本
+
+### 官方更新合并
+
+- 将官方 `origin/main`（`v2.0.213`，`bf6bdebcf`）合并到 `vm-dev`，本地版本号更新为
+  `2.0.213.1`。
+- 官方本次将 Node 控制面迁移到 `legacy/node/src`，配置与数据库迁移提升到仓库根目录
+  `config/`、`migrations/`，并将 Rust workspace 提升到根目录。
+- 本地 AGY 改动同步迁移到新布局：`legacy/node/src/lib/agy-forwarder/`、
+  `legacy/node/src/lib/agy-installer/`、AGY 测试与 fixture 路径、`package.json`
+  脚本命令以及 `contracts/surfaces.json` 分类路径。
+- 合并保留原有 AGY 通道、面板、迁移编号修复和 `KIN_LEGACY_NODE=1` 部署约束。
+
+### 验证记录
+
+- `node scripts/ci/check-surfaces.mjs`：通过（12 surfaces，511 src files，83 scripts）。
+- `node scripts/ci/check-data-ownership.mjs`、`node scripts/ci/check-contracts.mjs`：
+  通过。
+- `node --test legacy/node/src/lib/agy-forwarder/test/*.test.mjs`：126 项，119 通过，
+  7 个真实账号/真实上游测试跳过，0 失败。
+- AGY 相关单元测试：82 项，79 通过，3 项因未设置 `VM2API_TEST_PG_URL` 在启动测试库时
+  失败；失败均为环境依赖，不是断言失败。
+- `pnpm -C web typecheck`：通过；AGY usage-readout 与 key-payload Web 测试：17/17
+  通过。
+- `legacy/node/test/e2e/agy-forwarder.e2e.test.mjs`：当前环境未提供 PostgreSQL 测试库，
+  启动网关失败，未完成端到端验证。
+- 当前环境无 Rust 工具链，未执行 Rust 编译/测试；`gateway-upstream` 本地差异已按新
+  crate 路径合并且无冲突。
+
 ## 2026-12-15 - 官方 2.0.208 同步、AGY 1.5.31 与迁移编号修复
 
 ### 官方更新合并

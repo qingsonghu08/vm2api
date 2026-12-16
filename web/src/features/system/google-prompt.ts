@@ -1,5 +1,10 @@
 import { PREVIEW_CALLER_SYSTEM } from '@/lib/persona-template'
 
+export const GOOGLE_PREVIEW_CALLER_SYSTEM = PREVIEW_CALLER_SYSTEM.replace(
+  '‹调用方 system›',
+  '‹调用方系统提示词›'
+)
+
 type Compat = Record<string, unknown>
 export type CragGeminiPersona = 'official_full' | 'zero'
 export type CragGeminiInboundSystemMode =
@@ -60,6 +65,57 @@ export const CRAGGEMINI_SYSTEM_PROMPT_TAG_RESERVED = [
   'workflows',
   'cli_overrides',
 ] as const
+
+/**
+ * SSOT mirror of `routing.compatibility.craggemini_custom_agent_profile`
+ * (`src/lib/gemini/inbound-system-policy.mjs`, Rust `gateway-sanitize::gemini_waf`,
+ * `test/fixtures/gemini-custom-agent-profile-golden.json`): the custom agent name used in
+ * zero-inject mode (`craggemini_persona_preset = zero`).
+ */
+export const CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT = 'coding-agent'
+export const CRAGGEMINI_CUSTOM_AGENT_PROFILE_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+export const CRAGGEMINI_CUSTOM_AGENT_PROFILE_RESERVED = [
+  'all',
+  'default',
+  'coordinator',
+  'zero',
+  'general',
+  'software',
+  'terminal',
+  'shell',
+  'coding',
+] as const
+export const CRAGGEMINI_CUSTOM_AGENT_PROFILE_FORBIDDEN_TOKENS = [
+  'crag',
+  'claude',
+  'anthropic',
+  'codex',
+  'openai',
+  'chatgpt',
+  'gpt-',
+  'gpt4',
+  'gpt5',
+  'cursor',
+  'cline',
+  'windsurf',
+  'copilot',
+  'aider',
+  'deepseek',
+  'kimi',
+  'qwen',
+  'minimax',
+  'grok',
+  'mistral',
+  'llama',
+  'workbuddy',
+  'opencode',
+  'openclaw',
+  'roocode',
+  'kilocode',
+] as const
+
+export type CragGeminiCustomAgentProfileProblemCode =
+  'format' | 'reserved' | 'brand'
 
 export const CRAGGEMINI_RULE_MAX_COUNT = 64
 export const CRAGGEMINI_RULE_ID_MAX = 64
@@ -163,6 +219,75 @@ export function cragGeminiSystemPromptTagFromCompat(
     return CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT
   }
   return candidate
+}
+
+/**
+ * Returns `null` when `value` is a usable custom agent name, otherwise a short machine reason:
+ * `format` | `reserved` | `brand`. Matches `test/fixtures/gemini-custom-agent-profile-golden.json`.
+ */
+export function cragGeminiCustomAgentProfileProblem(
+  value: unknown
+): CragGeminiCustomAgentProfileProblemCode | null {
+  const slug = typeof value === 'string' ? value.trim() : ''
+  if (!CRAGGEMINI_CUSTOM_AGENT_PROFILE_RE.test(slug)) return 'format'
+  if (
+    (CRAGGEMINI_CUSTOM_AGENT_PROFILE_RESERVED as readonly string[]).includes(
+      slug
+    ) ||
+    slug.startsWith('coordinator-')
+  ) {
+    return 'reserved'
+  }
+  if (
+    CRAGGEMINI_CUSTOM_AGENT_PROFILE_FORBIDDEN_TOKENS.some((tok) =>
+      slug.includes(tok)
+    )
+  ) {
+    return 'brand'
+  }
+  return null
+}
+
+/**
+ * Save/inline validation message for `routing.compatibility.craggemini_custom_agent_profile`.
+ * Blank / unset values return `null` because clearing restores the default `coding-agent`.
+ */
+export function cragGeminiCustomAgentProfileProblemMessage(
+  value: unknown
+): string | null {
+  if (value == null) return null
+  if (typeof value !== 'string') {
+    return '自定义 Agent 名称必须是文本'
+  }
+  const slug = value.trim()
+  if (!slug) return null
+  const reason = cragGeminiCustomAgentProfileProblem(slug)
+  if (reason === 'format') {
+    return '名称需以小写字母或数字开头，仅支持小写字母、数字、下划线或连字符，最长 64 字符'
+  }
+  if (reason === 'reserved') {
+    return '该名称为系统保留名称，请换一个名称'
+  }
+  if (reason === 'brand') {
+    return '名称不能包含第三方品牌或工具名，请换一个名称'
+  }
+  return null
+}
+
+/** Read-path normalizer: empty / invalid / reserved / brand-tainted values fall back to `coding-agent`. */
+export function normalizeCragGeminiCustomAgentProfile(value: unknown): string {
+  if (cragGeminiCustomAgentProfileProblem(value) !== null) {
+    return CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT
+  }
+  return (value as string).trim()
+}
+
+export function cragGeminiCustomAgentProfileFromCompat(
+  compat: Compat | undefined
+): string {
+  return normalizeCragGeminiCustomAgentProfile(
+    compat?.craggemini_custom_agent_profile
+  )
 }
 
 export function normalizeCragGeminiRule(
@@ -285,6 +410,13 @@ export function cragGeminiPromptProblem(
   ) {
     return `Google 全局系统提示词超过 ${CRAGGEMINI_SYSTEM_PROMPT_MAX} 字符`
   }
+  if (cragGeminiPersonaFromCompat(compat) === 'zero') {
+    const agentErr = cragGeminiCustomAgentProfileProblemMessage(
+      compat?.craggemini_custom_agent_profile
+    )
+    if (agentErr) return `Google 自定义 Agent 名称无效：${agentErr}`
+    return null
+  }
   const rawMode = compat?.craggemini_inbound_system_mode
   if (rawMode != null && String(rawMode).trim() !== '') {
     const mode = String(rawMode).trim().toLowerCase()
@@ -293,18 +425,21 @@ export function cragGeminiPromptProblem(
       mode !== 'strict_pure' &&
       mode !== 'keyword_replace'
     ) {
-      return `Google 入站系统提示词模式无效：${rawMode}`
+      return `Google 调用方系统提示词处理无效：${rawMode}`
     }
   }
   const rawPlacement = compat?.craggemini_system_placement
   if (rawPlacement != null && String(rawPlacement).trim() !== '') {
     const placement = String(rawPlacement).trim().toLowerCase()
     if (placement !== 'system_prompt_append' && placement !== 'contents') {
-      return `Google 系统提示词落位通道无效：${rawPlacement}`
+      return `Google 系统提示词注入位置无效：${rawPlacement}`
     }
   }
+  const tagIsVisible =
+    cragGeminiInboundModeFromCompat(compat) !== 'strict_pure' &&
+    cragGeminiSystemPlacementFromCompat(compat) === 'contents'
   const rawTag = compat?.craggemini_system_prompt_tag
-  if (rawTag != null && String(rawTag).trim() !== '') {
+  if (tagIsVisible && rawTag != null && String(rawTag).trim() !== '') {
     if (typeof rawTag !== 'string') {
       return `Google 系统提示词包装标签必须是字符串：${String(rawTag)}`
     }
@@ -378,37 +513,46 @@ export function buildGoogleRawJsonPayload(
   placement: CragGeminiSystemPlacement = 'contents',
   systemPromptTag: string = CRAGGEMINI_SYSTEM_PROMPT_TAG_DEFAULT
 ) {
+  const isZero = mode === 'zero'
+  const effectiveInboundMode: CragGeminiInboundSystemMode = isZero
+    ? 'default'
+    : inboundMode
   const trimmedGlobal = globalPrompt.trim()
   let callerSystem: string | undefined
   if (withCaller) {
-    if (inboundMode === 'strict_pure') {
+    if (effectiveInboundMode === 'strict_pure') {
       callerSystem = undefined
-    } else if (inboundMode === 'keyword_replace') {
-      const filtered = applyCragGeminiPreviewRules(PREVIEW_CALLER_SYSTEM, rules)
+    } else if (effectiveInboundMode === 'keyword_replace') {
+      const filtered = applyCragGeminiPreviewRules(
+        GOOGLE_PREVIEW_CALLER_SYSTEM,
+        rules
+      )
       callerSystem = filtered.trim() ? filtered : undefined
     } else {
-      callerSystem = PREVIEW_CALLER_SYSTEM
+      callerSystem = GOOGLE_PREVIEW_CALLER_SYSTEM
     }
   }
   const activeRules =
-    inboundMode === 'keyword_replace'
+    effectiveInboundMode === 'keyword_replace'
       ? rules.filter((r) => r.enabled && r.pattern.trim())
       : []
-  const placedInContents = placement === 'contents'
+  const placedInContents = !isZero && placement === 'contents'
 
   return {
     provider: 'google',
     mode,
-    ...(inboundMode !== 'default' ? { inbound_system_mode: inboundMode } : {}),
+    ...(effectiveInboundMode !== 'default'
+      ? { inbound_system_mode: effectiveInboundMode }
+      : {}),
     ...(placedInContents
       ? {
           system_placement: placement,
-          ...(inboundMode === 'strict_pure'
+          ...(effectiveInboundMode === 'strict_pure'
             ? { effective_placement: 'stripped' }
             : {}),
         }
       : {}),
-    ...(inboundMode === 'keyword_replace'
+    ...(effectiveInboundMode === 'keyword_replace'
       ? { active_rule_count: activeRules.length }
       : {}),
     system_prompt: {
@@ -416,6 +560,7 @@ export function buildGoogleRawJsonPayload(
         mode === 'official_full'
           ? '<Google 官方系统提示词与工作区规则（锁定原样）>'
           : null,
+      ...(isZero ? { target: 'custom_agent_system_prompt' } : {}),
       ...(trimmedGlobal ? { global_prompt: globalPrompt } : {}),
       ...(!placedInContents && callerSystem !== undefined
         ? { caller_system: callerSystem }
@@ -600,10 +745,10 @@ export const DEFAULT_GEMINI_WAF_CONFIG: GeminiWafSanitizerConfig = {
 export const GEMINI_WAF_QUICK_PRESETS: readonly GeminiWafQuickPreset[] = [
   {
     id: 'header',
-    title: '删除伪 Header 行',
-    description: '移除自定义计费或客户端遥测首部行',
+    title: '删除自定义计费头',
+    description: '移除请求中夹带的自定义计费或客户端统计行',
     rule: {
-      label: '删除伪 Header 行',
+      label: '删除自定义计费头',
       scope: 'prompt',
       pattern: 'x-custom-billing-header: *',
       replacement: '',
@@ -622,10 +767,10 @@ export const GEMINI_WAF_QUICK_PRESETS: readonly GeminiWafQuickPreset[] = [
   },
   {
     id: 'tools',
-    title: '清洗工具描述',
-    description: '仅清洗函数声明 description，不动工具名与参数结构',
+    title: '清理工具说明',
+    description: '仅清理工具文字说明，不动工具名称与参数结构',
     rule: {
-      label: '清洗工具描述',
+      label: '清理工具说明',
       scope: 'tools',
       pattern: 'Always invoke * automatically*',
       replacement: '',
@@ -893,10 +1038,16 @@ export function geminiWafConfigProblem(
 /** 保持 Google 面板文案干净，过滤内部内核/桥接代号。 */
 export function sanitizeGoogleUiText(text: string): string {
   return text
-    .replace(/\bcraggemini_inbound_system_mode\b/gi, '入站系统提示词模式')
+    .replace(/\.systemPrompt\.append/gi, '系统提示词区')
+    .replace(/contents\[0\]/gi, '首条用户消息前部')
+    .replace(/\bsystemInstruction\b/gi, '官方系统提示词区')
+    .replace(/custom agent 系统提示词(?:字段)?/gi, '系统提示词区')
+    .replace(/CLI 入站 system 提示词/gi, '调用方系统提示词')
+    .replace(/\bcraggemini_inbound_system_mode\b/gi, '调用方系统提示词处理')
     .replace(/\bcraggemini_system_prompt_rules\b/gi, '入站关键字规则')
-    .replace(/\bcraggemini_system_placement\b/gi, '系统提示词落位通道')
+    .replace(/\bcraggemini_system_placement\b/gi, '系统提示词注入位置')
     .replace(/\bcraggemini_system_prompt_tag\b/gi, '系统提示词包装标签')
+    .replace(/\bcraggemini_custom_agent_profile\b/gi, '自定义 Agent 名称')
     .replace(/antigravity[\s-]*官方/gi, 'Google 官方')
     .replace(/零[\s]*antigravity[\s]*身份/gi, '零官方身份')
     .replace(/antigravity/gi, 'Google 官方')

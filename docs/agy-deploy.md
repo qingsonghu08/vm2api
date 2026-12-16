@@ -96,7 +96,7 @@ AGY_MAX_SESSIONS_PER_KEY=24
   单进程常驻约 240 MB RSS，24 个约 5.8 GB，按宿主机内存调整。
 - AGY 安装和登录必须落在持久化卷里。没有挂载 `AGY_HOME` 时，容器重建会丢失登录态
   和已安装版本。
-- 容器内不要覆盖现有的 `src/config/routing.json`。该文件会从宿主机挂载，并参与
+- 容器内不要覆盖现有的 `config/routing.json`。该文件会从宿主机挂载，并参与
   sticky/session 策略。
 - 当前本地 AGY 通道由 Node 控制面处理，尚未接入 Rust `kin-gateway` 数据面。
   在官方 `v2.0.208+` 上部署时必须设置 `KIN_LEGACY_NODE=1`，否则默认的 Rust
@@ -153,7 +153,7 @@ docker compose \
   up -d vm2api
 ```
 
-不要覆盖现有 `data/`、`vms/`、`store/`、`bin/` 和 `src/config/`。如果宿主机的
+不要覆盖现有 `data/`、`vms/`、`store/`、`bin/` 和 `config/`。如果宿主机的
 构建能力较弱，可以在另一台 amd64 Docker 主机构建后用 `docker save` / `docker load`
 传输镜像。
 
@@ -240,7 +240,7 @@ Gemini 的 `generationConfig.thinkingConfig` 和 OpenAI 的 `reasoning_effort` �
 
 升级流程：
 
-1. 备份 `.env`、`data/`、`vms/`、`store/`、`bin/`、`src/config/` 和数据库。
+1. 备份 `.env`、`data/`、`vms/`、`store/`、`bin/`、`config/` 和数据库。
 2. 在独立构建目录拉取并构建新的固定 tag。
 3. 只重建 `vm2api` 控制面容器，保留 PostgreSQL、Redis 和数据卷。
 4. 在面板检查 AGY 安装状态、登录状态、模型目录和会话回收。
