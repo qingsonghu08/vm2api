@@ -22,6 +22,8 @@
   `legacy/node/src/lib/agy-installer/`、AGY 测试与 fixture 路径、`package.json`
   脚本命令以及 `contracts/surfaces.json` 分类路径。
 - 合并保留原有 AGY 通道、面板、迁移编号修复和 `KIN_LEGACY_NODE=1` 部署约束。
+- 将 `900_gemini_agy_channel.sql` 登记到 Rust `vm2-store` 的
+  `embedded_migrations.rs`，通过上游 `build.rs` 的迁移同步校验。
 
 ### 验证记录
 
