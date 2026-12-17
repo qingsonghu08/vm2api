@@ -1794,7 +1794,7 @@ impl SchedulerEngine {
         let mut telemetry_loaded = 0usize;
         for upd in &req.initial_telemetry {
             let rt = self.get_or_ensure_node_state(&upd.node_key);
-            rt.apply_telemetry_synced(upd);
+            rt.apply_telemetry_scoped_synced_at(upd, false, TelemetrySource::Full, now, None);
             self.schedule_node_wakeup_if_needed(&upd.node_key, now);
             if let Some(used) = upd.daily_sessions_used {
                 let acc_key = snap_ref
@@ -2303,8 +2303,13 @@ impl SchedulerEngine {
                 let st = rt.inner.lock();
                 admission::is_node_state_hard_unavailable(&st, node_cfg, now)
             };
-            let mut became_freer =
-                rt.apply_telemetry_scoped_synced(effective_upd, control_plane_only, source);
+            let mut became_freer = rt.apply_telemetry_scoped_synced_at(
+                effective_upd,
+                control_plane_only,
+                source,
+                now,
+                node_cfg.and_then(|node| node.account_session_key.as_ref()),
+            );
             if health_mode == CredentialHealthMode::Enforce
                 && (source == TelemetrySource::ControlPlane || gemini_full)
             {
@@ -3803,14 +3808,17 @@ impl SchedulerEngine {
                         if let Some(cand) =
                             admitted.iter().find(|c| c.node_key == stick.pinned_node)
                         {
-                            let migrate_off_429_sink = cand
-                                .restrict_reasons
-                                .contains(&scheduler_proto::RestrictReason::RateLimited429)
-                                && admitted.iter().any(|p| {
-                                    p.node_key != cand.node_key
-                                        && p.restricted_band == 0
-                                        && p.metrics.has_free_slot()
-                                });
+                            let migrate_off_429_sink = cand.restrict_reasons.iter().any(|r| {
+                                matches!(
+                                    r,
+                                    scheduler_proto::RestrictReason::RateLimited429
+                                        | scheduler_proto::RestrictReason::UpstreamOverloaded
+                                )
+                            }) && admitted.iter().any(|p| {
+                                p.node_key != cand.node_key
+                                    && p.restricted_band == 0
+                                    && p.metrics.has_free_slot()
+                            });
                             let migrate_off_standby = cand.member_role == MemberRole::Standby
                                 && !req.is_tool_continuation
                                 && admitted.iter().any(|p| {
@@ -4801,10 +4809,13 @@ impl SchedulerEngine {
                 && admitted.iter().all(|candidate| {
                     let mut without_in_flight = candidate.metrics;
                     without_in_flight.in_flight = 0;
+                    // Saturation split: pure concurrency saturation now reports
+                    // `ConcurrencyFull` (was the collapsed `SeatsFull` before the split),
+                    // so accept exactly that single reason.
                     !candidate.is_probe_one
                         && !candidate.is_ban_probe
                         && candidate.restrict_reasons.as_slice()
-                            == [scheduler_proto::RestrictReason::SeatsFull]
+                            == [scheduler_proto::RestrictReason::ConcurrencyFull]
                         && candidate.metrics.in_flight >= candidate.metrics.max_concurrency
                         && without_in_flight.has_free_slot()
                 });
@@ -5048,7 +5059,14 @@ impl SchedulerEngine {
             // Concurrency & kernel-saturation limit (SSOT: `node.capacity` already resolves
             // inherited tier defaults vs. per-slot overrides, matching `admission` / `live_snapshot`).
             let eff_max_concurrency = st.effective_max_concurrency(cap);
+            // A wrap kernel that reports `ready_slots == 0` has every resident process slot
+            // taken: a NEW session would be refused by the kernel itself with its local
+            // no-capacity 503. A session already resident on it (own sticky session continuing)
+            // still gets served by its own live process.
+            let kernel_slots_full =
+                !is_admin_pin && !continuing_own_session && now < st.kernel_full_until_ms();
             if (!is_admin_pin && st.kernel_busy)
+                || kernel_slots_full
                 || eff_max_concurrency == 0
                 || st.effective_in_flight() >= eff_max_concurrency
             {
@@ -7207,6 +7225,20 @@ impl SchedulerEngine {
         let snap = self.config.load();
         let dummy_pool = PoolConfig::default();
 
+        // Per-node session-gate waiter attribution: a busy gate pins its queue on the node
+        // its session is sticky to (the panel used to project the pool-level depth onto
+        // every member, so ten idle nodes all read "排队 10" while one node carried it).
+        let node_gate_waiters: DashMap<NodeKey, u32> = DashMap::new();
+        for (gate_key, busy, waiters) in self.session_gates.busy_gate_waiters() {
+            if !busy || waiters == 0 {
+                continue;
+            }
+            if let Some(stick) = self.session_sticks.get(&gate_key) {
+                *node_gate_waiters
+                    .entry(stick.pinned_node.clone())
+                    .or_insert(0) += waiters as u32;
+            }
+        }
         let mut nodes: Vec<LiveNodeSnapshot> = snap
             .raw
             .nodes
@@ -7323,11 +7355,16 @@ impl SchedulerEngine {
                         max_concurrency: cap.max_concurrency,
                         effective_max_concurrency: st.effective_max_concurrency(cap),
                         kernel_busy: st.kernel_busy,
+                        kernel_ready_slots: st.kernel_ready_slots_at(now),
                         active_sessions: occupied_sessions_count,
                         max_sessions: cap.max_sessions,
                         active_primary_sessions: occupied_primary_count,
                         max_primary_sessions: max_primary,
                         sessions,
+                        session_queue_depth: node_gate_waiters
+                            .get(&cfg.node_key)
+                            .map(|v| *v)
+                            .unwrap_or(0),
                         weight_tier,
                         sub_weight,
                         quota_util_5h_pct: st.effective_quota_5h_pct(now),
@@ -7381,11 +7418,13 @@ impl SchedulerEngine {
                         max_concurrency: cap.max_concurrency,
                         effective_max_concurrency: cap.max_concurrency,
                         kernel_busy: false,
+                        kernel_ready_slots: None,
                         active_sessions: 0,
                         max_sessions: cap.max_sessions,
                         active_primary_sessions: 0,
                         max_primary_sessions: max_primary,
                         sessions: Vec::new(),
+                        session_queue_depth: 0,
                         weight_tier,
                         sub_weight,
                         quota_util_5h_pct: 0.0,
@@ -7591,6 +7630,29 @@ impl SchedulerEngine {
             main_pools,
             health_breakers: Some(self.health_tracker.breaker_snapshot_json(now)),
         }
+    }
+
+    /// Whether `node_key` is present in the current config snapshot. Telemetry for an
+    /// unknown node is dropped by the scheduler anyway; the check lets callers bail out
+    /// before pushing a fact onto a node the account no longer backs.
+    pub fn node_configured(&self, node_key: &str) -> bool {
+        self.config.load().get_node(node_key).is_some()
+    }
+
+    /// Actual 5h / 7d observations for the current credential, in window order.
+    pub fn node_quota_samples(
+        &self,
+        node_key: &str,
+        account: &str,
+    ) -> [Option<crate::node_state::QuotaSample>; 2] {
+        let Some(rt) = self.nodes.get(node_key) else {
+            return [None; 2];
+        };
+        let st = rt.inner.lock();
+        if st.quota_sample_account.as_deref() != Some(account) {
+            return [None; 2];
+        }
+        st.quota_samples
     }
 
     /// Helper for tests & observability to inspect current in-flight count on a node.

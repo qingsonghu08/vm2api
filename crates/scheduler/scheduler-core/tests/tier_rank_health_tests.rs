@@ -679,6 +679,81 @@ async fn move_round_compensates_swrr_for_sticky_hits_and_clamps_overflow() {
 }
 
 #[tokio::test]
+async fn live_snapshot_attributes_session_queue_to_the_sticky_node_only() {
+    // Two identical nodes; session s_sticky pins to `a` after one committed turn.
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_q_attr"),
+        members: vec![
+            member("claude_vm:a", "a", MemberRole::Active, 1),
+            member("claude_vm:b", "b", MemberRole::Active, 2),
+        ],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![
+            node_cfg("claude_vm:a", "a", 5, 10, 4, 4),
+            node_cfg("claude_vm:b", "b", 5, 10, 4, 4),
+        ],
+        vec![],
+    );
+
+    // Establish the sticky pin on `a`.
+    let r0 = eng
+        .acquire(req("r0", "p_q_attr", "m", "s_sticky"))
+        .await
+        .unwrap();
+    let pinned = r0.selected_node.node_key.clone();
+    eng.commit(CommitRequest {
+        lease_id: r0.lease_id.clone(),
+    });
+    release_ok(&eng, &r0.lease_id);
+    let r1 = eng
+        .acquire(req("r1", "p_q_attr", "m", "s_sticky"))
+        .await
+        .unwrap();
+    assert_eq!(
+        r1.selected_node.node_key, pinned,
+        "session must stay pinned"
+    );
+
+    // A second turn of the same session now queues behind the in-flight holder.
+    let r2 = tokio::spawn({
+        let eng = eng.clone();
+        async move { eng.acquire(req("r2", "p_q_attr", "m", "s_sticky")).await }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let live = eng.live_snapshot();
+    let depth_of = |key: &str| {
+        live.nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == key)
+            .map(|n| n.session_queue_depth)
+            .unwrap_or(u32::MAX)
+    };
+    assert_eq!(
+        depth_of(pinned.as_str()),
+        1,
+        "the sticky node must carry the session-gate waiter"
+    );
+    let other = if pinned.as_str() == "claude_vm:a" {
+        "claude_vm:b"
+    } else {
+        "claude_vm:a"
+    };
+    assert_eq!(
+        depth_of(other),
+        0,
+        "an idle sibling must NOT inherit the queue (pool-level projection bug)"
+    );
+
+    drop(r2);
+    release_ok(&eng, &r1.lease_id);
+}
+
+#[tokio::test]
 async fn fill_ordered_and_balanced_intra_tier_strategies() {
     // 1. Fill: prefers loaded node that still has free capacity
     let pool_fill = PoolConfig {
@@ -4985,7 +5060,8 @@ async fn gemini_live_snapshot_does_not_false_flag_quota_exhausted_at_95pct_and_i
 async fn single_writer_telemetry_split_blocks_control_plane_clobber_and_preserves_legacy_default() {
     // 1. Build a ClaudeVm pool with daily_session_gate enabled (limit=5) so we verify
     //    5h quota, daily_sessions_used, kernel_busy, auth_dead, and proxy_ready end-to-end.
-    let vm1 = node_cfg("claude_vm:vm1", "vm1", 1, 10, 2, 4);
+    let mut vm1 = node_cfg("claude_vm:vm1", "vm1", 1, 10, 2, 4);
+    vm1.account_session_key = Some("claude_vm:vm1".into());
     let m1 = member("claude_vm:vm1", "vm1", MemberRole::Active, 1);
     let pool = PoolConfig {
         id: CompactString::const_new("p_sw"),
@@ -5040,6 +5116,7 @@ async fn single_writer_telemetry_split_blocks_control_plane_clobber_and_preserve
         .find(|n| n.node_key == "claude_vm:vm1")
         .unwrap();
     assert!((n_legacy.quota_util_5h_pct - 42.0).abs() < 0.01);
+    assert!(eng.node_quota_samples("claude_vm:vm1", "claude_vm:vm1")[0].is_none());
     assert!(n_legacy.kernel_busy);
 
     // 3. Enable dataplane ownership for `ClaudeVm`.
@@ -5091,6 +5168,10 @@ async fn single_writer_telemetry_split_blocks_control_plane_clobber_and_preserve
         .find(|n| n.node_key == "claude_vm:vm1")
         .unwrap();
     // DataPlane-owned dynamic fields MUST NOT be clobbered.
+    let [five, seven] = eng.node_quota_samples("claude_vm:vm1", "claude_vm:vm1");
+    assert_eq!(five.unwrap().used_pct, 88.0);
+    assert!(seven.is_none());
+    assert!(eng.node_quota_samples("claude_vm:vm1", "rebound")[0].is_none());
     assert!(
         n_after
             .unavailable_reasons
