@@ -1271,12 +1271,16 @@ pub fn parse_vm_package(
             _ => "anthropic".into(),
         },
     };
-    if platform != "anthropic" {
+    if platform != "anthropic" && platform != "openai" {
         return Err(PkgError {
             status: 409,
-            ..fail("credential_kind_mismatch", "只支持 Claude 槽位包")
+            ..fail(
+                "credential_kind_mismatch",
+                "只支持 Claude 或 OpenAI/Codex 槽位包",
+            )
         });
     }
+    let is_codex_pkg = platform == "openai";
     let has_id = vm
         .get("id")
         .is_some_and(|v| !v.is_null() && !v.to_js_string().is_empty());
@@ -1315,15 +1319,23 @@ pub fn parse_vm_package(
             Some(crate::kind::RuntimeKind::Kvm) => runtime_type = Some("kvm"),
             Some(crate::kind::RuntimeKind::Docker) => runtime_type = Some("docker"),
             Some(crate::kind::RuntimeKind::Host) => {
-                return Err(fail(
-                    "invalid_runtime_type",
-                    "仅 OpenAI/Codex 槽位支持宿主机服务模式",
-                ));
+                if is_codex_pkg {
+                    runtime_type = Some("host");
+                } else {
+                    return Err(fail(
+                        "invalid_runtime_type",
+                        "仅 OpenAI/Codex 槽位支持宿主机服务模式",
+                    ));
+                }
             }
             None => {
                 return Err(fail(
                     "invalid_runtime_type",
-                    "runtime_type 必须是 docker 或 kvm",
+                    if is_codex_pkg {
+                        "runtime_type 必须是 host、docker 或 kvm"
+                    } else {
+                        "runtime_type 必须是 docker 或 kvm"
+                    },
                 ));
             }
         }
@@ -1418,7 +1430,7 @@ pub fn parse_vm_package(
         d.get("environment")
             .filter(|_| d.contains_key("environment")),
     )?;
-    let credential = parse_credential(d.get("credential"), account.as_ref(), now_ms)?;
+    let credential = parse_credential(d.get("credential"), &platform, account.as_ref(), now_ms)?;
     let auth_raw = vm
         .get("auth_scheme")
         .filter(|v| v.truthy())
@@ -1441,13 +1453,24 @@ pub fn parse_vm_package(
     };
     let mut v = JsObject::new();
     v.set("name", name);
-    v.set("platform", "anthropic");
-    v.set("family", "claude");
+    v.set("platform", platform.as_str());
+    v.set("family", if is_codex_pkg { "codex" } else { "claude" });
     v.set(
         "runtime_type",
         runtime_type.map(JsValue::from).unwrap_or(JsValue::Null),
     );
-    v.set("kernel", kernel);
+    v.set(
+        "kernel",
+        if is_codex_pkg
+            && runtime_type != Some("docker")
+            && runtime_type != Some("kvm")
+            && !has_kernel
+        {
+            JsValue::Null
+        } else {
+            JsValue::from(kernel)
+        },
+    );
     let tz_set = !timezone.is_null();
     v.set("timezone", timezone);
     v.set(
@@ -1522,6 +1545,7 @@ pub fn parse_vm_package(
 
 fn parse_credential(
     raw: Option<&JsValue>,
+    platform: &str,
     account_meta: Option<&JsObject>,
     now_ms: i64,
 ) -> Result<Option<JsObject>, PkgError> {
@@ -1540,19 +1564,49 @@ fn parse_credential(
                 )
             });
         }
-        Some("openai") => {
+        Some("openai") if platform != "openai" => {
             return Err(PkgError {
                 status: 409,
                 ..fail("credential_kind_mismatch", "Claude 槽的包不能带 Codex 凭证")
             });
         }
-        Some(p) if p != "anthropic" => {
+        Some("anthropic") if platform != "anthropic" => {
+            return Err(PkgError {
+                status: 409,
+                ..fail("credential_kind_mismatch", "Codex 槽的包不能带 Claude 凭证")
+            });
+        }
+        Some(p) if p != platform => {
             return Err(PkgError {
                 status: 409,
                 ..fail("credential_kind_mismatch", "凭证平台与槽位不匹配")
             });
         }
         _ => {}
+    }
+    if platform == "openai" {
+        let mut accounts: Vec<JsValue> = Vec::new();
+        if let Some(JsValue::Array(items)) = r.get("accounts") {
+            for item in items {
+                if let Some(obj) = item.as_object() {
+                    if truthy(obj.get("access_token")) || truthy(obj.get("refresh_token")) {
+                        accounts.push(JsValue::Object(obj.clone()));
+                    }
+                }
+            }
+        } else if truthy(r.get("access_token")) || truthy(r.get("refresh_token")) {
+            accounts.push(JsValue::Object(r.clone()));
+        }
+        if accounts.is_empty() {
+            return Err(fail(
+                "credential_required",
+                "Codex 包需要 access_token 或 refresh_token",
+            ));
+        }
+        let mut out = JsObject::new();
+        out.set("platform", "openai");
+        out.set("accounts", JsValue::Array(accounts));
+        return Ok(Some(out));
     }
     let export = plain(r.get("export")).cloned().unwrap_or_else(|| r.clone());
     let source = match account_meta {
@@ -1660,24 +1714,37 @@ fn apply_policy(vm: &mut JsObject, p: &JsObject) {
 /// `applyTraits(vm, spec)`.
 fn apply_traits(vm: &mut JsObject, spec: &PackageSpec, now_iso: &str) {
     let t = &spec.vm;
-    vm.set("platform", "anthropic");
-    vm.set("family", "claude");
-    if !vm
-        .get("claude")
-        .is_some_and(|c| matches!(c, JsValue::Object(_)))
-    {
-        vm.set("claude", JsObject::new());
+    let is_codex = t.get("platform").and_then(JsValue::as_str) == Some("openai");
+    if is_codex {
+        crate::kind::stamp_vm_kind(vm, &JsValue::Object(t.clone()));
+    } else {
+        vm.set("platform", "anthropic");
+        vm.set("family", "claude");
+        if !vm
+            .get("claude")
+            .is_some_and(|c| matches!(c, JsValue::Object(_)))
+        {
+            vm.set("claude", JsObject::new());
+        }
+        vm.remove("codex");
+        vm.remove("codex_kernel");
     }
-    vm.remove("codex");
-    vm.remove("codex_kernel");
     if truthy(t.get("name")) {
         vm.set("name", t.get("name").cloned().unwrap_or(JsValue::Null));
     }
-    let k = or(&[t.get("kernel"), vm.get("kernel")])
-        .filter(|v| v.truthy())
-        .cloned()
-        .unwrap_or_else(|| JsValue::from(DEFAULT_KERNEL));
-    vm.set("kernel", k);
+    if is_codex && crate::kind::is_host_runtime(&JsValue::Object(vm.clone())) {
+        let k = or(&[t.get("kernel"), vm.get("kernel")])
+            .filter(|v| v.truthy())
+            .cloned()
+            .unwrap_or(JsValue::Null);
+        vm.set("kernel", k);
+    } else {
+        let k = or(&[t.get("kernel"), vm.get("kernel")])
+            .filter(|v| v.truthy())
+            .cloned()
+            .unwrap_or_else(|| JsValue::from(DEFAULT_KERNEL));
+        vm.set("kernel", k);
+    }
     if truthy(t.get("timezone")) {
         let tz = t.get("timezone").cloned().unwrap_or(JsValue::Null);
         vm.set("timezone", tz.clone());
@@ -1849,6 +1916,12 @@ fn apply_schedule(vm: &mut JsObject, spec: &PackageSpec, has_credential: bool, n
 fn credential_present(spec: &PackageSpec, vm: &JsObject) -> bool {
     if spec.credential.is_some() {
         return true;
+    }
+    if crate::kind::is_codex_vm(&JsValue::Object(vm.clone())) {
+        let c = vm.get("codex");
+        return truthy(c.and_then(|c| c.get("has_access")))
+            || truthy(c.and_then(|c| c.get("has_refresh")))
+            || truthy(vm.get("has_token"));
     }
     let c = vm.get("claude");
     ["has_access", "has_refresh", "has_api_key"]
@@ -2302,6 +2375,21 @@ pub trait PackageCredentials: Send + Sync {
         opts: &WriteOptions,
         refuse_if_newer: bool,
     ) -> Result<Option<PathBuf>, vm2_oauth::mode::CodedError>;
+
+    /// Codex packages (`writeCodexPackageCredential`): hand the first account to the shared
+    /// Codex kernel, the single writer of `codex-credentials.json` in ABI 2 shared mode
+    /// (`upsertSharedCodexAccount` + `CredentialPut`). `Ok(true)`: the kernel committed it and
+    /// the commit must not write the file. `Ok(false)`: no shared kernel serves the slot
+    /// (per-slot mode, kernel unavailable), so the commit writes the file itself. Default: no
+    /// shared kernel.
+    fn write_codex(
+        &self,
+        _vm_id: &str,
+        _vm: &JsObject,
+        _account: &JsObject,
+    ) -> Result<bool, PkgError> {
+        Ok(false)
+    }
 }
 
 /// [`PackageCredentials`] without the coordinator's locks: unit tests and offline tools only
@@ -2377,6 +2465,15 @@ pub trait PackageIdentity: Send + Sync {
     fn seed_fresh_home(&self, vm: &JsObject);
     /// `slotRegistry.ensureSlot(...)` → `(slot_code, slot_seq)`.
     fn ensure_slot(&self, id: &str, display_name: Option<&str>) -> Option<(String, f64)>;
+    /// `slotRegistry.ensureSlot({ rawId, provider, displayName })` → `(slot_code, slot_seq)`.
+    fn ensure_slot_for_provider(
+        &self,
+        id: &str,
+        _provider: &str,
+        display_name: Option<&str>,
+    ) -> Option<(String, f64)> {
+        self.ensure_slot(id, display_name)
+    }
     /// `lifecycleTracker.recordEvent` / `onCredentialLoaded` (Node object shapes).
     fn lifecycle(&self, event: JsObject);
 }
@@ -2557,10 +2654,19 @@ impl PackageCommit<'_> {
             });
         }
         let env = spec.environment.clone().unwrap_or_default();
+        let pkg_is_codex = spec.vm.get("platform").and_then(JsValue::as_str) == Some("openai");
+        let pkg_provider = if pkg_is_codex { "openai" } else { "anthropic" };
         let create_runtime = or(&[spec.vm.get("runtime_type"), env.get("runtime_type")])
             .filter(|v| v.truthy())
             .map(JsValue::to_js_string)
-            .unwrap_or_else(|| "docker".into());
+            .unwrap_or_else(|| {
+                if pkg_is_codex {
+                    "host".into()
+                } else {
+                    "docker".into()
+                }
+            });
+        let host_codex_create = pkg_is_codex && create_runtime == "host";
         let imported_identity = spec.environment.is_some()
             && (env.contains_key("computer_files")
                 || env.contains_key("fingerprint")
@@ -2575,7 +2681,7 @@ impl PackageCommit<'_> {
         let mut vm: JsObject;
         let mut created_files = false;
         if create {
-            let generated = if imported_identity {
+            let generated = if imported_identity || host_codex_create {
                 None
             } else {
                 let k = or(&[spec.vm.get("kernel")])
@@ -2591,10 +2697,15 @@ impl PackageCommit<'_> {
                 )?)
             };
             created_files = generated.is_some();
-            let mut machine = self.identity.machine_spec(&create_runtime);
-            if let Some(m) = plain(env.get("machine")) {
-                machine.assign(m);
-            }
+            let machine = if host_codex_create {
+                None
+            } else {
+                let mut m = self.identity.machine_spec(&create_runtime);
+                if let Some(ov) = plain(env.get("machine")) {
+                    m.assign(ov);
+                }
+                Some(m)
+            };
             let imported_fp = plain(env.get("fingerprint")).cloned();
             vm = JsObject::new();
             vm.set("id", id.as_str());
@@ -2607,10 +2718,17 @@ impl PackageCommit<'_> {
             vm.set("status", "stopped");
             vm.set(
                 "kernel",
-                or(&[spec.vm.get("kernel")])
-                    .filter(|v| v.truthy())
-                    .cloned()
-                    .unwrap_or_else(|| JsValue::from(DEFAULT_KERNEL)),
+                if host_codex_create {
+                    or(&[spec.vm.get("kernel")])
+                        .filter(|v| v.truthy())
+                        .cloned()
+                        .unwrap_or(JsValue::Null)
+                } else {
+                    or(&[spec.vm.get("kernel")])
+                        .filter(|v| v.truthy())
+                        .cloned()
+                        .unwrap_or_else(|| JsValue::from(DEFAULT_KERNEL))
+                },
             );
             let tz = generated
                 .as_ref()
@@ -2689,11 +2807,15 @@ impl PackageCommit<'_> {
                 "runtime",
                 JsObject::new().with("type", create_runtime.as_str()),
             );
-            vm.set("machine", machine);
-            vm.set(
-                "machine_profile_opt_in",
-                env.contains_key("machine_profile") || !imported_identity,
-            );
+            if let Some(m) = machine {
+                vm.set("machine", m);
+            }
+            if !pkg_is_codex {
+                vm.set(
+                    "machine_profile_opt_in",
+                    env.contains_key("machine_profile") || !imported_identity,
+                );
+            }
             vm.set(
                 "owner_user_id",
                 effective_owner
@@ -2756,7 +2878,7 @@ impl PackageCommit<'_> {
                     ..fail("remote_unsupported", "集群节点上的虚拟机不能用包写回")
                 });
             }
-            if crate::kind::is_codex_vm(&JsValue::Object(vm.clone())) {
+            if crate::kind::is_codex_vm(&JsValue::Object(vm.clone())) != pkg_is_codex {
                 return Err(PkgError {
                     status: 409,
                     ..fail("credential_kind_mismatch", "不能把包写到不同平台的槽")
@@ -2928,7 +3050,11 @@ impl PackageCommit<'_> {
                 }
             }
             if create {
-                self.identity.seed_fresh_home(&vm);
+                if host_codex_create {
+                    let _ = fs::create_dir_all(slot_dir.join("run"));
+                } else {
+                    self.identity.seed_fresh_home(&vm);
+                }
             }
             if let Some(profile) = env.get("claude_profile") {
                 let oauth = spec.credential.as_ref().and_then(|c| plain(c.get("oauth")));
@@ -3066,18 +3192,27 @@ impl PackageCommit<'_> {
                 .write(&id, &saved)
                 .map_err(|e| fail("vm_write_failed", &e.to_string()))?;
             let email_of = |s: &JsObject| {
-                s.get("claude")
-                    .and_then(|c| c.get("email"))
-                    .filter(|v| v.truthy())
-                    .or_else(|| {
-                        spec.credential
-                            .as_ref()
-                            .and_then(|c| c.get("oauth"))
-                            .and_then(|o| o.get("email"))
-                            .filter(|v| v.truthy())
-                    })
-                    .cloned()
-                    .unwrap_or(JsValue::Null)
+                if pkg_is_codex {
+                    s.get("codex")
+                        .and_then(|c| c.get("email"))
+                        .filter(|v| v.truthy())
+                        .or_else(|| s.get("email").filter(|v| v.truthy()))
+                        .cloned()
+                        .unwrap_or(JsValue::Null)
+                } else {
+                    s.get("claude")
+                        .and_then(|c| c.get("email"))
+                        .filter(|v| v.truthy())
+                        .or_else(|| {
+                            spec.credential
+                                .as_ref()
+                                .and_then(|c| c.get("oauth"))
+                                .and_then(|o| o.get("email"))
+                                .filter(|v| v.truthy())
+                        })
+                        .cloned()
+                        .unwrap_or(JsValue::Null)
+                }
             };
             if let Some(p) = prev_pending.filter(|_| {
                 !saved
@@ -3100,7 +3235,7 @@ impl PackageCommit<'_> {
                 let mut ev = JsObject::new();
                 ev.set("kind", "record_event");
                 ev.set("slotId", id.as_str());
-                ev.set("provider", "anthropic");
+                ev.set("provider", pkg_provider);
                 ev.set(
                     "slotCode",
                     saved
@@ -3134,8 +3269,9 @@ impl PackageCommit<'_> {
                 );
                 self.identity.lifecycle(ev);
             }
-            let ensured = self.identity.ensure_slot(
+            let ensured = self.identity.ensure_slot_for_provider(
                 &id,
+                pkg_provider,
                 (!(create && !explicit_name))
                     .then(|| saved.get("name").map(JsValue::to_js_string))
                     .flatten()
@@ -3269,7 +3405,7 @@ impl PackageCommit<'_> {
         }
     }
 
-    /// `writeCredential(projectRoot, id, vm, spec, opts)` (Claude).
+    /// `writeCredential(projectRoot, id, vm, spec, opts)` (Claude and Codex).
     fn write_credential(
         &self,
         id: &str,
@@ -3279,6 +3415,60 @@ impl PackageCommit<'_> {
         swapped: bool,
         claude_profile: Option<&JsValue>,
     ) -> Result<(), PkgError> {
+        if cred.get("platform").and_then(JsValue::as_str) == Some("openai") {
+            let accounts = match cred.get("accounts") {
+                Some(JsValue::Array(items)) => items.clone(),
+                _ => Vec::new(),
+            };
+            // ABI 2 single-writer red line: in shared mode the kernel commits the credential.
+            let via_kernel = match accounts.first().and_then(JsValue::as_object) {
+                Some(first) => self.credentials.write_codex(id, record, first)?,
+                None => false,
+            };
+            if !via_kernel {
+                let cred_path = self.vms_dir().join(id).join("codex-credentials.json");
+                if let Some(parent) = cred_path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let mut doc = JsObject::new();
+                doc.set("accounts", JsValue::Array(accounts.clone()));
+                let text = format!("{}\n", jsjson::stringify_pretty(&JsValue::Object(doc)));
+                crate::vm_file::write_atomic_text(&cred_path.to_string_lossy(), &text, Some(0o600))
+                    .map_err(|e| fail("credential_write_failed", &e.to_string()))?;
+            }
+            if let Some(first) = accounts.first().and_then(JsValue::as_object) {
+                let mut codex = plain(record.get("codex")).cloned().unwrap_or_default();
+                codex.set("has_access", truthy(first.get("access_token")));
+                codex.set("has_refresh", truthy(first.get("refresh_token")));
+                if let Some(v) = first.get("email").filter(|v| v.truthy()) {
+                    codex.set("email", v.clone());
+                    record.set("email", v.clone());
+                }
+                if let Some(v) = first.get("chatgpt_account_id").filter(|v| v.truthy()) {
+                    codex.set("chatgpt_account_id", v.clone());
+                }
+                if let Some(v) = first.get("chatgpt_plan_type").filter(|v| v.truthy()) {
+                    codex.set("chatgpt_plan_type", v.clone());
+                }
+                if let Some(v) = first
+                    .get("chatgpt_subscription_active_until")
+                    .filter(|v| v.truthy())
+                {
+                    codex.set("chatgpt_subscription_active_until", v.clone());
+                }
+                let exp = crate::engine::js_number(first.get("expires_at"));
+                if exp.is_finite() && exp > 0.0 {
+                    codex.set("expires_at", exp);
+                }
+                codex.set("source", "vm_package_import");
+                record.set("codex", codex);
+                record.set("updated_at", iso_from_ms(self.now_ms));
+                self.store
+                    .write(id, record)
+                    .map_err(|e| fail("vm_write_failed", &e.to_string()))?;
+            }
+            return Ok(());
+        }
         let oauth = plain(cred.get("oauth")).cloned().unwrap_or_default();
         let mut to_write = oauth.clone();
         let had_opt_in = record.get("machine_profile_opt_in") == Some(&JsValue::Bool(true));
@@ -3447,5 +3637,222 @@ fn sync_reseed_nonce(vm: &mut JsObject, mp: &JsObject, clear_when_empty: bool) {
         vm.set("profile_reseed_nonce", n);
     } else if clear_when_empty {
         vm.remove("profile_reseed_nonce");
+    }
+}
+
+#[cfg(test)]
+mod codex_credential_writer_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct NoExit;
+    impl PackageExit for NoExit {
+        fn exists(&self, _: &str) -> bool {
+            unreachable!()
+        }
+        fn find_socks_owner(&self, _: &JsObject) -> Option<Option<String>> {
+            unreachable!()
+        }
+        fn attach_socks(
+            &self,
+            _: &str,
+            _: &JsObject,
+            _: Option<&str>,
+        ) -> Result<(String, bool), (String, String)> {
+            unreachable!()
+        }
+        fn attach_local(&self, _: &str) -> Result<String, (String, String)> {
+            unreachable!()
+        }
+        fn attach_override(&self, _: &str, _: &str) -> Result<String, (String, String)> {
+            unreachable!()
+        }
+        fn attach_allocate(&self, _: &str, _: Option<&str>) -> Result<String, (String, String)> {
+            unreachable!()
+        }
+        fn detach(&self, _: &str) {
+            unreachable!()
+        }
+        fn rollback_create(&self, _: &str, _: Option<&str>) {
+            unreachable!()
+        }
+    }
+
+    struct NoIdentity;
+    impl PackageIdentity for NoIdentity {
+        fn computer_pack(
+            &self,
+            _: &str,
+            _: &str,
+            _: &JsValue,
+            _: &JsValue,
+            _: &str,
+        ) -> Result<JsObject, PkgError> {
+            unreachable!()
+        }
+        fn machine_spec(&self, _: &str) -> JsObject {
+            unreachable!()
+        }
+        fn restore_machine_profile(
+            &self,
+            _: &JsObject,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: &str,
+        ) -> Option<JsObject> {
+            unreachable!()
+        }
+        fn project_profile(&self, _: &JsObject, _: &JsObject) -> JsObject {
+            unreachable!()
+        }
+        fn ensure_profile(&self, _: &mut JsObject, _: Option<&str>, _: Option<&str>) {
+            unreachable!()
+        }
+        fn kernel_supports_profile(&self, _: &JsObject) -> bool {
+            unreachable!()
+        }
+        fn sync_claude_profile(&self, _: &JsObject, _: bool) {
+            unreachable!()
+        }
+        fn seed_fresh_home(&self, _: &JsObject) {
+            unreachable!()
+        }
+        fn ensure_slot(&self, _: &str, _: Option<&str>) -> Option<(String, f64)> {
+            unreachable!()
+        }
+        fn lifecycle(&self, _: JsObject) {
+            unreachable!()
+        }
+    }
+
+    /// A shared Codex kernel stand-in: answers `committed` and records what it was handed.
+    struct KernelCredentials {
+        committed: Result<bool, PkgError>,
+        seen: Mutex<Vec<(String, String)>>,
+    }
+    impl PackageCredentials for KernelCredentials {
+        fn write(
+            &self,
+            _: &str,
+            _: &Path,
+            _: &serde_json::Value,
+            _: &WriteOptions,
+            _: bool,
+        ) -> Result<Option<PathBuf>, vm2_oauth::mode::CodedError> {
+            unreachable!("a Codex package never writes the Claude credential file")
+        }
+        fn write_codex(
+            &self,
+            vm_id: &str,
+            _vm: &JsObject,
+            account: &JsObject,
+        ) -> Result<bool, PkgError> {
+            let at = account
+                .get("access_token")
+                .map(JsValue::to_js_string)
+                .unwrap_or_default();
+            self.seen.lock().unwrap().push((vm_id.to_owned(), at));
+            self.committed.clone()
+        }
+    }
+
+    fn codex_cred() -> JsObject {
+        let mut acct = JsObject::new();
+        acct.set("access_token", "at-pkg");
+        acct.set("refresh_token", "rt-pkg");
+        acct.set("email", "pkg@example.invalid");
+        let mut cred = JsObject::new();
+        cred.set("platform", "openai");
+        cred.set("accounts", JsValue::Array(vec![JsValue::Object(acct)]));
+        cred
+    }
+
+    fn run(
+        committed: Result<bool, PkgError>,
+    ) -> (Result<(), PkgError>, PathBuf, JsObject, KernelCredentials) {
+        let root = std::env::temp_dir().join(format!(
+            "vm2-slot-pkg-codex-{}",
+            crate::lifecycle::power::uuid_v4()
+        ));
+        fs::create_dir_all(root.join("vms")).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+        let store = crate::vm_file::VmStore::new(
+            root_str.clone(),
+            std::sync::Arc::new(crate::util::FixedClock(1_700_000_000_000)),
+        );
+        let creds = KernelCredentials {
+            committed,
+            seen: Mutex::new(Vec::new()),
+        };
+        let mut record = JsObject::new();
+        record.set("id", "vm-pkg-01");
+        record.set("platform", "openai");
+        store.write("vm-pkg-01", &record).unwrap();
+        let commit = PackageCommit {
+            project_root: &root_str,
+            store: &store,
+            exit: &NoExit,
+            identity: &NoIdentity,
+            credentials: &creds,
+            now_ms: 1_700_000_000_000,
+        };
+        let home = root.join("vms").join("vm-pkg-01").join("cli-home");
+        let out =
+            commit.write_credential("vm-pkg-01", &home, &mut record, &codex_cred(), false, None);
+        let cred_path = root
+            .join("vms")
+            .join("vm-pkg-01")
+            .join("codex-credentials.json");
+        (out, cred_path, record, creds)
+    }
+
+    #[test]
+    fn shared_kernel_commits_the_codex_package_credential_and_the_commit_does_not_write_it() {
+        let (out, cred_path, record, creds) = run(Ok(true));
+        out.unwrap();
+        assert_eq!(
+            *creds.seen.lock().unwrap(),
+            [("vm-pkg-01".to_owned(), "at-pkg".to_owned())]
+        );
+        assert!(
+            !cred_path.exists(),
+            "single writer: the kernel owns codex-credentials.json"
+        );
+        let codex = plain(record.get("codex")).unwrap();
+        assert!(truthy(codex.get("has_access")) && truthy(codex.get("has_refresh")));
+        assert_eq!(
+            codex.get("source").map(JsValue::to_js_string).as_deref(),
+            Some("vm_package_import")
+        );
+        let _ = fs::remove_dir_all(cred_path.ancestors().nth(3).unwrap());
+    }
+
+    #[test]
+    fn without_a_shared_kernel_the_commit_writes_the_codex_package_credential() {
+        let (out, cred_path, _record, creds) = run(Ok(false));
+        out.unwrap();
+        assert_eq!(creds.seen.lock().unwrap().len(), 1);
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cred_path).unwrap()).unwrap();
+        assert_eq!(doc["accounts"][0]["access_token"], "at-pkg");
+        let _ = fs::remove_dir_all(cred_path.ancestors().nth(3).unwrap());
+    }
+
+    #[test]
+    fn a_kernel_refusal_fails_the_import_and_writes_nothing() {
+        let refusal = PkgError {
+            status: 409,
+            code: "generation_conflict".into(),
+            message: "conflict".into(),
+        };
+        let (out, cred_path, record, _creds) = run(Err(refusal.clone()));
+        assert_eq!(out.unwrap_err(), refusal);
+        assert!(!cred_path.exists());
+        assert!(
+            record.get("codex").is_none(),
+            "no credential mirrored on failure"
+        );
+        let _ = fs::remove_dir_all(cred_path.ancestors().nth(3).unwrap());
     }
 }

@@ -17,6 +17,7 @@ pub mod vm_codex;
 
 use crate::codex_cooldown_revalidation::CodexCooldownRevalidator;
 use crate::codex_supervisor::CodexKernelSupervisor;
+use crate::cp_routes::codex_cred_runtime::GptPolicyCache;
 use crate::handover::HandoverCoordinator;
 use axum::routing::MethodRouter;
 use reqwest::Client;
@@ -47,6 +48,7 @@ pub struct CpRoutesState {
     pub vm_store: Arc<VmStore>,
     pub routing: Arc<RoutingRuntime>,
     pub policy_store: Arc<PolicyStore>,
+    pub gpt_policy: Arc<GptPolicyCache>,
     pub credentials: Arc<HostCredentialsService>,
     pub cluster: Arc<ClusterManager>,
     pub engine: Arc<SchedulerEngine>,
@@ -55,6 +57,7 @@ pub struct CpRoutesState {
     pub resync_wake: Option<Arc<Notify>>,
     pub http_direct: Client,
     pub codex_supervisor: Arc<CodexKernelSupervisor>,
+    pub desktop: Option<Arc<vm2_hostports::desktop::SlotDesktop>>,
     pub handover: Arc<HandoverCoordinator>,
     pub cooldown_revalidator: Arc<CodexCooldownRevalidator>,
 }
@@ -71,33 +74,18 @@ impl CpRoutesState {
         vm2_store::jscompat_local::iso_from_ms(Self::now_ms())
     }
 
-    /// Wake embedded topology resync + invalidate local/Redis caches + publish PG invalidation.
-    pub fn notify_topology_resync(&self, reason: &str, scopes: &[&str]) {
+    /// Wake embedded topology resync and invalidate the caches of the written `tables`
+    /// (`vm2_store::cache::topology_prefixes`) through the store's hub, which is bridged to the
+    /// data-plane cache (L1 + listeners now, Redis + peers asynchronously).
+    pub fn notify_topology_resync(&self, _reason: &str, tables: &[&str]) {
         if let Some(ref wake) = self.resync_wake {
             wake.notify_one();
         }
-        let store = Arc::clone(&self.gateway_store);
-        let reason_s = reason.to_owned();
-        let prefixes: Vec<String> = if scopes.is_empty() {
-            vec![
-                "scheduler_pools".to_owned(),
-                "routing".to_owned(),
-                "vms".to_owned(),
-                "api_endpoints".to_owned(),
-            ]
-        } else {
-            scopes.iter().map(|s| (*s).to_owned()).collect()
-        };
-        tokio::spawn(async move {
-            let _ = store
-                .cache
-                .invalidate_prefixes_async(&prefixes, Some(&reason_s))
-                .await;
-            store
-                .cache
-                .publish_invalidation(&prefixes, Some(&store.db))
-                .await;
-        });
+        self.vm2_store
+            .cache()
+            .invalidate(vm2_store::cache::Invalidation::prefixes(
+                vm2_store::cache::topology_prefixes(tables),
+            ));
     }
 
     /// Build a bounded `reqwest::Client` optionally routed through an HTTP/HTTPS/SOCKS5 proxy.

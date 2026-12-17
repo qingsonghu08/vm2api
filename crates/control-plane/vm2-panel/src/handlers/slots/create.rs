@@ -9,7 +9,7 @@ use super::lifecycle::{
     attach_supplier, no_lifecycle, public_allocated_proxy, public_vm_boot_view,
 };
 use super::list::{service, unavailable};
-use super::summary::{normalize_owner, summarize_vm};
+use super::summary::{normalize_owner, summarize_vm_with_routing};
 use crate::acl::PanelRole;
 use crate::auth::AuthContext;
 use crate::body::read_json_body;
@@ -72,6 +72,7 @@ pub async fn create(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
+    token: Option<Extension<crate::IntegrationTokenId>>,
     body: Body,
 ) -> Response {
     let Some(svc) = service(&state) else {
@@ -139,7 +140,7 @@ pub async fn create(
         role: role.as_str().to_owned(),
         user_id: user_id.clone(),
         bind_subscription: bind,
-        integration_token_id: None,
+        integration_token_id: token.map(|Extension(t)| t.0),
     };
     let spec = CreateSpec {
         requested_id: body
@@ -185,7 +186,8 @@ pub async fn create(
         .as_ref()
         .map(|o| to_serde(&JsValue::Object(o.clone())))
         .unwrap_or(Value::Null);
-    let summary = summarize_vm(&vm, (svc.clock)() as f64);
+    let routing = svc.data.routing();
+    let summary = summarize_vm_with_routing(&vm, (svc.clock)() as f64, routing.as_ref());
     let tag = if role == PanelRole::Admin {
         let owner = normalize_owner(vm.get("owner_user_id"));
         rt.apply_supplier(&id, &body, owner.as_deref())
@@ -200,6 +202,10 @@ pub async fn create(
     view["kernel"] = super::js::or_null(&[summary.get("kernel")]);
     view["dataplane"] = super::js::or_null(&[summary.get("dataplane")]);
     view["owner_user_id"] = nullish(g("owner_user_id"));
+    // Host Codex create: the sanitized Linux computer profile (`savedComputerProfile`).
+    if let Some(p) = done.extra.get("computer_profile").filter(|v| v.truthy()) {
+        view["computer_profile"] = to_serde(p);
+    }
     let row = vm
         .get("proxy")
         .and_then(|p| p.get("id"))
@@ -216,7 +222,7 @@ pub async fn create(
         "vm": attach_supplier(view, tag.as_ref()),
         "allocated_proxy": allocated,
     });
-    for k in ["start_error", "proxy_error"] {
+    for k in ["start_error", "proxy_error", "computer_profile"] {
         if let Some(v) = done.extra.get(k).filter(|v| v.truthy()) {
             data[k] = to_serde(v);
         }

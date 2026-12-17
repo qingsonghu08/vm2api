@@ -27,6 +27,12 @@ pub struct FlatUsage {
     /// Anthropic `usage.server_tool_use.web_search_requests` (cumulative server-side searches).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search_requests: Option<u64>,
+    /// Image input tokens (`input_tokens_details.image_tokens`, subset of input tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_input_tokens: Option<u64>,
+    /// Image output tokens (`output_tokens_details.image_tokens`, subset of output tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_output_tokens: Option<u64>,
 }
 
 impl FlatUsage {
@@ -54,6 +60,12 @@ impl FlatUsage {
         }
         if let Some(v) = newer.web_search_requests {
             self.web_search_requests = Some(self.web_search_requests.map_or(v, |cur| cur.max(v)));
+        }
+        if let Some(v) = newer.image_input_tokens {
+            self.image_input_tokens = Some(v);
+        }
+        if let Some(v) = newer.image_output_tokens {
+            self.image_output_tokens = Some(v);
         }
     }
 }
@@ -219,8 +231,10 @@ impl FlatStreamEvent {
                 *cid = id_map.to_client_tool_id(cid).to_owned();
             }
             Self::TextDelta { text, .. } | Self::ThinkingDelta { text, .. } => {
-                if !text.is_empty() {
-                    *text = restore_mapped_text(id_map, text);
+                if !text.is_empty() && id_map.has_text_rewrites() {
+                    if let std::borrow::Cow::Owned(updated) = id_map.restore_mapped_text_cow(text) {
+                        *text = updated;
+                    }
                 }
             }
             Self::SealedThinking {
@@ -238,10 +252,9 @@ impl FlatStreamEvent {
     }
 }
 
+#[allow(dead_code)]
 fn restore_mapped_text(id_map: &AttemptIdMap, text: &str) -> String {
-    let unmasked = id_map.unmask_redacted_text(text);
-    let path_restored = id_map.restore_virtual_paths_in_text(&unmasked);
-    id_map.restore_git_shas_in_text(&path_restored)
+    id_map.restore_mapped_text_cow(text).into_owned()
 }
 
 fn restore_anthropic_opaque_tool_ids(val: &mut Value, id_map: &AttemptIdMap) {

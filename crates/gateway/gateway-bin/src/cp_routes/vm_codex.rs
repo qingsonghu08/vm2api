@@ -126,12 +126,17 @@ pub fn is_local_egress_proxy(proxy: Option<&Value>) -> bool {
         return false;
     };
     let id = obj.get("id").and_then(Value::as_str).unwrap_or("").trim();
-    if id.eq_ignore_ascii_case("local") || id.eq_ignore_ascii_case("direct") {
+    if id.eq_ignore_ascii_case("local")
+        || id.eq_ignore_ascii_case("direct")
+        || vm2_slot::naming::is_local_egress_id(id)
+    {
         return true;
     }
     let scheme = obj
         .get("scheme")
         .or_else(|| obj.get("kind"))
+        .or_else(|| obj.get("protocol"))
+        .or_else(|| obj.get("type"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
@@ -145,54 +150,117 @@ pub fn is_local_egress_proxy(proxy: Option<&Value>) -> bool {
     scheme == "local" || host == "local"
 }
 
+fn format_https_proxy(
+    host: &str,
+    port: &JsValue,
+    user: &str,
+    pass: &str,
+    pre_encoded: bool,
+) -> Option<String> {
+    let endpoint = vm2_slot::socks::socks_endpoint(host, port);
+    if endpoint.is_empty() {
+        return None;
+    }
+    let auth = if !user.is_empty() || (pre_encoded && !pass.is_empty()) {
+        if pre_encoded {
+            format!("{user}:{pass}@")
+        } else {
+            format!(
+                "{}:{}@",
+                vm2_slot::socks::encode_uri_component(user),
+                vm2_slot::socks::encode_uri_component(pass)
+            )
+        }
+    } else {
+        String::new()
+    };
+    Some(format!("https://{auth}{endpoint}"))
+}
+
+/// Resolve and normalize the outbound proxy URL for a VM (`socks5://` -> `socks5h://`),
+/// returning `None` for unbound or local-egress VMs.
 pub fn host_proxy_url_for_vm(vm: &Value) -> Option<String> {
     let proxy = vm.get("proxy")?;
     if is_local_egress_proxy(Some(proxy)) {
         return None;
     }
-    if let Some(url) = proxy
+    let obj = proxy.as_object()?;
+    if let Some(raw_url) = obj
         .get("url")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Some(url.to_owned());
+        // 非空绑定即使无效也必须保留，由内核报错，不能降级为直连。
+        let Ok(parsed) = url::Url::parse(raw_url) else {
+            return Some(raw_url.to_owned());
+        };
+        if parsed.scheme() == "https" {
+            let port = JsValue::Number(f64::from(parsed.port().unwrap_or(443)));
+            return format_https_proxy(
+                parsed.host_str().unwrap_or(""),
+                &port,
+                parsed.username(),
+                parsed.password().unwrap_or(""),
+                true,
+            )
+            .or_else(|| Some(raw_url.to_owned()));
+        }
+        let mut norm = JsObject::new();
+        if let Some(id) = obj.get("id") {
+            norm.set("id", from_serde(id));
+        }
+        norm.set("url", JsValue::String(raw_url.to_owned()));
+        return vm2_slot::socks::bound_proxy_url(Some(&JsValue::Object(norm)), true)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(raw_url.to_owned()));
     }
-    let host = proxy
-        .get("host")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let port = proxy.get("port").and_then(|p| {
-        p.as_u64()
-            .or_else(|| p.as_str().and_then(|s| s.parse().ok()))
-    })?;
-    let scheme = proxy
+
+    let scheme_val = obj
         .get("scheme")
-        .or_else(|| proxy.get("type"))
+        .or_else(|| obj.get("type"))
+        .or_else(|| obj.get("protocol"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("socks5h");
-    let user = proxy
+        .filter(|s| !s.is_empty());
+    let user = obj
         .get("username")
-        .or_else(|| proxy.get("user"))
+        .or_else(|| obj.get("user"))
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    let pass = proxy
+    let pass = obj
         .get("password")
-        .or_else(|| proxy.get("pass"))
+        .or_else(|| obj.get("pass"))
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if !user.is_empty() {
-        let eu: String = url::form_urlencoded::byte_serialize(user.as_bytes()).collect();
-        let ep: String = url::form_urlencoded::byte_serialize(pass.as_bytes()).collect();
-        Some(format!("{scheme}://{eu}:{ep}@{host}:{port}"))
-    } else {
-        Some(format!("{scheme}://{host}:{port}"))
+
+    if scheme_val.is_some_and(|s| s.eq_ignore_ascii_case("https")) {
+        let host = obj.get("host").and_then(Value::as_str).unwrap_or("");
+        let port = from_serde(obj.get("port").unwrap_or(&Value::Null));
+        return format_https_proxy(host, &port, user, pass, false);
     }
+
+    let mut norm = JsObject::new();
+    for key in ["id", "kind", "host", "port"] {
+        if let Some(v) = obj.get(key) {
+            norm.set(key, from_serde(v));
+        }
+    }
+    if let Some(scheme) = scheme_val {
+        norm.set("scheme", JsValue::String(scheme.to_owned()));
+    }
+    if !user.is_empty() {
+        norm.set("username", JsValue::String(user.to_owned()));
+        if !pass.is_empty() {
+            norm.set("password", JsValue::String(pass.to_owned()));
+        }
+    }
+    vm2_slot::socks::bound_proxy_url(Some(&JsValue::Object(norm)), true)
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 pub fn codex_credentials_path(project_root: &Path, vm_id: &str) -> PathBuf {
@@ -217,15 +285,54 @@ pub fn read_codex_accounts(project_root: &Path, vm_id: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-pub fn write_codex_accounts(project_root: &Path, vm_id: &str, accounts: &[Value]) {
+/// Summarize Codex credential presence `(has_token, has_refresh)` matching Node's
+/// `summarizeCodexSlot` (`codex-slot.mjs:680-711`).
+pub fn codex_credential_presence(project_root: &Path, vm: &Value) -> (bool, bool) {
+    let vm_id = vm
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let accounts = if vm_id.is_empty() {
+        Vec::new()
+    } else {
+        read_codex_accounts(project_root, vm_id)
+    };
+    let first = accounts.first();
+    let non_empty = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    let has_access = non_empty(first.and_then(|a| a.get("access_token")))
+        || vm.pointer("/codex/has_access") == Some(&Value::Bool(true))
+        || non_empty(vm.pointer("/codex/access_token"));
+    let has_refresh = non_empty(first.and_then(|a| a.get("refresh_token")))
+        || vm.pointer("/codex/has_refresh") == Some(&Value::Bool(true))
+        || non_empty(vm.pointer("/codex/refresh_token"));
+    (has_access || has_refresh, has_refresh)
+}
+
+/// `vmHasSchedulableCredential` Codex branch (`vm-registry.mjs:758-770`):
+/// true when `codex-credentials.json` (`accounts[0]`) or `vm.codex` carries access or refresh token.
+pub fn has_codex_credential(project_root: &Path, vm: &Value) -> bool {
+    let (has_token, has_refresh) = codex_credential_presence(project_root, vm);
+    has_token || has_refresh
+}
+
+/// Atomically replace `codex-credentials.json` (0600). Only for slots whose credential file has
+/// no shared-kernel owner; in shared mode the kernel is the single writer.
+pub fn write_codex_accounts(
+    project_root: &Path,
+    vm_id: &str,
+    accounts: &[Value],
+) -> std::io::Result<()> {
     let path = codex_credentials_path(project_root, vm_id);
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
     let payload = json!({ "accounts": accounts });
-    if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
-        let _ = vm2_core::routing::atomic_write(&path, &bytes, 0o600);
-    }
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(std::io::Error::other)?;
+    vm2_core::routing::atomic_write(&path, &bytes, 0o600)
 }
 
 /// Extract `chatgpt_account_id` and `email` from an OpenAI JWT payload without signature check.
@@ -276,6 +383,42 @@ pub fn decode_openai_jwt_claims(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     (account_id, email, plan_type, active_until)
+}
+
+/// `enrichCodexAccountIdentity(account)` (codex-slot.mjs:296): the id token's plan type and
+/// subscription end win; `email` / `chatgpt_account_id` are filled from the tokens (id token
+/// first, then access token) only when the account lacks them.
+pub fn enrich_codex_account_identity(account: &mut Map<String, Value>) {
+    let tok = |a: &Map<String, Value>, k: &str| {
+        a.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned()
+    };
+    let id_token = tok(account, "id_token");
+    let (id_acct, id_email, id_plan, id_until) = if id_token.is_empty() {
+        (None, None, None, None)
+    } else {
+        decode_openai_jwt_claims(&id_token)
+    };
+    let (at_acct, at_email, _, _) = decode_openai_jwt_claims(&tok(account, "access_token"));
+    if let Some(u) = id_until {
+        account.insert("chatgpt_subscription_active_until".into(), json!(u));
+    }
+    if let Some(p) = id_plan {
+        account.insert("chatgpt_plan_type".into(), json!(p));
+    }
+    if tok(account, "email").is_empty()
+        && let Some(e) = id_email.or(at_email)
+    {
+        account.insert("email".into(), json!(e));
+    }
+    if tok(account, "chatgpt_account_id").is_empty()
+        && let Some(a) = id_acct.or(at_acct)
+    {
+        account.insert("chatgpt_account_id".into(), json!(a));
+    }
 }
 
 #[derive(Clone)]
@@ -491,7 +634,85 @@ pub async fn refresh_codex_access_token(
     })
 }
 
-pub fn persist_refreshed_codex_tokens(cp: &CpRoutesState, vm_id: &str, outcome: &RefreshOutcome) {
+/// Refresh a Codex slot's access token after an upstream 401 and return the new tokens.
+///
+/// ABI 2 shared mode: the host kernel is the single writer of `codex-credentials.json`
+/// (`isSharedCodexSingleWriter`, vm-test-chat.mjs:260): `ops/refresh` runs on the kernel and the
+/// tokens it committed are read back. There is no local refresh and no fallback to one — a
+/// kernel that cannot serve the slot fails the refresh, so the gateway never races the kernel
+/// for the refresh token. Per-slot mode refreshes at the token endpoint and persists the result.
+pub async fn refresh_codex_slot_tokens(
+    cp: &CpRoutesState,
+    vm_id: &str,
+    vm: &Value,
+    refresh_token: &str,
+    proxy_url: Option<&str>,
+    user_agent: Option<&str>,
+) -> Result<RefreshOutcome, (String, u16)> {
+    if cp.codex_supervisor.mode() == CodexKernelMode::Shared {
+        let routing_cur = cp.routing.current();
+        let ack = cp
+            .codex_supervisor
+            .refresh_shared_account(vm, &routing_cur)
+            .await
+            .map_err(|e| {
+                tracing::warn!(vm_id = %vm_id, error = %e, "codex shared kernel refresh failed");
+                shared_refresh_error(&e)
+            })?;
+        let outcome = shared_refresh_outcome(&cp.project_root, vm_id, ack.expires_at)?;
+        mirror_refreshed_codex_metadata(cp, vm_id, &outcome);
+        return Ok(outcome);
+    }
+    let outcome = refresh_codex_access_token(cp, refresh_token, proxy_url, user_agent).await?;
+    persist_refreshed_codex_tokens(cp, vm_id, &outcome);
+    Ok(outcome)
+}
+
+/// The tokens the shared kernel committed to `codex-credentials.json` by `ops/refresh` (it
+/// writes the slot's `credential_path`; the ack carries no token), with the ack's `expires_at`
+/// (the access token's JWT `exp`). A missing access token is `refresh_failed`, never a stale
+/// token handed back as fresh.
+fn shared_refresh_outcome(
+    project_root: &Path,
+    vm_id: &str,
+    expires_at: Option<u64>,
+) -> Result<RefreshOutcome, (String, u16)> {
+    let first = read_codex_accounts(project_root, vm_id)
+        .into_iter()
+        .next()
+        .unwrap_or(Value::Null);
+    let tok = |k: &str| {
+        first
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned()
+    };
+    let access = tok("access_token");
+    if access.is_empty() {
+        return Err(("refresh_failed".into(), 502));
+    }
+    Ok(RefreshOutcome {
+        access_token: access,
+        refresh_token: tok("refresh_token"),
+        id_token: tok("id_token"),
+        expires_at: expires_at.map(|v| v as i64).unwrap_or(0),
+    })
+}
+
+/// The `(code, status)` of a failed shared-kernel refresh: `reauth_required` (401, grant dead)
+/// is `oauth_revoked` like the panel refresh (`refresh_via_shared_kernel`) and Node
+/// (`reauthRequired || grantDead`); every other kernel error keeps its code (502 when the kernel
+/// gave no status).
+fn shared_refresh_error(e: &crate::codex_supervisor::CodexKernelOpError) -> (String, u16) {
+    if e.code == "reauth_required" {
+        return ("oauth_revoked".into(), 502);
+    }
+    (e.code.clone(), if e.status == 0 { 502 } else { e.status })
+}
+
+fn persist_refreshed_codex_tokens(cp: &CpRoutesState, vm_id: &str, outcome: &RefreshOutcome) {
     let mut accounts = read_codex_accounts(&cp.project_root, vm_id);
     let (jwt_acct, jwt_email, jwt_plan, jwt_until) =
         decode_openai_jwt_claims(&outcome.access_token);
@@ -536,8 +757,27 @@ pub fn persist_refreshed_codex_tokens(cp: &CpRoutesState, vm_id: &str, outcome: 
     } else {
         accounts[0] = Value::Object(first);
     }
-    write_codex_accounts(&cp.project_root, vm_id, &accounts);
+    if let Err(e) = write_codex_accounts(&cp.project_root, vm_id, &accounts) {
+        tracing::error!(vm_id = %vm_id, error = %e, "persisting refreshed codex tokens failed");
+        return;
+    }
+    mirror_refreshed_codex_metadata(cp, vm_id, outcome);
+}
 
+/// `vm.codex` mirror of a refreshed credential (expiry, email, account, plan) — the credential
+/// file stays the source of truth; the record is what the panel reads.
+fn mirror_refreshed_codex_metadata(cp: &CpRoutesState, vm_id: &str, outcome: &RefreshOutcome) {
+    let (jwt_acct, jwt_email, jwt_plan, jwt_until) =
+        decode_openai_jwt_claims(&outcome.access_token);
+    let (id_acct, id_email, id_plan, id_until) = if outcome.id_token.is_empty() {
+        (None, None, None, None)
+    } else {
+        decode_openai_jwt_claims(&outcome.id_token)
+    };
+    let account_id = jwt_acct.or(id_acct);
+    let email = jwt_email.or(id_email);
+    let plan_type = jwt_plan.or(id_plan);
+    let active_until = jwt_until.or(id_until);
     let _ = cp.vm_store.patch(vm_id, |rec| {
         let mut codex = match rec.get("codex") {
             Some(JsValue::Object(o)) => o.clone(),
@@ -1116,8 +1356,10 @@ async fn query_openai_quota_upstream(
         match fetch_pair(slot.access.clone(), slot.account_id.clone()).await {
             Ok(pair) => pair,
             Err(err) if err.code == "upstream_auth" && rotate && !slot.refresh.is_empty() => {
-                match refresh_codex_access_token(
+                match refresh_codex_slot_tokens(
                     cp,
+                    vm_id,
+                    &slot.vm,
                     &slot.refresh,
                     slot.proxy_url.as_deref(),
                     user_agent,
@@ -1125,7 +1367,6 @@ async fn query_openai_quota_upstream(
                 .await
                 {
                     Ok(outcome) => {
-                        persist_refreshed_codex_tokens(cp, vm_id, &outcome);
                         slot.access = outcome.access_token;
                         slot.refresh = outcome.refresh_token;
                         fetch_pair(slot.access.clone(), slot.account_id.clone()).await?
@@ -1317,8 +1558,10 @@ async fn openai_quota_reset(
             Err(e) => return e.into_response(),
         };
     if (status == 401 || status == 403) && !slot.refresh.is_empty() {
-        match refresh_codex_access_token(
+        match refresh_codex_slot_tokens(
             &cp,
+            &id,
+            &slot.vm,
             &slot.refresh,
             slot.proxy_url.as_deref(),
             ua.as_deref(),
@@ -1326,7 +1569,6 @@ async fn openai_quota_reset(
         .await
         {
             Ok(outcome) => {
-                persist_refreshed_codex_tokens(&cp, &id, &outcome);
                 slot.access = outcome.access_token;
                 slot.refresh = outcome.refresh_token;
                 match consume_once(slot.access.clone(), slot.account_id.clone()).await {
@@ -1889,6 +2131,30 @@ fn runtime_kind_of(vm: &Value) -> String {
         .unwrap_or_else(|| "docker".to_owned())
 }
 
+/// Stop any companion desktop (best-effort) and the slot's Codex kernel before tearing down
+/// a legacy Docker/KVM Codex container during `migrate-host` (`codex-slot.mjs:813-829`).
+async fn stop_legacy_codex_before_migrate(
+    id: &str,
+    vm: &Value,
+    old_type: &str,
+    had_desktop: bool,
+    desktop: Option<&vm2_hostports::desktop::SlotDesktop>,
+    codex_supervisor: &crate::codex_supervisor::CodexKernelSupervisor,
+) -> Result<(), String> {
+    if had_desktop && old_type == "docker" {
+        if let Some(desk) = desktop {
+            if let Err(e) = desk.stop_vm(vm).await {
+                tracing::warn!(
+                    vm = %id,
+                    error = %e,
+                    "[codex-migrate-host] desktop stop failed"
+                );
+            }
+        }
+    }
+    codex_supervisor.stop_codex_kernel_and_wait(id).await
+}
+
 /// `POST /api/panel/vms/:id/migrate-host`
 async fn migrate_host(
     Extension(cp): Extension<Arc<CpRoutesState>>,
@@ -1939,6 +2205,32 @@ async fn migrate_host(
                 "computer_profile": sanitized,
                 "vm": vm_summary,
             })),
+        );
+    }
+
+    // Align with codex-slot.mjs:813-872:
+    // 1. Best-effort stop companion desktop before dropping its netns (retain profile volume).
+    // 2. Stop any running Codex kernel for this slot before removing the legacy container.
+    let had_desktop = vm.get("desktop").is_some_and(|v| !v.is_null());
+    if let Err(e) = stop_legacy_codex_before_migrate(
+        &id,
+        &vm,
+        &old_type,
+        had_desktop,
+        cp.desktop.as_deref(),
+        &cp.codex_supervisor,
+    )
+    .await
+    {
+        return panel_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({
+                "ok": false,
+                "error": {
+                    "code": "codex_kernel_stop_failed",
+                    "message": e.chars().take(240).collect::<String>(),
+                }
+            }),
         );
     }
 
@@ -2021,7 +2313,6 @@ async fn migrate_host(
         .map(str::to_owned)
         .or(preserved_iid);
     let migrated_at = CpRoutesState::now_iso();
-    let had_desktop = vm.get("desktop").is_some_and(|v| !v.is_null());
 
     let updated = cp
         .vm_store
@@ -2615,7 +2906,37 @@ async fn codex_kernel_select(cp: &CpRoutesState, body: &Value) -> Result<Value, 
     .map_err(|_| CodexMaintError::new(500, "codex_kernel_io", "无法保存 Codex 内核选择"))?;
 
     drop(_pending_guard);
+    spawn_codex_kernel_recycle(cp);
     Ok(codex_maintenance_status(cp))
+}
+
+/// After a kernel switch: recycle the shared / per-slot kernels still running the previous
+/// binary (`recycleStaleCodexKernels`) in the background, so the selection takes effect now
+/// instead of at the next handover exclusive pass. Only on an exclusive leader (re-checked in
+/// the task); the supervisor compares digests, leaves busy kernels alone and re-registers the
+/// accounts into the fresh shared daemon.
+fn spawn_codex_kernel_recycle(cp: &CpRoutesState) {
+    if !codex_maint_exclusive(cp) {
+        return;
+    }
+    let sup = cp.codex_supervisor.clone();
+    let handover = cp.handover.clone();
+    let vm_store = cp.vm_store.clone();
+    let routing = cp.routing.clone();
+    tokio::spawn(async move {
+        let exclusive = handover.role() == GatewayRole::Leader && !handover.is_shutting_down();
+        let inflight = handover.in_flight_count() as u64;
+        let vms = crate::control_plane::collect_local_codex_vms(&vm_store);
+        let routing_cur = (*routing.current()).clone();
+        let outcome = sup
+            .recycle_stale_codex_kernels(exclusive, inflight, &vms, &routing_cur)
+            .await;
+        tracing::info!(
+            recycled_shared = outcome.recycled_shared,
+            recycled_per_slot = ?outcome.recycled_per_slot,
+            "codex kernel switch: stale kernel recycle pass"
+        );
+    });
 }
 
 async fn codex_kernel_post(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> Response {
@@ -2651,5 +2972,339 @@ mod tests {
             ),
             Some("codex_cli_rs/0.170.0 (linux x86_64)".to_owned())
         );
+    }
+
+    #[test]
+    fn host_proxy_url_for_vm_normalizes_socks5_and_preserves_http_local_auth_ipv6() {
+        // 1. Serialized `url` field: `socks5://` / `SOCKS5://` -> `socks5h://`, default ports, auth & IPv6
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "socks5://1.2.3.4:1080" } })),
+            Some("socks5h://1.2.3.4:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "url": "SOCKS5://alice:s3cr%40t@proxy.example.com:1080" } })
+            ),
+            Some("socks5h://alice:s3cr%40t@proxy.example.com:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "socks5://proxy.example.com" } })),
+            Some("socks5h://proxy.example.com:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "url": "socks5://u:pw@[2001:DB8::1]:1080" } })
+            ),
+            Some("socks5h://u:pw@[2001:db8::1]:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "socks5h://127.0.0.1:1080" } })),
+            Some("socks5h://127.0.0.1:1080".to_owned())
+        );
+
+        // 2. `http://` & `https://` URLs stay on their protocol with default ports and IPv6
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "http://10.0.0.2:8080" } })),
+            Some("http://10.0.0.2:8080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "HTTP://proxy.example.com" } })),
+            Some("http://proxy.example.com:80".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "https://u:p%40ss@[2001:DB8::1]" } })),
+            Some("https://u:p%40ss@[2001:db8::1]:443".to_owned())
+        );
+
+        // 3. `host` + `port` fallback: scheme/type normalization, credentials, IPv6 bracketing
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "host": "1.2.3.4", "port": 1080 } })),
+            Some("socks5h://1.2.3.4:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "host": "1.2.3.4", "port": "1080", "scheme": "socks5" } })
+            ),
+            Some("socks5h://1.2.3.4:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({
+                "proxy": {
+                    "host": "2001:DB8::1",
+                    "port": 1080,
+                    "type": "SOCKS5",
+                    "user": "a b",
+                    "pass": "p@1"
+                }
+            })),
+            Some("socks5h://a%20b:p%401@[2001:db8::1]:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({
+                "proxy": { "host": "10.0.0.2", "port": 8080, "scheme": "http", "username": "u1", "password": "p1" }
+            })),
+            Some("http://u1:p1@10.0.0.2:8080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({
+                "proxy": { "host": "proxy.example.com", "port": 8443, "scheme": "https", "username": "u1", "password": "p@1" }
+            })),
+            Some("https://u1:p%401@proxy.example.com:8443".to_owned())
+        );
+
+        // 4. Local egress & missing proxy return None
+        assert_eq!(host_proxy_url_for_vm(&json!({})), None);
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "id": "local", "url": "socks5://127.0.0.1:1080" } })
+            ),
+            None
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "id": "px-local", "host": "local", "port": 0 } })
+            ),
+            None
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "scheme": "local", "host": "1.2.3.4", "port": 1080 } })
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn has_codex_credential_reads_accounts_file_and_vm_codex_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "kin-vm-codex-cred-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.as_path();
+
+        // No credentials on disk and no vm.codex flags (even with vm.claude stub) -> false
+        let stub_vm = json!({
+            "id": "vm-cx1",
+            "codex_kernel": true,
+            "claude": { "has_access": true, "refresh_error": "credential_required" },
+            "codex": { "has_access": false, "has_refresh": false },
+        });
+        assert!(!has_codex_credential(root, &stub_vm));
+
+        // vm.codex.has_refresh = true -> true
+        let refresh_flag_vm = json!({
+            "id": "vm-cx1",
+            "codex_kernel": true,
+            "codex": { "has_access": false, "has_refresh": true },
+        });
+        assert!(has_codex_credential(root, &refresh_flag_vm));
+
+        // codex-credentials.json accounts[0] with access_token -> true even when vm.codex flags are false
+        write_codex_accounts(
+            root,
+            "vm-cx1",
+            &[json!({ "id": "acc1", "access_token": "tok-access" })],
+        )
+        .unwrap();
+        assert!(has_codex_credential(root, &stub_vm));
+
+        // codex-credentials.json accounts[0] with refresh_token only -> true
+        write_codex_accounts(
+            root,
+            "vm-cx1",
+            &[json!({ "id": "acc1", "access_token": "", "refresh_token": "rt-123" })],
+        )
+        .unwrap();
+        assert!(has_codex_credential(root, &stub_vm));
+
+        // Empty tokens in codex-credentials.json -> false
+        write_codex_accounts(
+            root,
+            "vm-cx1",
+            &[json!({ "id": "acc1", "access_token": "   ", "refresh_token": "" })],
+        )
+        .unwrap();
+        assert!(!has_codex_credential(root, &stub_vm));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_refresh_reads_back_the_kernel_committed_tokens() {
+        let root =
+            std::env::temp_dir().join(format!("vm-codex-shared-refresh-{}", uuid::Uuid::new_v4()));
+        let vm_dir = root.join("vms").join("vm-c1");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        // What the kernel wrote to `credential_path` after `ops/refresh`.
+        std::fs::write(
+            vm_dir.join("codex-credentials.json"),
+            r#"{"accounts":[{"access_token":"at-new","refresh_token":"rt-rotated","id_token":"it"}],"kin_credential_generation":3}"#,
+        )
+        .unwrap();
+        let out = shared_refresh_outcome(&root, "vm-c1", Some(1_797_444_690_000)).unwrap();
+        assert_eq!(out.access_token, "at-new");
+        assert_eq!(out.refresh_token, "rt-rotated");
+        assert_eq!(out.id_token, "it");
+        assert_eq!(out.expires_at, 1_797_444_690_000);
+        // No access token on disk: a failure, never an empty token handed back as fresh.
+        std::fs::write(
+            vm_dir.join("codex-credentials.json"),
+            r#"{"accounts":[{"refresh_token":"rt"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            shared_refresh_outcome(&root, "vm-c1", None).err(),
+            Some(("refresh_failed".to_owned(), 502))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enrich_fills_missing_identity_from_the_tokens_and_keeps_explicit_fields() {
+        use base64::Engine as _;
+        let jwt = |payload: Value| {
+            let b = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&payload).unwrap());
+            format!("h.{b}.s")
+        };
+        let access = jwt(json!({
+            "https://api.openai.com/auth": {"chatgpt_account_id": "acct-at"},
+            "https://api.openai.com/profile": {"email": "at@example.invalid"}
+        }));
+        let id = jwt(json!({
+            "email": "id@example.invalid",
+            "https://api.openai.com/auth": {
+                "chatgpt_plan_type": "pro",
+                "chatgpt_subscription_active_until": "2027-01-01T00:00:00Z"
+            }
+        }));
+        let mut bare = json!({"access_token": access, "id_token": id, "chatgpt_plan_type": "free"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        enrich_codex_account_identity(&mut bare);
+        assert_eq!(bare["email"], "id@example.invalid", "id token first");
+        assert_eq!(
+            bare["chatgpt_account_id"], "acct-at",
+            "access token fills the gap"
+        );
+        assert_eq!(bare["chatgpt_plan_type"], "pro", "id token claim wins");
+        assert_eq!(
+            bare["chatgpt_subscription_active_until"],
+            "2027-01-01T00:00:00Z"
+        );
+
+        let mut explicit = json!({"access_token": access, "email": "pkg@example.invalid", "chatgpt_account_id": "acct-pkg"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        enrich_codex_account_identity(&mut explicit);
+        assert_eq!(explicit["email"], "pkg@example.invalid");
+        assert_eq!(explicit["chatgpt_account_id"], "acct-pkg");
+        assert!(explicit.get("chatgpt_plan_type").is_none());
+    }
+
+    #[test]
+    fn shared_refresh_errors_map_like_the_panel_refresh() {
+        let err = |status: u16, code: &str| crate::codex_supervisor::CodexKernelOpError {
+            status,
+            code: code.into(),
+            message: String::new(),
+        };
+        // Grant dead → `oauth_revoked` (the callers mark the slot's refresh error).
+        assert_eq!(
+            shared_refresh_error(&err(401, "reauth_required")),
+            ("oauth_revoked".to_owned(), 502)
+        );
+        // Kernel unavailable is a failure, not a licence to refresh locally.
+        assert_eq!(
+            shared_refresh_error(&err(503, "codex_kernel_unavailable")),
+            ("codex_kernel_unavailable".to_owned(), 503)
+        );
+        assert_eq!(
+            shared_refresh_error(&err(0, "refresh_failed")),
+            ("refresh_failed".to_owned(), 502)
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_legacy_codex_before_migrate_stops_shared_codex_kernel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kin-migrate-host-uds-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        ));
+        let sup = crate::codex_supervisor::CodexKernelSupervisor::new(dir.clone());
+        let shared = sup.shared_paths();
+        std::fs::create_dir_all(shared.sock_path.parent().unwrap()).unwrap();
+        std::fs::write(&shared.token_path, "tok-mig").unwrap();
+
+        let listener = UnixListener::bind(&shared.sock_path).unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let cap_srv = Arc::clone(&captured);
+        let srv = tokio::spawn(async move {
+            let mut delete_idx = 0usize;
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let first = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                cap_srv.lock().unwrap().push(first.clone());
+                let (status_line, body) = if first.starts_with("GET /internal/v1/accounts ") {
+                    (
+                        "200 OK",
+                        r#"{"accounts":[{"ref":"vm-cx-mig","env_generation":1,"state":"ready"}]}"#,
+                    )
+                } else {
+                    delete_idx += 1;
+                    if delete_idx == 1 {
+                        ("200 OK", r#"{"ok":true,"tombstone_generation":2}"#)
+                    } else {
+                        ("500 Internal Server Error", r#"{"error":"busy"}"#)
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let vm = json!({
+            "id": "vm-cx-mig",
+            "platform": "openai",
+            "runtime": { "type": "docker" },
+        });
+        stop_legacy_codex_before_migrate("vm-cx-mig", &vm, "docker", true, None, &sup)
+            .await
+            .expect("stop_legacy_codex_before_migrate succeeds on 200");
+
+        let err = stop_legacy_codex_before_migrate("vm-cx-mig", &vm, "docker", false, None, &sup)
+            .await
+            .unwrap_err();
+        assert!(!err.is_empty());
+        let _ = srv.await;
+
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 4, "got {:?}", reqs);
+        assert_eq!(
+            reqs.iter()
+                .filter(|r| r.starts_with("DELETE /internal/v1/accounts/vm-cx-mig"))
+                .count(),
+            2,
+            "got {:?}",
+            reqs
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

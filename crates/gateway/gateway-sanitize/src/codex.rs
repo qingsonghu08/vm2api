@@ -2,37 +2,66 @@
 //!
 //! Enforces Phase 2 Codex sanitization invariants without any Claude prompt/persona/brand injection:
 //! 1. Strips sensitive caller identity fields from `passthrough` (`base_url`, `custom_base_url`,
-//!    `endpoint`, `hostname`, `api_key`, `authorization`, `client_metadata`, and
-//!    `metadata.{user_id,device_id,installation_id}`).
+//!    `endpoint`, `hostname`, `api_key`, `authorization`, and
+//!    `metadata.{user_id,device_id,installation_id}`), while preserving `client_metadata` and
+//!    scrubbing only cross-account auth/identity keys (and account-bound turn/header keys on
+//!    failover/slot-switch).
 //! 2. Filters foreign reasoning blocks & cross-vendor signatures (`rs_gemini_*`, Anthropic
 //!    `redacted_thinking`, Gemini `thoughtSignature`, Anthropic `signature`), retaining only
 //!    native Responses `encrypted_content`.
 //! 3. Supports session `rebuild` mode: sets `prompt_cache_key = outbound_session_id` and strips
 //!    `conversation_id` / `session_id`.
 
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
 use crate::{PlatformPreSanitizer, SanitizeError};
 use gateway_ir::{
     AttemptDraft, DirectivePos, FlatBlock, FlatItem, SealedBlob, SlotContext, VendorProto,
 };
+use gateway_proto::wire::openai_responses::codex_client_metadata_needs_scrub;
+pub use gateway_proto::wire::openai_responses::sanitize_codex_client_metadata_map;
 use serde_json::Value;
 
 /// Sensitive top-level passthrough keys stripped before forwarding to `kin-codex-kernel`
 /// (`src/lib/protocol/codex-convert.mjs` `IDENTITY_KEYS` + internal slot handles).
-const SENSITIVE_PASSTHROUGH_KEYS: &[&str] = &[
-    "base_url",
-    "custom_base_url",
-    "endpoint",
-    "hostname",
-    "api_key",
-    "apikey",
-    "authorization",
-    "client_metadata",
-    "thread",
-    "_kinaccountid",
-];
+/// Note: `client_metadata` is preserved for Codex OAuth parity (`codex-proxy-rs` /
+/// `kin-codex-kernel::scrub`) and selectively sanitized via [`sanitize_codex_client_metadata_map`].
+static SENSITIVE_PASSTHROUGH_KEYS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    HashSet::from([
+        "base_url",
+        "custom_base_url",
+        "endpoint",
+        "hostname",
+        "api_key",
+        "apikey",
+        "authorization",
+        "thread",
+        "_kinaccountid",
+    ])
+});
 
 /// Sensitive caller identity subkeys stripped inside `metadata` objects.
-const SENSITIVE_METADATA_SUBKEYS: &[&str] = &["user_id", "device_id", "installation_id"];
+static SENSITIVE_METADATA_SUBKEYS: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| HashSet::from(["user_id", "device_id", "installation_id"]));
+
+/// Codex-rejected top-level option keys stripped from non-Codex / translated passthrough maps
+/// (`codex-proxy-rs/compat/request.rs::normalize_codex_oauth_options`).
+static CODEX_REJECTED_OPTION_KEYS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    HashSet::from([
+        "top_p",
+        "frequency_penalty",
+        "presence_penalty",
+        "chat_template_kwargs",
+        "user",
+        "safety_identifier",
+        "max_output_tokens",
+        "max_completion_tokens",
+        "max_tokens",
+        "temperature",
+        "prompt_cache_retention",
+    ])
+});
 
 /// Prefix for gateway-marked Gemini reasoning items (`src/lib/protocol/responses-replay.mjs`).
 const GEMINI_REASONING_ID_PREFIX: &str = "rs_gemini_";
@@ -139,8 +168,17 @@ impl CodexPreSanitizer {
     }
 
     /// Strips sensitive caller identity fields from `draft.passthrough` (`base_url`, `api_key`,
-    /// `authorization`, `client_metadata`, `metadata.{user_id,device_id,installation_id}`).
+    /// `authorization`, `metadata.{user_id,device_id,installation_id}`), and selectively scrubs
+    /// cross-account keys inside `client_metadata` while preserving official Codex metadata fields.
     pub fn strip_caller_identity(&self, draft: &mut AttemptDraft) {
+        self.strip_caller_identity_for_slot(draft, false);
+    }
+
+    pub fn strip_caller_identity_for_slot(
+        &self,
+        draft: &mut AttemptDraft,
+        switched_or_purified: bool,
+    ) {
         let passthrough = draft.passthrough();
         let has_sensitive_extra_key = passthrough
             .extra_fields
@@ -150,6 +188,10 @@ impl CodexPreSanitizer {
             .extra_fields
             .get("metadata")
             .is_some_and(metadata_has_sensitive_subkeys);
+        let has_sensitive_client_meta = passthrough
+            .extra_fields
+            .get("client_metadata")
+            .is_some_and(|v| codex_client_metadata_needs_scrub(v, switched_or_purified));
         let has_sensitive_anthropic_meta = passthrough
             .anthropic_metadata
             .as_ref()
@@ -158,6 +200,7 @@ impl CodexPreSanitizer {
 
         if !has_sensitive_extra_key
             && !has_sensitive_extra_meta
+            && !has_sensitive_client_meta
             && !has_sensitive_anthropic_meta
             && !has_anthropic_diag
         {
@@ -170,6 +213,13 @@ impl CodexPreSanitizer {
 
         if let Some(Value::Object(meta_obj)) = pt.extra_fields.get_mut("metadata") {
             scrub_metadata_map(meta_obj);
+        }
+
+        if let Some(Value::Object(cm_obj)) = pt.extra_fields.get_mut("client_metadata") {
+            sanitize_codex_client_metadata_map(cm_obj, switched_or_purified);
+            if cm_obj.is_empty() {
+                pt.extra_fields.remove("client_metadata");
+            }
         }
 
         if let Some(meta_val) = &mut pt.anthropic_metadata {
@@ -298,19 +348,166 @@ impl PlatformPreSanitizer for CodexPreSanitizer {
 
     fn sanitize(&self, draft: &mut AttemptDraft, ctx: &SlotContext) -> Result<(), SanitizeError> {
         self.strip_foreign_sealed_blocks(draft);
+        ensure_wire_safe_tool_names(draft);
+        shorten_overlong_codex_call_ids(draft);
         // C2 / C4 hard exemption: API-Direct skips managed Codex identity & session rebuild mutations.
         if ctx.is_exempt_api_direct() {
             return Ok(());
         }
-        self.strip_caller_identity(draft);
+        self.strip_caller_identity_for_slot(draft, ctx.slot_switched || ctx.session_purified);
+        normalize_codex_rejected_passthrough_options(draft);
         self.apply_session_normalization(draft, ctx);
         Ok(())
     }
 }
 
+fn ensure_wire_safe_tool_names(draft: &mut AttemptDraft) {
+    let mut used: std::collections::HashSet<String> = draft
+        .tools()
+        .iter()
+        .filter(|t| t.server_tool_type.is_none())
+        .map(|t| draft.id_map.to_upstream_tool_name(t.name.trim()).to_owned())
+        .filter(|n| {
+            gateway_proto::is_valid_canonical_wire_tool_name(
+                n,
+                gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
+            )
+        })
+        .collect();
+    let pairs: Vec<(String, String)> = draft
+        .tools()
+        .iter()
+        .filter(|t| t.server_tool_type.is_none())
+        .filter_map(|t| {
+            let name = t.name.trim();
+            if name.is_empty()
+                || draft.id_map.to_upstream_tool_name(name) != name
+                || gateway_proto::is_valid_canonical_wire_tool_name(
+                    name,
+                    gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
+                )
+            {
+                return None;
+            }
+            let mapped = gateway_proto::map_long_or_invalid_tool_name(
+                name,
+                gateway_proto::MAX_CANONICAL_WIRE_TOOL_NAME_LEN,
+                Some(&mut used),
+            );
+            (mapped != name).then(|| (name.to_owned(), mapped))
+        })
+        .collect();
+    for (orig, mapped) in pairs {
+        draft.id_map.record_tool_name(orig, mapped);
+    }
+}
+
+/// Deterministically shortens any tool `call_id` exceeding 64 bytes and 64 chars
+/// (`codex-proxy-rs/compat/chat.rs::shorten_translated_call_ids`), recording the bidirectional
+/// mapping in `draft.id_map` so `function_call` <-> `function_call_output` stay paired and
+/// downstream responses restore the original client `call_id`.
+fn shorten_overlong_codex_call_ids(draft: &mut AttemptDraft) {
+    let over_limit = |id: &str| {
+        id.len() > gateway_proto::MAX_CODEX_CALL_ID_LEN
+            && id.chars().count() > gateway_proto::MAX_CODEX_CALL_ID_LEN
+    };
+    let has_overlong = draft.items().iter().any(|item| match &item.block {
+        FlatBlock::ToolCall { call_id, .. } | FlatBlock::ToolResult { call_id, .. } => {
+            let cur = draft.id_map.to_upstream_tool_id(call_id);
+            over_limit(cur)
+        }
+        _ => false,
+    });
+    if !has_overlong {
+        return;
+    }
+
+    let mut used: HashSet<String> = draft
+        .items()
+        .iter()
+        .filter_map(|item| match &item.block {
+            FlatBlock::ToolCall { call_id, .. } | FlatBlock::ToolResult { call_id, .. } => {
+                let cur = draft.id_map.to_upstream_tool_id(call_id);
+                (!over_limit(cur)).then(|| cur.to_owned())
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut aliases: HashMap<String, String> = HashMap::new();
+    let pairs: Vec<(String, String)> = draft
+        .items()
+        .iter()
+        .filter_map(|item| match &item.block {
+            FlatBlock::ToolCall { call_id, .. } | FlatBlock::ToolResult { call_id, .. } => {
+                let cur = draft.id_map.to_upstream_tool_id(call_id);
+                if !over_limit(cur) {
+                    return None;
+                }
+                let mapped = aliases
+                    .entry(call_id.clone())
+                    .or_insert_with(|| gateway_proto::shorten_codex_call_id(cur, &mut used))
+                    .clone();
+                Some((call_id.clone(), mapped))
+            }
+            _ => None,
+        })
+        .collect();
+
+    for (orig, mapped) in pairs {
+        draft.id_map.record_tool_id(orig, mapped);
+    }
+}
+
+/// Strips Codex-rejected client options from `draft.passthrough.extra_fields` without touching
+/// clean drafts (Copy-on-Write zero-clone fast path).
+fn normalize_codex_rejected_passthrough_options(draft: &mut AttemptDraft) {
+    let extra = &draft.passthrough().extra_fields;
+    let needs_scrub = extra.iter().any(|(k, v)| {
+        let lower = k.trim().to_ascii_lowercase();
+        CODEX_REJECTED_OPTION_KEYS.contains(lower.as_str())
+            || (lower == "stream_options"
+                && v.as_object()
+                    .is_some_and(|o| o.contains_key("include_usage")))
+            || (lower == "truncation" && v.as_str() == Some("disabled"))
+            || (lower == "stop_sequences" && v.as_array().is_some_and(Vec::is_empty))
+            || (lower == "prompt_cache_options" && v.as_object().is_some_and(|o| o.is_empty()))
+    });
+    if !needs_scrub {
+        return;
+    }
+    let extra_mut = &mut draft.passthrough_mut().extra_fields;
+    extra_mut.retain(|k, v| {
+        let lower = k.trim().to_ascii_lowercase();
+        if CODEX_REJECTED_OPTION_KEYS.contains(lower.as_str()) {
+            return false;
+        }
+        if lower == "truncation" && v.as_str() == Some("disabled") {
+            return false;
+        }
+        if lower == "stop_sequences" && v.as_array().is_some_and(Vec::is_empty) {
+            return false;
+        }
+        if lower == "prompt_cache_options" && v.as_object().is_some_and(|o| o.is_empty()) {
+            return false;
+        }
+        true
+    });
+    let drop_stream_options = if let Some(Value::Object(opts)) = extra_mut.get_mut("stream_options")
+    {
+        opts.remove("include_usage");
+        opts.is_empty()
+    } else {
+        false
+    };
+    if drop_stream_options {
+        extra_mut.remove("stream_options");
+    }
+}
+
 fn is_sensitive_passthrough_key(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
-    SENSITIVE_PASSTHROUGH_KEYS.contains(&lower.as_str())
+    SENSITIVE_PASSTHROUGH_KEYS.contains(lower.as_str())
 }
 
 fn metadata_has_sensitive_subkeys(val: &Value) -> bool {
@@ -319,14 +516,14 @@ fn metadata_has_sensitive_subkeys(val: &Value) -> bool {
     };
     obj.keys().any(|k| {
         let lower = k.trim().to_ascii_lowercase();
-        SENSITIVE_METADATA_SUBKEYS.contains(&lower.as_str())
+        SENSITIVE_METADATA_SUBKEYS.contains(lower.as_str())
     })
 }
 
 fn scrub_metadata_map(obj: &mut serde_json::Map<String, Value>) {
     obj.retain(|k, _| {
         let lower = k.trim().to_ascii_lowercase();
-        !SENSITIVE_METADATA_SUBKEYS.contains(&lower.as_str())
+        !SENSITIVE_METADATA_SUBKEYS.contains(lower.as_str())
     });
 }
 
@@ -500,9 +697,17 @@ mod tests {
         req.passthrough
             .extra_fields
             .insert("Authorization".to_owned(), json!("Bearer secret"));
-        req.passthrough
-            .extra_fields
-            .insert("client_metadata".to_owned(), json!({"cli": "0.173"}));
+        req.passthrough.extra_fields.insert(
+            "client_metadata".to_owned(),
+            json!({
+                "cli": "0.177.4",
+                "x-codex-installation-id": "11111111-2222-4333-8444-555555555555",
+                "chatgpt-account-id": "acct-leak",
+                "authorization": "Bearer leak",
+                "ws_request_header_chatgpt_account_id": "acct-ws-leak",
+                "ws_request_header_x_openai_internal_codex_responses_lite": "true"
+            }),
+        );
         req.passthrough.extra_fields.insert(
             "metadata".to_owned(),
             json!({
@@ -538,19 +743,83 @@ mod tests {
             Some("OpenCode shell tool")
         );
 
-        // Sensitive identity fields stripped, benign metadata preserved:
+        // Sensitive identity fields stripped; benign `client_metadata` preserved while cross-account
+        // auth/identity subkeys inside `client_metadata` are scrubbed.
         let extra = &draft.passthrough().extra_fields;
         assert!(!extra.contains_key("base_url"));
         assert!(!extra.contains_key("custom_base_url"));
         assert!(!extra.contains_key("api_key"));
         assert!(!extra.contains_key("Authorization"));
-        assert!(!extra.contains_key("client_metadata"));
+        assert_eq!(
+            extra.get("client_metadata"),
+            Some(&json!({
+                "cli": "0.177.4",
+                "x-codex-installation-id": "11111111-2222-4333-8444-555555555555",
+                "ws_request_header_x_openai_internal_codex_responses_lite": "true"
+            }))
+        );
         assert_eq!(
             extra.get("metadata"),
             Some(&json!({"project_tag": "keep_me"}))
         );
         assert!(draft.passthrough().anthropic_metadata.is_none());
         assert!(draft.passthrough().anthropic_diagnostics.is_none());
+    }
+
+    #[test]
+    fn client_metadata_strips_account_bound_state_on_slot_switch_only() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gpt-6.3-astra",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "hi"));
+        req.passthrough.extra_fields.insert(
+            "client_metadata".to_owned(),
+            json!({
+                "x-codex-turn-state": "ts-old",
+                "x-codex-turn-metadata": "{\"turn_id\":\"t1\"}",
+                "parent_response_id": "resp_old",
+                "traceparent": "00-aaa-bbb-01",
+                "ws_request_header_x_codex_turn_state": "ts-ws-old",
+                "ws_request_header_x_openai_internal_codex_responses_lite": "true",
+                "x-openai-subagent": "review"
+            }),
+        );
+        req.after_parse();
+
+        let shared = Arc::new(req);
+        let mut same_slot = AttemptDraft::from_shared(Arc::clone(&shared));
+        let ctx_same = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-1");
+        CodexPreSanitizer::new()
+            .sanitize(&mut same_slot, &ctx_same)
+            .unwrap();
+        let cm_same = same_slot.passthrough().extra_fields["client_metadata"]
+            .as_object()
+            .unwrap();
+        assert_eq!(cm_same.get("x-codex-turn-state"), Some(&json!("ts-old")));
+        assert_eq!(cm_same.get("parent_response_id"), Some(&json!("resp_old")));
+        assert_eq!(cm_same.get("x-openai-subagent"), Some(&json!("review")));
+
+        let mut switched = AttemptDraft::from_shared(Arc::clone(&shared));
+        let mut ctx_sw = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-2");
+        ctx_sw.slot_switched = true;
+        CodexPreSanitizer::new()
+            .sanitize(&mut switched, &ctx_sw)
+            .unwrap();
+        let cm_sw = switched.passthrough().extra_fields["client_metadata"]
+            .as_object()
+            .unwrap();
+        assert!(!cm_sw.contains_key("x-codex-turn-state"));
+        assert!(!cm_sw.contains_key("x-codex-turn-metadata"));
+        assert!(!cm_sw.contains_key("parent_response_id"));
+        assert!(!cm_sw.contains_key("traceparent"));
+        assert!(!cm_sw.contains_key("ws_request_header_x_codex_turn_state"));
+        assert_eq!(
+            cm_sw.get("ws_request_header_x_openai_internal_codex_responses_lite"),
+            Some(&json!("true"))
+        );
+        assert_eq!(cm_sw.get("x-openai-subagent"), Some(&json!("review")));
     }
 
     #[test]
@@ -818,5 +1087,103 @@ mod tests {
             .sanitize(&mut sw_draft, &empty_slot_ctx)
             .unwrap();
         assert!(sw_draft.passthrough().prompt_cache_key.is_none());
+    }
+
+    #[test]
+    fn codex_sanitizer_shortens_overlong_call_ids_and_strips_rejected_options() {
+        let long_id = format!("call_{}", "x".repeat(80));
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiChat,
+            "gpt-5.4",
+            true,
+        ));
+        req.items.push(FlatItem {
+            turn_index: 0,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: long_id.clone(),
+                name: "read_file".to_owned(),
+                args_json: r#"{"path":"README.md"}"#.to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::User,
+            block: FlatBlock::ToolResult {
+                call_id: long_id.clone(),
+                tool_name: Some("read_file".to_owned()),
+                output_text: "ok".to_owned(),
+                attachments: Vec::new(),
+                is_error: false,
+                loaded_tools: Vec::new(),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.passthrough
+            .extra_fields
+            .insert("top_p".to_owned(), json!(0.9));
+        req.passthrough
+            .extra_fields
+            .insert("temperature".to_owned(), json!(0.7));
+        req.passthrough
+            .extra_fields
+            .insert("max_output_tokens".to_owned(), json!(1024));
+        req.passthrough
+            .extra_fields
+            .insert("truncation".to_owned(), json!("disabled"));
+        req.passthrough
+            .extra_fields
+            .insert("stop_sequences".to_owned(), json!([]));
+        req.passthrough
+            .extra_fields
+            .insert("stream_options".to_owned(), json!({"include_usage": true}));
+        req.after_parse();
+
+        let mut draft = AttemptDraft::from_shared(Arc::new(req));
+        let slot_ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-slot-1");
+        CodexPreSanitizer::new()
+            .sanitize(&mut draft, &slot_ctx)
+            .unwrap();
+
+        let FlatBlock::ToolCall {
+            call_id: raw_call, ..
+        } = &draft.items()[0].block
+        else {
+            panic!("expected tool call");
+        };
+        let FlatBlock::ToolResult {
+            call_id: raw_res, ..
+        } = &draft.items()[1].block
+        else {
+            panic!("expected tool result");
+        };
+        let call_short = draft.id_map.to_upstream_tool_id(raw_call);
+        let res_short = draft.id_map.to_upstream_tool_id(raw_res);
+        assert!(call_short.len() <= 64);
+        assert_eq!(call_short, res_short);
+        assert_eq!(draft.id_map.to_client_tool_id(call_short), long_id.as_str());
+        for banned in [
+            "top_p",
+            "temperature",
+            "max_output_tokens",
+            "truncation",
+            "stop_sequences",
+            "stream_options",
+        ] {
+            assert!(
+                !draft.passthrough().extra_fields.contains_key(banned),
+                "expected {banned} to be stripped"
+            );
+        }
     }
 }

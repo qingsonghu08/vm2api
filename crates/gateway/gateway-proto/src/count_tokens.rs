@@ -1,42 +1,32 @@
 //! Calibrated `count_tokens` estimation, mode configuration, and upstream overhead calibration.
 
-use gateway_ir::{FlatBlock, NormalizedFlatRequest};
+use gateway_ir::{FlatBlock, NormalizedFlatRequest, SealedBlob, VendorProto};
 use serde_json::Value;
 
-/// Calibration mode for `/v1/messages/count_tokens` and local token counting endpoints.
+/// Execution mode for `count_tokens` endpoints.
+///
+/// Always resolves to [`Self::Local`]: missing values as well as legacy `"calibrated"`,
+/// `"passthrough"`, and any other stored values are accepted and forced to local estimation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CountTokensMode {
-    /// Forward to upstream when supported and calibrate away gateway-injected overhead;
-    /// falls back to local calibrated estimation when upstream does not expose `count_tokens`.
-    #[default]
-    Calibrated,
     /// Compute locally using the CJK-aware calibrated estimator without dialing upstream.
+    #[default]
     Local,
-    /// Pass through upstream `input_tokens` verbatim (subject to `usage_passthrough_presets`
-    /// masking if enabled), falling back to local calibrated estimation on 404/405/501.
+    /// Legacy variant kept for compatibility; forced to [`Self::Local`] at runtime.
+    Calibrated,
+    /// Legacy variant kept for compatibility; forced to [`Self::Local`] at runtime.
     Passthrough,
 }
 
 impl CountTokensMode {
-    pub fn from_routing_json(routing_raw: &Value) -> Self {
-        match routing_raw
-            .get("compatibility")
-            .and_then(|c| c.get("count_tokens_mode"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("local") => Self::Local,
-            Some("passthrough") => Self::Passthrough,
-            _ => Self::Calibrated,
-        }
+    pub fn from_routing_json(_routing_raw: &Value) -> Self {
+        Self::Local
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Calibrated => "calibrated",
             Self::Local => "local",
+            Self::Calibrated => "calibrated",
             Self::Passthrough => "passthrough",
         }
     }
@@ -108,6 +98,47 @@ pub fn estimate_calibrated_flat_input_tokens(req: &NormalizedFlatRequest, is_gem
         total = total.saturating_add(4);
         let block_tokens = match &it.block {
             FlatBlock::Text { text, .. } => estimate_calibrated_text_tokens(text),
+            FlatBlock::Thinking {
+                text: None,
+                sealed:
+                    Some(SealedBlob::Opaque {
+                        proto: VendorProto::OpenAiResponses,
+                        payload,
+                    }),
+                ..
+            } if matches!(
+                payload.get("type").and_then(Value::as_str),
+                Some(
+                    "apply_patch_call_output"
+                        | "local_shell_call_output"
+                        | "shell_call_output"
+                        | "web_search_call_output"
+                        | "mcp_call_output"
+                        | "video_metadata_call_output"
+                        | "video_read_call_output"
+                        | "tool_search_output"
+                )
+            ) =>
+            {
+                // Only count visible output fields, never serialized media or sealed metadata.
+                let output = &payload["output"];
+                let parts = output
+                    .as_array()
+                    .map_or(std::slice::from_ref(output), Vec::as_slice);
+                parts
+                    .iter()
+                    .map(|part| {
+                        if let Some(text) = part.as_str() {
+                            return estimate_calibrated_text_tokens(text);
+                        }
+                        ["text", "stdout", "stderr"]
+                            .iter()
+                            .filter_map(|key| part.get(*key).and_then(Value::as_str))
+                            .map(estimate_calibrated_text_tokens)
+                            .sum::<u64>()
+                    })
+                    .sum()
+            }
             FlatBlock::Thinking { text, .. } => {
                 text.as_deref().map_or(0, estimate_calibrated_text_tokens)
             }
@@ -175,7 +206,32 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn count_tokens_enabled_defaults_open_and_mode_defaults_calibrated() {
+    fn responses_opaque_output_counts_visible_text_only() {
+        use crate::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+        let count = |item: Value| {
+            let raw = serde_json::to_vec(&json!({"model":"gpt-5.4","input":[item]})).unwrap();
+            let mut req = OpenAiResponsesWireParser
+                .parse(&raw, &http::HeaderMap::new())
+                .unwrap();
+            req.after_parse();
+            estimate_calibrated_flat_input_tokens(&req, false)
+        };
+        let patch =
+            |n| json!({"type":"apply_patch_call_output","call_id":"ap","output":"x".repeat(n)});
+        assert_eq!(
+            count(patch(10000)) - count(patch(1)),
+            estimate_calibrated_text_tokens(&"x".repeat(10000)) - 1
+        );
+        let shell = |n| json!({"type":"shell_call_output","call_id":"sh","output":[{"stdout":"a".repeat(n),"stderr":"b".repeat(n)}]});
+        assert!(count(shell(10000)) > count(shell(1)));
+        let binary = |n| json!({"type":"computer_call_output","output":{"type":"computer_screenshot","image_url":"x".repeat(n)}});
+        assert_eq!(count(binary(1)), count(binary(10000)));
+        let sealed = |n| json!({"type":"compaction","encrypted_content":"x".repeat(n)});
+        assert_eq!(count(sealed(1)), count(sealed(10000)));
+    }
+
+    #[test]
+    fn count_tokens_enabled_defaults_open_and_mode_forces_local() {
         assert!(is_count_tokens_enabled(&json!({})));
         assert!(is_count_tokens_enabled(&json!({ "compatibility": {} })));
         assert!(is_count_tokens_enabled(
@@ -185,9 +241,10 @@ mod tests {
             &json!({ "compatibility": { "count_tokens": false } })
         ));
 
+        assert_eq!(CountTokensMode::default(), CountTokensMode::Local);
         assert_eq!(
             CountTokensMode::from_routing_json(&json!({})),
-            CountTokensMode::Calibrated
+            CountTokensMode::Local
         );
         assert_eq!(
             CountTokensMode::from_routing_json(
@@ -197,9 +254,21 @@ mod tests {
         );
         assert_eq!(
             CountTokensMode::from_routing_json(
+                &json!({ "compatibility": { "count_tokens_mode": "calibrated" } })
+            ),
+            CountTokensMode::Local
+        );
+        assert_eq!(
+            CountTokensMode::from_routing_json(
                 &json!({ "compatibility": { "count_tokens_mode": "passthrough" } })
             ),
-            CountTokensMode::Passthrough
+            CountTokensMode::Local
+        );
+        assert_eq!(
+            CountTokensMode::from_routing_json(
+                &json!({ "compatibility": { "count_tokens_mode": "legacy_custom" } })
+            ),
+            CountTokensMode::Local
         );
     }
 

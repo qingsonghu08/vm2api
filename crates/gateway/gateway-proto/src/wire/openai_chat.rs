@@ -36,6 +36,7 @@ use gateway_ir::{
     VendorProto, VendorSignature, WireProtocol,
 };
 use http::{HeaderMap, StatusCode};
+use serde::Serialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -395,7 +396,7 @@ impl<'de> Visitor<'de> for ChatPartFactsSeed<'_> {
                     self.texts.push(t);
                 }
             }
-            "image_url" => {
+            "image_url" | "input_image" => {
                 self.facts.has_media = true;
                 if img_url
                     .as_deref()
@@ -579,9 +580,11 @@ fn extract_chat_facts_streaming(
 
 fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequest, WireError> {
     let body: Value = serde_json::from_slice(raw)?;
-    let obj = body.as_object().ok_or_else(|| {
+    let raw_obj = body.as_object().ok_or_else(|| {
         WireError::InvalidRequest("OpenAI Chat body must be a JSON object".into())
     })?;
+    let merged_obj = super::merge_extra_body(raw_obj)?;
+    let obj: &Map<String, Value> = merged_obj.as_ref();
 
     let model = obj
         .get("model")
@@ -649,24 +652,24 @@ fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequ
         req.tool_choice = parse_chat_tool_choice(fc_val)?;
     }
 
-    // Parse `GenerationParams`
-    if let Some(mct) = obj.get("max_completion_tokens").and_then(Value::as_u64) {
-        req.params.max_tokens = Some(mct.min(u32::MAX as u64) as u32);
+    // Parse `GenerationParams` (with string-number coercion + cross-protocol expansion)
+    if let Some(mct) = super::parse_opt_u32(obj, "max_completion_tokens")? {
+        req.params.max_tokens = Some(mct);
         req.passthrough.extra_fields.insert(
             "x_max_tokens_field".to_owned(),
             Value::String("max_completion_tokens".to_owned()),
         );
-    } else if let Some(mt) = obj.get("max_tokens").and_then(Value::as_u64) {
-        req.params.max_tokens = Some(mt.min(u32::MAX as u64) as u32);
+    } else if let Some(mt) = super::parse_opt_u32(obj, "max_tokens")? {
+        req.params.max_tokens = Some(mt);
         req.passthrough.extra_fields.insert(
             "x_max_tokens_field".to_owned(),
             Value::String("max_tokens".to_owned()),
         );
     }
-    if let Some(temp) = obj.get("temperature").and_then(Value::as_f64) {
+    if let Some(temp) = super::parse_opt_f64(obj, "temperature")? {
         req.params.temperature = Some(temp);
     }
-    if let Some(tp) = obj.get("top_p").and_then(Value::as_f64) {
+    if let Some(tp) = super::parse_opt_f64(obj, "top_p")? {
         req.params.top_p = Some(tp);
     }
     if let Some(stop_val) = obj.get("stop").filter(|v| !v.is_null()) {
@@ -678,7 +681,14 @@ fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequ
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        req.params.effort = Some(CompactString::from(eff));
+        if matches!(
+            eff.to_ascii_lowercase().as_str(),
+            "none" | "off" | "disabled" | "0"
+        ) {
+            req.params.thinking = gateway_ir::ThinkingMode::Disabled;
+        } else {
+            req.params.effort = Some(CompactString::from(eff));
+        }
     }
     if let Some(ptc) = obj.get("parallel_tool_calls").and_then(Value::as_bool) {
         req.params.parallel_tool_calls = Some(ptc);
@@ -694,9 +704,10 @@ fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequ
     {
         req.params.service_tier = Some(CompactString::from(tier));
     }
-    if let Some(seed) = obj.get("seed").and_then(Value::as_i64) {
+    if let Some(seed) = super::parse_opt_i64(obj, "seed")? {
         req.params.seed = Some(seed);
     }
+    super::apply_cross_protocol_params(obj, &mut req)?;
 
     // Passthrough & Session Key
     if let Some(pck) = obj
@@ -756,6 +767,14 @@ fn parse_chat_full(raw: &[u8], headers: &HeaderMap) -> Result<NormalizedFlatRequ
                 | "response_format"
                 | "service_tier"
                 | "seed"
+                | "top_k"
+                | "frequency_penalty"
+                | "presence_penalty"
+                | "speed"
+                | "thinking"
+                | "output_config"
+                | "google"
+                | "extra_body"
                 | "prompt_cache_key"
                 | "stream"
         ) || super::is_reserved_internal_extra_key(k.as_str())
@@ -1254,24 +1273,65 @@ fn extract_chat_text_parts(content: Option<&Value>) -> Result<Vec<String>, WireE
 
 fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatMedia> {
     match ptype {
-        "image_url" => {
-            let iu = pobj.get("image_url")?;
-            let (raw_url, detail) = if let Some(s) = iu.as_str() {
-                (s.trim(), None)
-            } else if let Some(iobj) = iu.as_object() {
-                let u = iobj.get("url").and_then(Value::as_str).unwrap_or("").trim();
-                let d = iobj
-                    .get("detail")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(CompactString::from);
-                (u, d)
-            } else {
-                return None;
+        "image_url" | "input_image" => {
+            let iu = pobj.get("image_url");
+            let (raw_url, detail, file_id) = match iu {
+                Some(Value::String(s)) => {
+                    let d = pobj
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(CompactString::from);
+                    (s.trim(), d, None)
+                }
+                Some(Value::Object(iobj)) => {
+                    let u = iobj.get("url").and_then(Value::as_str).unwrap_or("").trim();
+                    let d = iobj
+                        .get("detail")
+                        .or_else(|| pobj.get("detail"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(CompactString::from);
+                    let fid = iobj
+                        .get("file_id")
+                        .or_else(|| pobj.get("file_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    (u, d, fid)
+                }
+                _ => {
+                    let d = pobj
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(CompactString::from);
+                    let fid = pobj
+                        .get("file_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    ("", d, fid)
+                }
             };
             if raw_url.is_empty() {
-                return None;
+                let fid = file_id?;
+                return Some(FlatMedia {
+                    kind: MediaKind::Image,
+                    media_type: CompactString::const_new("image/png"),
+                    source: MediaSource::FileId {
+                        file_id: fid.to_owned(),
+                    },
+                    detail,
+                    filename: None,
+                    context: None,
+                    citations: None,
+                    video_metadata: None,
+                    media_resolution: None,
+                });
             }
             if let Some((mime, data)) = split_data_url(raw_url) {
                 Some(FlatMedia {
@@ -1453,7 +1513,8 @@ fn parse_chat_user_content(
                             }
                         }
                     }
-                    "image_url" | "input_audio" | "audio" | "audio_url" | "video_url" | "file" => {
+                    "image_url" | "input_image" | "input_audio" | "audio" | "audio_url"
+                    | "video_url" | "file" => {
                         if let Some(media) = parse_chat_media_part(ptype, pobj) {
                             req.items.push(FlatItem {
                                 turn_index: 0,
@@ -1864,22 +1925,49 @@ impl OpenAiChatStreamEncoder {
         write_anon_sse(out, &chunk);
     }
 
-    fn emit_delta_chunk(&mut self, out: &mut BytesMut, delta: Value, finish_reason: Option<&str>) {
+    #[inline]
+    fn emit_typed_delta_chunk<D: Serialize>(
+        &mut self,
+        out: &mut BytesMut,
+        delta: &D,
+        finish_reason: Option<&str>,
+    ) {
         self.ensure_preamble(out);
-        let id = self.effective_id();
+        if self.id.is_empty() {
+            let ts = self.created_ts();
+            self.id = synth_prefixed_id("chatcmpl-", &self.model, ts);
+        }
         let created = self.created_ts();
-        let chunk = json!({
-            "id": id,
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": self.model,
-            "choices": [{
-                "index": 0,
-                "delta": delta,
-                "finish_reason": finish_reason,
-            }]
-        });
-        write_anon_sse(out, &chunk);
+        #[derive(Serialize)]
+        struct Choice<'a, D: Serialize> {
+            index: u32,
+            delta: &'a D,
+            finish_reason: Option<&'a str>,
+        }
+        #[derive(Serialize)]
+        struct Chunk<'a, D: Serialize> {
+            id: &'a str,
+            object: &'static str,
+            created: u64,
+            model: &'a str,
+            choices: [Choice<'a, D>; 1],
+        }
+        let chunk = Chunk {
+            id: &self.id,
+            object: "chat.completion.chunk",
+            created,
+            model: &self.model,
+            choices: [Choice {
+                index: 0,
+                delta,
+                finish_reason,
+            }],
+        };
+        write_anon_sse_typed(out, &chunk);
+    }
+
+    fn emit_delta_chunk(&mut self, out: &mut BytesMut, delta: Value, finish_reason: Option<&str>) {
+        self.emit_typed_delta_chunk(out, &delta, finish_reason);
     }
 }
 
@@ -1935,12 +2023,26 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
             }
             FlatStreamEvent::ThinkingDelta { text, .. } => {
                 if !text.is_empty() {
-                    self.emit_delta_chunk(out, json!({ "reasoning_content": text }), None);
+                    #[derive(Serialize)]
+                    struct ReasoningDelta<'a> {
+                        reasoning_content: &'a str,
+                    }
+                    self.emit_typed_delta_chunk(
+                        out,
+                        &ReasoningDelta {
+                            reasoning_content: &text,
+                        },
+                        None,
+                    );
                 }
             }
             FlatStreamEvent::TextDelta { text, .. } => {
                 if !text.is_empty() {
-                    self.emit_delta_chunk(out, json!({ "content": text }), None);
+                    #[derive(Serialize)]
+                    struct ContentDelta<'a> {
+                        content: &'a str,
+                    }
+                    self.emit_typed_delta_chunk(out, &ContentDelta { content: &text }, None);
                 }
             }
             FlatStreamEvent::ToolCallStart {
@@ -2000,16 +2102,29 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
                 if let Some(slot) = self.tool_calls.get_mut(&index) {
                     let chat_idx = slot.chat_index;
                     slot.emitted_args = true;
-                    self.emit_delta_chunk(
+                    #[derive(Serialize)]
+                    struct FnArgs<'a> {
+                        arguments: &'a str,
+                    }
+                    #[derive(Serialize)]
+                    struct TcEntry<'a> {
+                        index: u32,
+                        function: FnArgs<'a>,
+                    }
+                    #[derive(Serialize)]
+                    struct TcDelta<'a> {
+                        tool_calls: [TcEntry<'a>; 1],
+                    }
+                    self.emit_typed_delta_chunk(
                         out,
-                        json!({
-                            "tool_calls": [{
-                                "index": chat_idx,
-                                "function": {
-                                    "arguments": partial_json,
-                                }
-                            }]
-                        }),
+                        &TcDelta {
+                            tool_calls: [TcEntry {
+                                index: chat_idx,
+                                function: FnArgs {
+                                    arguments: &partial_json,
+                                },
+                            }],
+                        },
                         None,
                     );
                 }
@@ -2133,14 +2248,20 @@ impl ClientStreamEncoder for OpenAiChatStreamEncoder {
     }
 }
 
-fn write_anon_sse(out: &mut BytesMut, payload: &Value) {
+#[inline]
+fn write_anon_sse_typed<T: Serialize>(out: &mut BytesMut, payload: &T) {
+    use bytes::BufMut as _;
     out.extend_from_slice(b"data: ");
-    if let Ok(bytes) = serde_json::to_vec(payload) {
-        out.extend_from_slice(&bytes);
-    } else {
+    let start = out.len();
+    if serde_json::to_writer(out.writer(), payload).is_err() {
+        out.truncate(start);
         out.extend_from_slice(b"{}");
     }
     out.extend_from_slice(b"\n\n");
+}
+
+fn write_anon_sse(out: &mut BytesMut, payload: &Value) {
+    write_anon_sse_typed(out, payload);
 }
 
 fn chat_wire_finish_reason(reason: &FlatStopReason) -> &'static str {
@@ -2173,16 +2294,27 @@ fn build_chat_usage_json(u: &FlatUsage) -> Value {
         "total_tokens".to_owned(),
         Value::Number(total_tokens.into()),
     );
-    if cache_read > 0 {
-        obj.insert(
-            "prompt_tokens_details".to_owned(),
-            json!({ "cached_tokens": cache_read }),
-        );
+    if cache_read > 0 || u.image_input_tokens.is_some_and(|v| v > 0) {
+        let mut details = Map::new();
+        if cache_read > 0 {
+            details.insert("cached_tokens".to_owned(), Value::Number(cache_read.into()));
+        }
+        if let Some(img_in) = u.image_input_tokens.filter(|&v| v > 0) {
+            details.insert("image_tokens".to_owned(), Value::Number(img_in.into()));
+        }
+        obj.insert("prompt_tokens_details".to_owned(), Value::Object(details));
     }
-    if let Some(rt) = u.reasoning_tokens.filter(|&v| v > 0) {
+    if u.reasoning_tokens.is_some_and(|v| v > 0) || u.image_output_tokens.is_some_and(|v| v > 0) {
+        let mut details = Map::new();
+        if let Some(rt) = u.reasoning_tokens.filter(|&v| v > 0) {
+            details.insert("reasoning_tokens".to_owned(), Value::Number(rt.into()));
+        }
+        if let Some(img_out) = u.image_output_tokens.filter(|&v| v > 0) {
+            details.insert("image_tokens".to_owned(), Value::Number(img_out.into()));
+        }
         obj.insert(
             "completion_tokens_details".to_owned(),
-            json!({ "reasoning_tokens": rt }),
+            Value::Object(details),
         );
     }
     Value::Object(obj)
@@ -3034,5 +3166,43 @@ mod tests {
             .unwrap();
         let body: Value = serde_json::from_slice(&rendered.body).unwrap();
         assert_eq!(body["choices"][0]["message"]["content"], expected_md);
+    }
+
+    #[test]
+    fn chat_image_detail_original_sediment_file_id_and_usage_tokens() {
+        let req_body = json!({
+            "model": "gpt-5.4",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "sediment://file_chat_1", "detail": "original"}},
+                    {"type": "input_image", "file_id": "file-chat-2", "detail": "original"}
+                ]
+            }]
+        });
+        let raw = serde_json::to_vec(&req_body).unwrap();
+        let parsed = OpenAiChatWireParser
+            .parse_normalized(&raw, &http::HeaderMap::new())
+            .unwrap();
+        assert_eq!(parsed.items.len(), 2);
+        assert!(matches!(
+            &parsed.items[0].block,
+            FlatBlock::Media(m) if matches!(&m.source, MediaSource::Url { url } if url == "sediment://file_chat_1") && m.detail.as_deref() == Some("original")
+        ));
+        assert!(matches!(
+            &parsed.items[1].block,
+            FlatBlock::Media(m) if matches!(&m.source, MediaSource::FileId { file_id } if file_id == "file-chat-2") && m.detail.as_deref() == Some("original")
+        ));
+
+        let usage = FlatUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(50),
+            image_input_tokens: Some(64),
+            image_output_tokens: Some(20),
+            ..Default::default()
+        };
+        let u_json = build_chat_usage_json(&usage);
+        assert_eq!(u_json["prompt_tokens_details"]["image_tokens"], 64);
+        assert_eq!(u_json["completion_tokens_details"]["image_tokens"], 20);
     }
 }

@@ -306,11 +306,18 @@ pub struct NodeMutable {
     pub model_allowlist_live: Vec<CompactString>,
     pub model_allowlist_live_authoritative: bool,
     pub model_group_quotas: BTreeMap<CompactString, ModelGroupQuotaTelemetry>,
+    pub dataplane_reported_model_group_quotas: bool,
+    pub has_spendable_credits_live: Option<bool>,
+    pub codex_credits_expires_at_ms: Option<u64>,
+    pub codex_credits_balance: Option<CompactString>,
+    pub dataplane_reported_codex_credits: bool,
     pub external_in_flight: u32,
     pub runtime_capabilities: BTreeMap<String, bool>,
     pub runtime_max_concurrency: Option<u32>,
+    pub dataplane_reported_runtime_max_concurrency: bool,
     pub cached_cfg_max_concurrency: Option<u32>,
     pub kernel_busy: bool,
+    pub dataplane_reported_kernel_busy: bool,
 
     // Live capacity / concurrency state
     pub in_flight: u32,
@@ -421,11 +428,18 @@ impl Default for NodeMutable {
             model_allowlist_live: Vec::new(),
             model_allowlist_live_authoritative: false,
             model_group_quotas: BTreeMap::new(),
+            dataplane_reported_model_group_quotas: false,
+            has_spendable_credits_live: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+            dataplane_reported_codex_credits: false,
             external_in_flight: 0,
             runtime_capabilities: BTreeMap::new(),
             runtime_max_concurrency: None,
+            dataplane_reported_runtime_max_concurrency: false,
             cached_cfg_max_concurrency: None,
             kernel_busy: false,
+            dataplane_reported_kernel_busy: false,
             in_flight: 0,
             live_leases: HashSet::new(),
             committed_leases: HashSet::new(),
@@ -605,6 +619,7 @@ impl NodeMutable {
             || !self.model_allowlist_live.is_empty()
             || self.active_hours_window_live.is_some()
             || self.transient_ban_until_ms != 0
+            || self.has_spendable_credits_live == Some(true)
         {
             f |= FLAG_COLD_INSPECT;
         }
@@ -937,8 +952,11 @@ impl NodeMutable {
             self.model_allowlist_live = v.clone().unwrap_or_default();
             became_freer = true;
         }
-        if !control_plane_only {
-            if let Some(groups) = &upd.model_group_quotas {
+        if let Some(groups) = &upd.model_group_quotas {
+            if source == TelemetrySource::DataPlane {
+                self.dataplane_reported_model_group_quotas = true;
+            }
+            if !control_plane_only || !self.dataplane_reported_model_group_quotas {
                 // Merge/upsert per model group key so incremental telemetry updates do not wipe sibling groups.
                 for (group_key, quota) in groups {
                     let key = CompactString::from(group_key.as_str());
@@ -957,6 +975,40 @@ impl NodeMutable {
                 }
             }
         }
+        if upd.has_spendable_credits.is_some()
+            || upd.codex_credits_expires_at_ms.is_some()
+            || upd.codex_credits_balance.is_some()
+        {
+            let incoming_expires = upd.codex_credits_expires_at_ms.flatten().unwrap_or(0);
+            let current_expires = self.codex_credits_expires_at_ms.unwrap_or(0);
+            let allow_credits = if source == TelemetrySource::DataPlane {
+                self.dataplane_reported_codex_credits = true;
+                true
+            } else if !control_plane_only || !self.dataplane_reported_codex_credits {
+                true
+            } else {
+                // Allow a newer control-plane `/wham/usage` probe to refresh older dataplane state.
+                incoming_expires > current_expires
+            };
+            if allow_credits {
+                let prev_spendable = self.has_spendable_credits_live == Some(true);
+                if let Some(v) = upd.has_spendable_credits {
+                    self.has_spendable_credits_live = Some(v);
+                }
+                if let Some(v) = &upd.codex_credits_expires_at_ms {
+                    self.codex_credits_expires_at_ms = v.filter(|ms| *ms > 0);
+                }
+                if let Some(v) = &upd.codex_credits_balance {
+                    self.codex_credits_balance = v.clone();
+                }
+                if !prev_spendable
+                    && self.has_spendable_credits_live == Some(true)
+                    && self.codex_credits_expires_at_ms.is_some_and(|ms| ms > 0)
+                {
+                    became_freer = true;
+                }
+            }
+        }
         if let Some(v) = upd.external_in_flight {
             if v < self.external_in_flight {
                 became_freer = true;
@@ -972,8 +1024,11 @@ impl NodeMutable {
             }
             self.runtime_capabilities = caps.clone();
         }
-        if !control_plane_only {
-            if let Some(v) = &upd.runtime_max_concurrency {
+        if let Some(v) = &upd.runtime_max_concurrency {
+            if source == TelemetrySource::DataPlane {
+                self.dataplane_reported_runtime_max_concurrency = true;
+            }
+            if !control_plane_only || !self.dataplane_reported_runtime_max_concurrency {
                 let prev = self.runtime_max_concurrency;
                 self.runtime_max_concurrency = *v;
                 match (prev, *v) {
@@ -982,7 +1037,12 @@ impl NodeMutable {
                     _ => {}
                 }
             }
-            if let Some(v) = upd.kernel_busy {
+        }
+        if let Some(v) = upd.kernel_busy {
+            if source == TelemetrySource::DataPlane {
+                self.dataplane_reported_kernel_busy = true;
+            }
+            if !control_plane_only || !self.dataplane_reported_kernel_busy {
                 if !v && self.kernel_busy {
                     became_freer = true;
                 }

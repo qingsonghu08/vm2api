@@ -19,6 +19,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
+use vm2_core::config::MAX_ACCOUNTS_PER_REQUEST;
 
 /// `{ ok: false, status, body }` of a rejected PUT.
 #[derive(Clone, Debug, PartialEq)]
@@ -512,11 +513,11 @@ impl RoutingRuntime {
         let fo = prop(b, "failover");
         if plain_object(fo).is_some_and(|m| m.contains_key("max_accounts_per_request")) {
             let cap = prop(fo, "max_accounts_per_request");
-            let ok = matches!(int_of(cap), Some(n) if n.abs() <= 9_007_199_254_740_991.0 && (1.0..=3.0).contains(&n));
+            let ok = int_of(cap).is_some_and(|n| (1.0..=MAX_ACCOUNTS_PER_REQUEST).contains(&n));
             if !ok {
                 return Err(validate::bad(
                     "invalid_failover_account_cap",
-                    "单请求账号总数必须为 1–3 的整数（含首号）",
+                    format!("单请求账号总数必须为 1–{MAX_ACCOUNTS_PER_REQUEST} 的整数（含首号）"),
                 ));
             }
         }
@@ -706,6 +707,9 @@ impl RoutingRuntime {
             {
                 let v = normalize_craggemini_custom_agent_profile(ca);
                 set(&mut nc, "craggemini_custom_agent_profile", s(&v));
+            }
+            if cpm.contains_key("count_tokens_mode") || nc.contains_key("count_tokens_mode") {
+                set(&mut nc, "count_tokens_mode", s("local"));
             }
             draft.insert("compatibility".into(), Value::Object(nc));
         }
@@ -1232,6 +1236,7 @@ fn present_compatibility(compat: Js<'_>) -> Value {
     set(&mut out, "craggemini_system_placement", s(pl));
     let ca = normalize_craggemini_custom_agent_profile(out.get("craggemini_custom_agent_profile"));
     set(&mut out, "craggemini_custom_agent_profile", s(&ca));
+    set(&mut out, "count_tokens_mode", s("local"));
     Value::Object(out)
 }
 
@@ -1251,6 +1256,39 @@ fn present_inference(inf: Js<'_>) -> Value {
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+
+    #[tokio::test]
+    async fn account_cap_round_trips_and_invalid_updates_leave_routing_untouched() {
+        let path =
+            std::env::temp_dir().join(format!("vm2-account-cap-{}.json", std::process::id()));
+        let seed = json!({"failover":{"max_accounts_per_request":3,"max_account_switches":2}});
+        let rt = RoutingRuntime::new(path.clone(), seed, Arc::new(NoRoutingHooks));
+        for cap in [1, 3, 4, 5, 16] {
+            rt.put(json!({"failover":{"max_accounts_per_request":cap}}))
+                .await
+                .unwrap();
+            let reloaded = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
+            let response = reloaded.view().await;
+            let failover = &response["data"]["failover"];
+            assert_eq!(
+                failover["max_accounts_per_request"].as_f64(),
+                Some(f64::from(cap))
+            );
+            assert_eq!(failover["max_account_switches"].as_f64(), Some(2.0));
+        }
+
+        let stored = std::fs::read(&path).unwrap();
+        for cap in [json!(0), json!(17), json!(3.5), json!("4"), json!(null)] {
+            let err = rt
+                .put(json!({"failover":{"max_accounts_per_request":cap}}))
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, 400);
+            assert_eq!(err.body["error"]["code"], "invalid_failover_account_cap");
+            assert_eq!(std::fs::read(&path).unwrap(), stored);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     struct RecordingHooks {
         broadcasts: StdMutex<Vec<(String, Value)>>,
@@ -1431,6 +1469,66 @@ mod tests {
             rt.current()["compatibility"]["craggemini_custom_agent_profile"],
             json!("coding-agent")
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn count_tokens_mode_accepts_legacy_values_and_normalizes_to_local() {
+        let dir = std::env::temp_dir().join(format!("vm2-ct-mode-norm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("routing.json");
+        let seed = json!({
+            "compatibility": {
+                "count_tokens": true,
+                "count_tokens_mode": "calibrated"
+            }
+        });
+        let rt = RoutingRuntime::new(path.clone(), seed, Arc::new(NoRoutingHooks));
+
+        // GET view always presents count_tokens_mode as "local" even when seed had "calibrated".
+        let initial = rt.view().await;
+        assert_eq!(
+            initial["data"]["compatibility"]["count_tokens_mode"],
+            json!("local")
+        );
+
+        // Legacy values ("calibrated", "passthrough", unknown string) never block saves and persist as "local".
+        for legacy in ["calibrated", "passthrough", "local", "legacy_upstream"] {
+            let _res = rt
+                .put(json!({
+                    "compatibility": {
+                        "count_tokens_mode": legacy,
+                        "cache_ttl": "1h"
+                    }
+                }))
+                .await
+                .expect("legacy count_tokens_mode must not block routing save");
+            assert_eq!(
+                rt.current()["compatibility"]["count_tokens_mode"],
+                json!("local")
+            );
+            let view = rt.view().await;
+            assert_eq!(
+                view["data"]["compatibility"]["count_tokens_mode"],
+                json!("local")
+            );
+        }
+
+        // Persisted routing.json on disk is normalized to "local".
+        let saved_disk: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved_disk["compatibility"]["count_tokens_mode"],
+            json!("local")
+        );
+
+        // Non-string count_tokens_mode is rejected cleanly.
+        let bad = rt
+            .put(json!({ "compatibility": { "count_tokens_mode": 123 } }))
+            .await;
+        assert!(bad.is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

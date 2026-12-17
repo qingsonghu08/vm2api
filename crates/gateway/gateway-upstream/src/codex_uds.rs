@@ -46,6 +46,7 @@ pub enum CodexBodyStream {
         finished: bool,
     },
     Http(ApiDirectBodyStream),
+    Channel(tokio::sync::mpsc::Receiver<Result<Bytes, UpstreamStreamError>>),
     Buffered(Option<Bytes>),
 }
 
@@ -53,6 +54,7 @@ impl CodexBodyStream {
     pub async fn next_chunk(&mut self) -> Option<Result<Bytes, UpstreamStreamError>> {
         match self {
             Self::Http(s) => s.next_chunk().await,
+            Self::Channel(rx) => rx.recv().await,
             Self::Buffered(slot) => slot.take().filter(|b| !b.is_empty()).map(Ok),
             Self::Uds {
                 incoming,
@@ -904,12 +906,351 @@ struct PooledUdsSender {
     returned_at: Instant,
 }
 
+/// Resolved Codex slot identity derived from `<project_root>/data/computers/<account_ref>/computer-profile.json`
+/// (1:1 with `codex-kernel-supervisor.mjs:resolveCodexIdentity` & `codex-kernel-client.mjs:prepareCodexEnvelope`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedCodexSlotIdentity {
+    pub device_id: Option<String>,
+    pub client_environment: Option<serde_json::Value>,
+    pub telemetry_runtime: Option<serde_json::Value>,
+}
+
+fn looks_like_uuid_str(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.len() != 36 {
+        return false;
+    }
+    let expected = [8, 4, 4, 4, 12];
+    let mut parts = trimmed.split('-');
+    for want in expected {
+        let Some(p) = parts.next() else {
+            return false;
+        };
+        if p.len() != want || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+    }
+    parts.next().is_none()
+}
+
+fn normalize_codex_distro_id(raw: Option<&str>) -> Option<&'static str> {
+    let s = raw?.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if s.contains("ubuntu") {
+        Some("ubuntu")
+    } else if s.contains("debian") {
+        Some("debian")
+    } else if s.contains("fedora") {
+        Some("fedora")
+    } else {
+        None
+    }
+}
+
+fn normalize_codex_version_id(raw: Option<&str>, distro_id: &str) -> String {
+    if let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        // Match leading numeric semantic version (`^\d+(?:\.\d+){0,2}`) just like Node `normalizeSemanticVersionId`.
+        let mut collected: Vec<&str> = Vec::new();
+        for part in s.split('.') {
+            if collected.len() >= 3 || part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit())
+            {
+                break;
+            }
+            collected.push(part);
+        }
+        if !collected.is_empty() {
+            return collected.join(".");
+        }
+    }
+    match distro_id {
+        "debian" => "12".to_owned(),
+        "fedora" => "41".to_owned(),
+        _ => "24.04".to_owned(),
+    }
+}
+
+fn first_non_empty_str<'a>(candidates: &[Option<&'a str>]) -> Option<&'a str> {
+    candidates
+        .iter()
+        .copied()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+}
+
+fn read_slot_installation_id_file(project_root: &Path, account_ref: &str) -> Option<String> {
+    let path = project_root
+        .join("vms")
+        .join(account_ref)
+        .join("run")
+        .join("codex-installation-id");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    looks_like_uuid_str(trimmed).then(|| trimmed.to_owned())
+}
+
+fn read_vm_record_json(project_root: &Path, account_ref: &str) -> Option<serde_json::Value> {
+    let path = project_root.join("vms").join(format!("{account_ref}.json"));
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn derive_identity_from_computer_profile(
+    profile: &serde_json::Value,
+    fallback_device_id: Option<&str>,
+) -> Option<ResolvedCodexSlotIdentity> {
+    let profile_obj = profile.as_object()?;
+    let dev = profile_obj.get("device").and_then(|v| v.as_object());
+    let explicit_env = profile_obj
+        .get("codex")
+        .and_then(|v| v.get("client_environment"))
+        .and_then(|v| v.as_object());
+
+    let profile_install = dev
+        .and_then(|d| d.get("installation_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| looks_like_uuid_str(s))
+        .map(str::to_owned);
+    let device_id = profile_install.or_else(|| {
+        fallback_device_id
+            .map(str::trim)
+            .filter(|s| looks_like_uuid_str(s))
+            .map(str::to_owned)
+    });
+
+    let distro_id = normalize_codex_distro_id(
+        explicit_env
+            .and_then(|e| e.get("os_release"))
+            .and_then(|o| o.get("id"))
+            .and_then(|v| v.as_str()),
+    )
+    .or_else(|| {
+        normalize_codex_distro_id(first_non_empty_str(&[
+            dev.and_then(|d| d.get("os_release"))
+                .and_then(|o| o.get("id"))
+                .and_then(|v| v.as_str()),
+            dev.and_then(|d| d.get("os_id")).and_then(|v| v.as_str()),
+            dev.and_then(|d| d.get("distro")).and_then(|v| v.as_str()),
+            dev.and_then(|d| d.get("os_name")).and_then(|v| v.as_str()),
+            dev.and_then(|d| d.get("source_profile"))
+                .and_then(|v| v.as_str()),
+        ]))
+    })
+    .unwrap_or("ubuntu");
+
+    let version_id = normalize_codex_version_id(
+        first_non_empty_str(&[
+            explicit_env
+                .and_then(|e| e.get("os_release"))
+                .and_then(|o| o.get("version_id"))
+                .and_then(|v| v.as_str()),
+            dev.and_then(|d| d.get("os_release"))
+                .and_then(|o| o.get("version_id"))
+                .and_then(|v| v.as_str()),
+            dev.and_then(|d| d.get("os_version"))
+                .and_then(|v| v.as_str()),
+            dev.and_then(|d| d.get("version_id"))
+                .and_then(|v| v.as_str()),
+        ]),
+        distro_id,
+    );
+
+    let machine = first_non_empty_str(&[
+        explicit_env
+            .and_then(|e| e.get("machine"))
+            .and_then(|v| v.as_str()),
+        dev.and_then(|d| d.get("machine")).and_then(|v| v.as_str()),
+        dev.and_then(|d| d.get("arch")).and_then(|v| v.as_str()),
+    ])
+    .map(|m| {
+        if m.eq_ignore_ascii_case("aarch64") || m.eq_ignore_ascii_case("arm64") {
+            "aarch64"
+        } else {
+            "x86_64"
+        }
+    })
+    .unwrap_or("x86_64");
+
+    let term = first_non_empty_str(&[
+        explicit_env
+            .and_then(|e| e.get("term"))
+            .and_then(|v| v.as_str()),
+        dev.and_then(|d| d.get("term")).and_then(|v| v.as_str()),
+    ])
+    .unwrap_or("xterm-256color");
+
+    let mut client_env = serde_json::Map::new();
+    client_env.insert(
+        "os_release".into(),
+        serde_json::json!({
+            "id": distro_id,
+            "version_id": version_id,
+        }),
+    );
+    client_env.insert("machine".into(), serde_json::json!(machine));
+    client_env.insert("term".into(), serde_json::json!(term));
+    if let Some(tp) = explicit_env
+        .and_then(|e| e.get("term_program"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        client_env.insert("term_program".into(), serde_json::json!(tp));
+    }
+    if let Some(tpv) = explicit_env
+        .and_then(|e| e.get("term_program_version"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        client_env.insert("term_program_version".into(), serde_json::json!(tpv));
+    }
+
+    let telemetry_runtime = serde_json::json!({
+        "runtime_os": "linux",
+        "runtime_os_version": version_id,
+        "runtime_arch": machine,
+    });
+
+    Some(ResolvedCodexSlotIdentity {
+        device_id,
+        client_environment: Some(serde_json::Value::Object(client_env)),
+        telemetry_runtime: Some(telemetry_runtime),
+    })
+}
+
+/// Resolve a Codex slot's `client_environment`, `telemetry_runtime`, and `installation_id`
+/// from `<project_root>/data/computers/<account_ref>/computer-profile.json` (with fallback to
+/// `vms/<account_ref>/run/codex-installation-id` and `vms/<account_ref>.json`).
+pub fn resolve_codex_slot_identity(
+    project_root: &Path,
+    account_ref: &str,
+) -> Option<ResolvedCodexSlotIdentity> {
+    let slot_id = account_ref.trim();
+    if slot_id.is_empty()
+        || slot_id.contains('/')
+        || slot_id.contains('\\')
+        || slot_id.contains("..")
+    {
+        return None;
+    }
+    let existing_id = read_slot_installation_id_file(project_root, slot_id);
+    let profile_path = project_root
+        .join("data")
+        .join("computers")
+        .join(slot_id)
+        .join("computer-profile.json");
+    if let Ok(raw) = std::fs::read_to_string(&profile_path) {
+        if let Ok(profile) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(mut resolved) =
+                derive_identity_from_computer_profile(&profile, existing_id.as_deref())
+            {
+                if resolved.device_id.is_none() {
+                    resolved.device_id =
+                        read_vm_record_json(project_root, slot_id).and_then(|vm| {
+                            vm.get("codex")
+                                .and_then(|c| c.get("installation_id"))
+                                .or_else(|| vm.get("device_id"))
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| looks_like_uuid_str(s))
+                                .map(str::to_owned)
+                        });
+                }
+                return Some(resolved);
+            }
+        }
+    }
+
+    // Legacy Docker/KVM fallback: no unified computer-profile.json, check vm.json guest runtime + installation_id.
+    let vm = read_vm_record_json(project_root, slot_id);
+    let telemetry_runtime = vm.as_ref().and_then(|v| {
+        let rt = v.get("runtime")?.as_object()?;
+        let collected = rt.get("identity_collected_at")?;
+        if collected.is_null()
+            || collected == &serde_json::Value::Bool(false)
+            || collected.as_str() == Some("")
+        {
+            return None;
+        }
+        let os = rt
+            .get("guest_platform")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let ver = rt
+            .get("guest_os_version")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let arch = rt
+            .get("guest_arch")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some(serde_json::json!({
+            "runtime_os": os,
+            "runtime_os_version": ver,
+            "runtime_arch": arch,
+        }))
+    });
+    let device_id = existing_id.or_else(|| {
+        vm.as_ref().and_then(|v| {
+            v.get("codex")
+                .and_then(|c| c.get("installation_id"))
+                .or_else(|| v.get("device_id"))
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| looks_like_uuid_str(s))
+                .map(str::to_owned)
+        })
+    });
+    if device_id.is_none() && telemetry_runtime.is_none() {
+        return None;
+    }
+    Some(ResolvedCodexSlotIdentity {
+        device_id,
+        client_environment: None,
+        telemetry_runtime,
+    })
+}
+
+/// Inject missing `options.{client_environment, telemetry_runtime}` into `envelope` without
+/// overwriting caller-supplied fields or creating an empty `options` block. `installation_id`
+/// is always pinned to the slot's registered `device_id` when one is known.
+pub fn inject_codex_identity_options(
+    envelope: &mut CodexKernelEnvelope,
+    identity: &ResolvedCodexSlotIdentity,
+) {
+    let mut opts = envelope.options.clone().unwrap_or_default();
+    if opts.client_environment.is_none() {
+        opts.client_environment = identity.client_environment.clone();
+    }
+    if opts.telemetry_runtime.is_none() {
+        opts.telemetry_runtime = identity.telemetry_runtime.clone();
+    }
+    // The slot's registered `device_id` is authoritative: the shared kernel rejects any other
+    // `installation_id` for this account with 409 `AccountIdentityMismatch`, so a gateway-synthesized
+    // id (e.g. `ensure_uuid_v4_installation_id` seeded from the slot id) must not win over it.
+    if identity.device_id.is_some() {
+        opts.installation_id = identity.device_id.clone();
+    }
+    if !opts.is_empty() {
+        envelope.options = Some(opts);
+    }
+}
+
 pub struct CodexUdsClient {
     project_root: PathBuf,
     fleet_store: Arc<dyn FleetSnapshotStore>,
     http_bridge: Arc<ApiDirectClient>,
+    direct_ws_http: Arc<crate::codex_ws::CodexDirectWsHttpTransport>,
     pool: DashMap<PathBuf, VecDeque<PooledUdsSender>>,
     shared_account_gens: DashMap<(PathBuf, String), (u64, Option<u64>, Instant)>,
+    shared_account_gen_inflight: DashMap<PathBuf, Arc<tokio::sync::Notify>>,
     kernel_capabilities: DashMap<String, (HashSet<String>, Instant)>,
     connect_timeout: Duration,
     idle_ttl: Duration,
@@ -926,13 +1267,19 @@ impl CodexUdsClient {
             project_root,
             fleet_store,
             http_bridge,
+            direct_ws_http: Arc::new(crate::codex_ws::CodexDirectWsHttpTransport::default()),
             pool: DashMap::new(),
             shared_account_gens: DashMap::new(),
+            shared_account_gen_inflight: DashMap::new(),
             kernel_capabilities: DashMap::new(),
             connect_timeout: Duration::from_secs(10),
             idle_ttl: Duration::from_secs(60),
             direct_dialer: None,
         }
+    }
+
+    pub fn direct_ws_http(&self) -> &Arc<crate::codex_ws::CodexDirectWsHttpTransport> {
+        &self.direct_ws_http
     }
 
     pub fn with_direct_dialer(mut self, dialer: Arc<ClusterDirectDialer>) -> Self {
@@ -1016,6 +1363,12 @@ impl CodexUdsClient {
             });
 
         (sock_path, token)
+    }
+
+    /// Returns `true` when this Codex VM routes through the ABI 2 shared kernel daemon
+    /// (sole credential writer — host-side OAuth refresh MUST NOT run on this target).
+    pub fn is_shared_target(&self, vm: &VmRuntimeRecord) -> bool {
+        self.resolve_codex_target(vm).is_shared
     }
 
     fn resolve_codex_target(&self, vm: &VmRuntimeRecord) -> ResolvedCodexTarget {
@@ -1128,12 +1481,67 @@ impl CodexUdsClient {
         if ref_clean.is_empty() {
             return None;
         }
-        let cache_key = (sock_path.to_path_buf(), ref_clean.to_owned());
+        let sock_key = sock_path.to_path_buf();
+        let cache_key = (sock_key.clone(), ref_clean.to_owned());
         let now = Instant::now();
         if !force_refresh {
             if let Some(entry) = self.shared_account_gens.get(&cache_key) {
                 let (env_gen, binding_gen, fetched_at) = *entry.value();
                 if now.duration_since(fetched_at) <= SHARED_ACCOUNT_GEN_TTL && env_gen >= 1 {
+                    return Some((env_gen, binding_gen));
+                }
+            }
+        }
+
+        // Singleflight per shared daemon socket: deduplicate concurrent `/internal/v1/accounts`
+        // refreshes so bursts (>=20 RPM) issue only 1 UDS round-trip instead of N stampedes.
+        let waiter = {
+            use dashmap::mapref::entry::Entry;
+            match self.shared_account_gen_inflight.entry(sock_key.clone()) {
+                Entry::Occupied(occ) => Some(Arc::clone(occ.get())),
+                Entry::Vacant(vac) => {
+                    vac.insert(Arc::new(tokio::sync::Notify::new()));
+                    None
+                }
+            }
+        };
+        if let Some(notify) = waiter {
+            let wait_timeout = self.connect_timeout.min(Duration::from_secs(5));
+            let _ = tokio::time::timeout(wait_timeout, notify.notified()).await;
+            if let Some(entry) = self.shared_account_gens.get(&cache_key) {
+                let (env_gen, binding_gen, fetched_at) = *entry.value();
+                if Instant::now().duration_since(fetched_at) <= SHARED_ACCOUNT_GEN_TTL
+                    && env_gen >= 1
+                {
+                    return Some((env_gen, binding_gen));
+                }
+            }
+            return None;
+        }
+
+        struct SingleflightGuard<'a> {
+            map: &'a DashMap<PathBuf, Arc<tokio::sync::Notify>>,
+            key: PathBuf,
+        }
+        impl Drop for SingleflightGuard<'_> {
+            fn drop(&mut self) {
+                if let Some((_, notify)) = self.map.remove(&self.key) {
+                    notify.notify_waiters();
+                }
+            }
+        }
+        let _sf_guard = SingleflightGuard {
+            map: &self.shared_account_gen_inflight,
+            key: sock_key,
+        };
+
+        // Re-check cache after winning singleflight slot in case a prior leader just updated it.
+        if !force_refresh {
+            if let Some(entry) = self.shared_account_gens.get(&cache_key) {
+                let (env_gen, binding_gen, fetched_at) = *entry.value();
+                if Instant::now().duration_since(fetched_at) <= SHARED_ACCOUNT_GEN_TTL
+                    && env_gen >= 1
+                {
                     return Some((env_gen, binding_gen));
                 }
             }
@@ -1231,52 +1639,55 @@ impl CodexUdsClient {
         first_byte_timeout: Duration,
         stream_idle_timeout: Duration,
     ) -> Result<CodexUpstreamResponse, GatewayError> {
-        // Optional HTTP mock bridge (e.g. `cli-replay serve` capturing raw Codex `/v1/responses` JSON).
+        self.dispatch_responses_with_cancel(
+            vm,
+            envelope,
+            use_packed,
+            first_byte_timeout,
+            stream_idle_timeout,
+            None,
+        )
+        .await
+    }
+
+    pub async fn dispatch_responses_with_cancel(
+        &self,
+        vm: &VmRuntimeRecord,
+        envelope: &CodexKernelEnvelope,
+        use_packed: bool,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+        cancel: Option<crate::codex_ws::CancelToken>,
+    ) -> Result<CodexUpstreamResponse, GatewayError> {
+        // Optional direct/mock WS+HTTP bridge (e.g. `cli-replay serve` or direct Codex endpoint):
+        // uses WS-first with 800ms fast-path budget, pre-send HTTP SSE fallback, 5m cooldown, and
+        // `CancelToken` propagation.
         if let Some(mock_base) = self.resolve_http_mock_url(vm) {
-            let body_bytes = Bytes::from(
-                serde_json::to_vec(&envelope.body)
-                    .map_err(|e| GatewayError::Upstream(format!("serialize codex body: {e}")))?,
-            );
-            let mut hdrs = HeaderMap::new();
-            for (k, v) in &envelope.headers {
-                if let (Ok(hn), Ok(hv)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(v),
-                ) {
-                    hdrs.insert(hn, hv);
-                }
+            let mut eff_env = envelope.clone();
+            if vm.dataplane.eq_ignore_ascii_case("http_mock")
+                && eff_env
+                    .options
+                    .as_ref()
+                    .and_then(|o| o.upstream_transport.as_deref())
+                    .is_none_or(|t| t.eq_ignore_ascii_case("prefer_websocket"))
+            {
+                eff_env
+                    .options
+                    .get_or_insert_with(Default::default)
+                    .upstream_transport = Some("http".to_owned());
             }
-            let ep = ApiEndpointRecord {
-                id: vm.vm_id.clone(),
-                node_key: vm.node_key.clone(),
-                base_url: mock_base,
-                api_key: String::new(),
-                protocol: "openai_responses".into(),
-                proxy_url: None,
-                headers: BTreeMap::new(),
-                body_policy: None,
-                model_map: BTreeMap::new(),
-                enabled: true,
-                ..Default::default()
-            };
-            let resp = self
-                .http_bridge
-                .dispatch_typed_http(
-                    &ep,
-                    "/v1/responses",
-                    envelope.body.model.clone(),
-                    body_bytes,
-                    hdrs,
-                    UpstreamTlsMode::Default,
+            return self
+                .direct_ws_http
+                .dispatch_responses_envelope(
+                    &mock_base,
+                    None,
+                    vm.account_id.as_deref(),
+                    &eff_env,
                     first_byte_timeout,
                     stream_idle_timeout,
+                    cancel,
                 )
-                .await?;
-            return Ok(CodexUpstreamResponse {
-                status: resp.status,
-                headers: resp.headers,
-                body: CodexBodyStream::Http(resp.body),
-            });
+                .await;
         }
 
         let path = if use_packed {
@@ -1293,8 +1704,19 @@ impl CodexUdsClient {
             .unwrap_or_else(|| vm.vm_id.trim())
             .to_owned();
 
+        // Parity with Node `codex-kernel-client.mjs:prepareCodexEnvelope`: inject missing
+        // `options.{client_environment, telemetry_runtime, installation_id}` derived from
+        // `<project_root>/data/computers/<account_ref>/computer-profile.json` so `kin-codex-kernel`
+        // does not fall back to generic identity on shared/per-slot requests.
+        let mut prepared_envelope = envelope.clone();
+        if !account_ref.is_empty() {
+            if let Some(identity) = resolve_codex_slot_identity(&self.project_root, &account_ref) {
+                inject_codex_identity_options(&mut prepared_envelope, &identity);
+            }
+        }
+
         let (payload_bytes, sent_gen) =
-            if target.is_shared && envelope.account.is_none() && !account_ref.is_empty() {
+            if target.is_shared && prepared_envelope.account.is_none() && !account_ref.is_empty() {
                 let env_gen = self
                     .resolve_shared_account_generation(
                         &target.socket_path,
@@ -1304,18 +1726,19 @@ impl CodexUdsClient {
                     )
                     .await
                     .unwrap_or(1);
-                let mut patched = envelope.clone();
+                let mut patched = prepared_envelope.clone();
                 patched.account = Some(CodexKernelAccount {
                     account_ref: account_ref.clone(),
                     env_generation: env_gen,
+                    binding_generation: None,
                 });
                 let bytes = Bytes::from(serde_json::to_vec(&patched).map_err(|e| {
                     GatewayError::Upstream(format!("serialize codex envelope: {e}"))
                 })?);
                 (bytes, Some(env_gen))
             } else {
-                let env_gen = envelope.account.as_ref().map(|a| a.env_generation);
-                let bytes = Bytes::from(serde_json::to_vec(envelope).map_err(|e| {
+                let env_gen = prepared_envelope.account.as_ref().map(|a| a.env_generation);
+                let bytes = Bytes::from(serde_json::to_vec(&prepared_envelope).map_err(|e| {
                     GatewayError::Upstream(format!("serialize codex envelope: {e}"))
                 })?);
                 (bytes, env_gen)
@@ -1356,10 +1779,11 @@ impl CodexUdsClient {
                     .await
                 {
                     if next_gen >= 1 && Some(next_gen) != sent_gen {
-                        let mut patched = envelope.clone();
+                        let mut patched = prepared_envelope.clone();
                         patched.account = Some(CodexKernelAccount {
                             account_ref,
                             env_generation: next_gen,
+                            binding_generation: None,
                         });
                         let retry_bytes =
                             Bytes::from(serde_json::to_vec(&patched).map_err(|e| {
@@ -1417,10 +1841,11 @@ impl CodexUdsClient {
                     .await
                 {
                     if next_gen >= 1 {
-                        let mut patched = envelope.clone();
+                        let mut patched = prepared_envelope.clone();
                         patched.account = Some(CodexKernelAccount {
                             account_ref: account_ref.clone(),
                             env_generation: next_gen,
+                            binding_generation: None,
                         });
                         let retry_bytes =
                             Bytes::from(serde_json::to_vec(&patched).map_err(|e| {
@@ -2860,6 +3285,54 @@ impl CodexUdsClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inject_identity_pins_registered_installation_id_over_synthesized() {
+        use gateway_platform::codex_oauth::CodexKernelOptions;
+        let registered = "9c2aff04-451e-4a76-b550-4da28744764a";
+        let identity = ResolvedCodexSlotIdentity {
+            device_id: Some(registered.to_owned()),
+            client_environment: None,
+            telemetry_runtime: None,
+        };
+        let mut envelope = sample_codex_envelope();
+        envelope.options = Some(CodexKernelOptions {
+            installation_id: Some("00000000-0000-4000-8000-000000000001".to_owned()),
+            ..Default::default()
+        });
+        inject_codex_identity_options(&mut envelope, &identity);
+        assert_eq!(
+            envelope
+                .options
+                .as_ref()
+                .unwrap()
+                .installation_id
+                .as_deref(),
+            Some(registered)
+        );
+
+        // Without a registered id the caller-supplied value is kept.
+        let unknown = ResolvedCodexSlotIdentity {
+            device_id: None,
+            client_environment: None,
+            telemetry_runtime: None,
+        };
+        let mut envelope = sample_codex_envelope();
+        envelope.options = Some(CodexKernelOptions {
+            installation_id: Some("caller-id".to_owned()),
+            ..Default::default()
+        });
+        inject_codex_identity_options(&mut envelope, &unknown);
+        assert_eq!(
+            envelope
+                .options
+                .as_ref()
+                .unwrap()
+                .installation_id
+                .as_deref(),
+            Some("caller-id")
+        );
+    }
     use crate::cluster_direct::ClusterDirectLinkConfig;
     use crate::cluster_direct::tests::{build_mock_gate_acceptor, make_mock_gate_tls_identity};
     use compact_str::CompactString;
@@ -2910,15 +3383,19 @@ mod tests {
                 service_tier: None,
                 prompt_cache_key: None,
                 include: vec![],
+                client_metadata: None,
                 store: false,
                 stream: true,
+                raw_passthrough: None,
             },
             headers: BTreeMap::new(),
             stream: true,
             session: CodexKernelSession::default(),
+            request_id: None,
             account: Some(CodexKernelAccount {
                 account_ref: "acct-1".to_owned(),
                 env_generation: 1,
+                binding_generation: None,
             }),
             options: None,
         }
@@ -4378,5 +4855,315 @@ mod tests {
             rt_reg.lookup_checked("rtc_same", "key-a"),
             CodexRealtimeLookupResult::NotFound
         );
+    }
+
+    #[tokio::test]
+    async fn codex_uds_dispatch_responses_injects_client_environment_from_computer_profile() {
+        use gateway_platform::codex_oauth::CodexKernelOptions;
+        use gateway_store::{RoutingSnapshot, StoreError};
+        use http_body_util::BodyExt as _;
+        use hyper::server::conn::http1 as server_http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::UnixListener;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "codex-uds-ce-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let run_dir = tmp.join("vms").join("run");
+        let comp_dir = tmp.join("data").join("computers").join("vm-ce-01");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::create_dir_all(&comp_dir).unwrap();
+
+        let install_id = "11111111-2222-4333-8444-555555555555";
+        std::fs::write(
+            comp_dir.join("computer-profile.json"),
+            serde_json::json!({
+                "schema_version": 2,
+                "provider": "codex",
+                "platform": "linux",
+                "env_id": "vm-ce-01",
+                "device": {
+                    "installation_id": install_id,
+                    "os_id": "debian",
+                    "os_version": "12",
+                    "os_release": { "id": "debian", "version_id": "12" },
+                    "machine": "x86_64",
+                    "term": "xterm-256color"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let sock_path = run_dir.join("codex-shared-kernel.sock");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let attempt_counter = Arc::new(AtomicUsize::new(0));
+        let captured_srv = captured.clone();
+        let attempt_srv = attempt_counter.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured_conn = captured_srv.clone();
+                let attempt_conn = attempt_srv.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let captured_req = captured_conn.clone();
+                        let attempt_req = attempt_conn.clone();
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let body_bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(|c| c.to_bytes())
+                                .unwrap_or_default();
+                            if path == "/internal/v1/accounts" {
+                                let gen_num = if attempt_req.load(Ordering::SeqCst) == 0 {
+                                    1u64
+                                } else {
+                                    2u64
+                                };
+                                let body = serde_json::json!({
+                                    "accounts": [
+                                        { "ref": "vm-ce-01", "env_generation": gen_num }
+                                    ]
+                                })
+                                .to_string();
+                                return Ok::<_, hyper::Error>(
+                                    hyper::Response::builder()
+                                        .status(200)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                );
+                            }
+                            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                            {
+                                captured_req.lock().unwrap().push(v);
+                            }
+                            let n = attempt_req.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                // Trigger 409 account_generation_mismatch retry to verify retry keeps options!
+                                let err_body = serde_json::json!({
+                                    "error": { "code": "account_generation_mismatch" }
+                                })
+                                .to_string();
+                                return Ok(hyper::Response::builder()
+                                    .status(409)
+                                    .header("x-kin-upstream-sent", "0")
+                                    .header("content-type", "application/json")
+                                    .body(Full::new(Bytes::from(err_body)))
+                                    .unwrap());
+                            }
+                            Ok(hyper::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(r#"{"ok":true}"#)))
+                                .unwrap())
+                        }
+                    });
+                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        struct CeFleet;
+        impl FleetSnapshotStore for CeFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                vec![]
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
+                std::fs::read_to_string(path)
+                    .map(Arc::from)
+                    .map_err(|e| StoreError::NotFound(e.to_string()))
+            }
+        }
+
+        let client = CodexUdsClient::new(
+            tmp.clone(),
+            Arc::new(CeFleet),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-ce-01"),
+            node_key: CompactString::const_new("codex_vm:vm-ce-01"),
+            ..Default::default()
+        };
+
+        let mut envelope = sample_codex_envelope();
+        envelope.account = None;
+        envelope.options = None;
+
+        let resp = client
+            .dispatch_responses(
+                &vm,
+                &envelope,
+                false,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("dispatch_responses should succeed after 409 generation retry");
+        assert_eq!(resp.status, StatusCode::OK);
+
+        // Also test caller-supplied client_environment is preserved (never overwritten).
+        let mut explicit_env = envelope.clone();
+        explicit_env.options = Some(CodexKernelOptions {
+            installation_id: None,
+            client_environment: Some(serde_json::json!({
+                "os_release": { "id": "ubuntu", "version_id": "24.04" },
+                "machine": "x86_64",
+                "term": "screen-256color"
+            })),
+            telemetry_runtime: None,
+            ..Default::default()
+        });
+        let resp2 = client
+            .dispatch_responses(
+                &vm,
+                &explicit_env,
+                false,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("second dispatch should succeed");
+        assert_eq!(resp2.status, StatusCode::OK);
+
+        server.abort();
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 3, "initial + 409 retry + explicit override");
+
+        for req in &reqs[0..2] {
+            assert_eq!(
+                req["options"]["client_environment"],
+                serde_json::json!({
+                    "os_release": { "id": "debian", "version_id": "12" },
+                    "machine": "x86_64",
+                    "term": "xterm-256color"
+                })
+            );
+            assert_eq!(
+                req["options"]["telemetry_runtime"],
+                serde_json::json!({
+                    "runtime_os": "linux",
+                    "runtime_os_version": "12",
+                    "runtime_arch": "x86_64"
+                })
+            );
+            assert_eq!(req["options"]["installation_id"], install_id);
+        }
+        // Retry updated env_generation to 2 while keeping options intact.
+        assert_eq!(reqs[0]["account"]["env_generation"], 1);
+        assert_eq!(reqs[1]["account"]["env_generation"], 2);
+
+        // Third request kept caller-supplied client_environment while backfilling installation_id/telemetry_runtime.
+        assert_eq!(
+            reqs[2]["options"]["client_environment"]["os_release"]["id"],
+            "ubuntu"
+        );
+        assert_eq!(
+            reqs[2]["options"]["client_environment"]["term"],
+            "screen-256color"
+        );
+        assert_eq!(reqs[2]["options"]["installation_id"], install_id);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn shared_account_generations_singleflight_coalesces_concurrent_gets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "codex_sf_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let sock_path = tmp.join("codex-shared.sock");
+        let tok_path = tmp.join("codex-shared.token");
+        std::fs::write(&tok_path, "sf-secret-token").unwrap();
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let hit_count = Arc::new(AtomicU64::new(0));
+        let hit_count_srv = Arc::clone(&hit_count);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hit_count_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    // Hold briefly so concurrent callers definitely collide on singleflight.
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let body = r#"{"accounts":[{"ref":"acct-a","env_generation":7}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = Arc::new(CodexUdsClient::new(
+            tmp.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        ));
+        let mut futs = Vec::new();
+        for _ in 0..20 {
+            let c = Arc::clone(&client);
+            let sp = sock_path.clone();
+            futs.push(tokio::spawn(async move {
+                c.resolve_shared_account_generations(&sp, Some("sf-secret-token"), "acct-a", false)
+                    .await
+            }));
+        }
+        for f in futs {
+            let gens = f.await.unwrap().expect("generation tuple");
+            assert_eq!(gens, (7, None));
+        }
+        assert_eq!(
+            hit_count.load(Ordering::SeqCst),
+            1,
+            "20 concurrent cold callers must coalesce into exactly 1 UDS GET /v1/accounts"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

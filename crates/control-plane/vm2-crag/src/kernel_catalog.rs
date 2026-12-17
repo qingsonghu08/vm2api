@@ -27,9 +27,45 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.17-crag-6.0.30",
+        label: Some(
+            "6.0.30（推荐）CRAG 普通请求只使用调用方提供的工作目录和环境，避免注入 VM 环境与记忆路径",
+        ),
+        size: 204485881,
+        manifest_sha256: "be627a14373acf4e2ce02ef3f37ede85308ba7ed8236d0860b1d5a4f5e525419",
+        sha256: "1ae6955087a866f24299d0b70465c23546aecdc2430dd82ef0f42963d1fd4985",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.17-crag-6.0.29",
+        label: Some(
+            "6.0.29 伴生 PTY 遥测独立配置/OAuth 隔离、DSR 转义边界修复、冷启动遥测回执门控（12s）与空闲脏内存自动轮转守卫（crag#111），密钥零轮换",
+        ),
+        size: 204309855,
+        manifest_sha256: "1b1bdbdffdefb4482fe121d264ecb24c7f4f4ab1a855341123b1d21a3c15e1af",
+        sha256: "b1438b0b03bd2821fa06ec795b42126232f1c3477a30f5905c7a8a5a4d3960ae",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.17-crag-6.0.28",
+        label: Some(
+            "6.0.28 对齐 CC 2.1.337 1:1 线协议、上下文压缩与伴生 PTY 原生 TUI 遥测（crag#109，联动 #4377/#4378），密钥零轮换",
+        ),
+        size: 204283760,
+        manifest_sha256: "b26cc5bff45309af9088ec7c856314d329e17217a6ef8a7d41574bc466ad9d10",
+        sha256: "f2c0efe1b08d9a0f6080b569b2036113c1ec4480ff4d75d4d029b5f342893532",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.16-crag-6.0.27",
+        label: Some(
+            "6.0.27 修复 # Environment 型号句带点版本号截断（#4153）与 count_tokens 剥离 tool-provenance beta（#4056，crag#108），密钥零轮换",
+        ),
+        size: 204074693,
+        manifest_sha256: "23adada8ffff388fad10cd059a808a1741311cf7d9867b5714916566c3bd7a0f",
+        sha256: "90c95ad027778b19fd44a222540e13731cbb7feba5c6ecd6d92f755cca9f8e0f",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.16-crag-6.0.26",
         label: Some(
-            "6.0.26（推荐）支持入站真实工作目录（pwd）透传到 # Environment，无 pwd 时回退 KVM 实际路径（crag#106，联动 #4327），密钥零轮换",
+            "6.0.26 支持入站真实工作目录（pwd）透传到 # Environment，无 pwd 时回退 KVM 实际路径（crag#106，联动 #4327），密钥零轮换",
         ),
         size: 204072927,
         manifest_sha256: "dbb70a2ea576db44ba8c9bde233ed8e69a112966c1af0b8ab377fa1fcc1b953a",

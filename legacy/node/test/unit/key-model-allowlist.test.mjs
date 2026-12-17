@@ -1,8 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import fs from 'node:fs'
 import os from 'node:os'
-import path from 'node:path'
 import { Readable } from 'node:stream'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
@@ -20,13 +18,11 @@ import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs
 import { handleUserCountTokens } from '../../src/lib/protocol/user-count-tokens.mjs'
 
 async function tmpStore(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-key-models-'))
-  const testDb = await openTestDatabase({ prefix: 'key_models' })
+  const testDb = await openTestDatabase({ prefix: 'key_model_allowlist' })
   t.after(async () => {
     await testDb.close()
-    fs.rmSync(dir, { recursive: true, force: true })
   })
-  return { dir, db: testDb.db, store: new ApiKeyStore({ dataDir: dir, db: testDb.db }) }
+  return { db: testDb.db, store: new ApiKeyStore({ db: testDb.db }) }
 }
 
 function managed(allowed, extra = {}) {
@@ -137,7 +133,7 @@ test('/v1/models keeps only listed ids for a limited key', () => {
 })
 
 test('ApiKeyStore stores allowed_models on create, patch and reopen', async (t) => {
-  const { dir, db, store } = await tmpStore(t)
+  const { db, store } = await tmpStore(t)
   const plain = store.create({ name: 'plain' })
   assert.equal(store.getById(plain.id).allowed_models, '[]')
   assert.deepEqual(store.list().find((k) => k.id === plain.id).allowed_models, [])
@@ -163,7 +159,7 @@ test('ApiKeyStore stores allowed_models on create, patch and reopen', async (t) 
   )
   assert.equal(store.list().length, 2)
 
-  const reopened = new ApiKeyStore({ dataDir: dir, db })
+  const reopened = new ApiKeyStore({ db })
   assert.deepEqual(reopened.list().find((k) => k.id === rec.id).allowed_models, ['claude-sonnet-5'])
 
   store.update(rec.id, { allowed_models: null })
@@ -383,9 +379,10 @@ test('/v1/images checks the key allowlist, and a limited key must name the model
   assert.equal(seen.acquire, 1)
 })
 
-test('count_tokens checks the key allowlist before peeking a slot', async () => {
+test('count_tokens checks the key allowlist and estimates locally without peeking a slot', async () => {
   const calls = []
   let peeks = 0
+  let workerCalls = 0
   const deps = {
     json: (_res, status, body) => calls.push({ status, body }),
     requireAuth: () => true,
@@ -398,14 +395,20 @@ test('count_tokens checks the key allowlist before peeking a slot', async () => 
         return { ok: true, vmId: 'vm-01', accountId: 'acc-1', vm: { credential_mode: 'setup-token' }, exec: {} }
       },
     }),
-    countTokensViaWorker: async () => ({ ok: true, status: 200, body: { input_tokens: 3 } }),
+    countTokensViaWorker: async () => {
+      workerCalls += 1
+      return { ok: true, status: 200, body: { input_tokens: 3 } }
+    },
   }
   await handleUserCountTokens(managed(['claude-haiku-4-5']), {}, deps)
   assert.equal(calls[0].status, 400)
   assert.equal(calls[0].body.type, 'error')
   assert.equal(calls[0].body.error.code, 'api_key_model_not_allowed')
   assert.equal(peeks, 0)
+  assert.equal(workerCalls, 0)
   await handleUserCountTokens(managed(['Claude-Sonnet-5']), {}, deps)
   assert.equal(calls[1].status, 200)
-  assert.equal(peeks, 1)
+  assert.ok(calls[1].body.input_tokens > 0)
+  assert.equal(peeks, 0)
+  assert.equal(workerCalls, 0)
 })

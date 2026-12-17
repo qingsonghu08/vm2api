@@ -537,6 +537,15 @@ pub fn is_remote_http_url_str(url: &str) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
+/// Returns `true` when `url` uses Codex/ChatGPT's native `sediment://` image asset URI scheme.
+#[inline]
+pub fn is_sediment_uri_str(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed
+        .get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case("sediment://"))
+}
+
 impl MediaSource {
     pub fn is_remote_http_url(&self) -> bool {
         matches!(self, Self::Url { url } if is_remote_http_url_str(url))
@@ -979,9 +988,25 @@ pub enum ThinkingMode {
     Adaptive {
         display: Option<CompactString>,
     },
+    BetweenTools {
+        budget_tokens: Option<u32>,
+        display: Option<CompactString>,
+    },
     Level {
         level: CompactString,
     },
+}
+
+/// Unified SSOT effort-to-budget mapping shared across all 4 protocol builders.
+pub fn effort_to_budget_tokens(effort: &str) -> Option<u32> {
+    match effort.trim().to_ascii_lowercase().as_str() {
+        "minimal" | "min" => Some(1_024),
+        "low" => Some(2_048),
+        "medium" | "med" => Some(8_192),
+        "high" => Some(16_384),
+        "xhigh" | "extra_high" | "extra-high" | "max" | "ultra" => Some(32_768),
+        _ => None,
+    }
 }
 
 /// Protocol-neutral generation parameters.
@@ -996,9 +1021,20 @@ pub struct GenerationParams {
     pub stop_sequences: Vec<String>,
     pub effort: Option<CompactString>,
     pub thinking: ThinkingMode,
+    /// Anthropic `thinking.block_binding` control (requires `thinking-binding-controls-2026-08-01` beta).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_block_binding: Option<CompactString>,
     pub parallel_tool_calls: Option<bool>,
     pub response_format: Option<Value>,
+    /// Anthropic `speed` parameter (`"fast"` | `"standard"`), separated from OpenAI `service_tier`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<CompactString>,
+    /// OpenAI `service_tier` (`"priority"` | `"auto"` | `"default"` | `"flex"`).
     pub service_tier: Option<CompactString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f64>,
     pub seed: Option<i64>,
 }
 
@@ -1037,6 +1073,16 @@ pub struct PlatformPassthrough {
     /// toolless continuation turns.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub namespaced_tools: BTreeMap<String, (CompactString, String)>,
+    /// True when an OpenAI Responses request explicitly declared a top-level `tools` array
+    /// (even if empty `[]`), distinguishing full replacement from `input[].additional_tools`
+    /// incremental additions during `previous_response_id` expansion.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub responses_explicit_tools: bool,
+    /// True when `PreviousResponseStore::expand_into_request` locally materialized a
+    /// `previous_response_id` turn into flat IR, so downstream native Responses builders must
+    /// emit the expanded IR rather than passing the unexpanded raw inbound JSON through.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub responses_prev_expanded: bool,
     pub extra_fields: BTreeMap<String, Value>,
 }
 

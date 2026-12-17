@@ -43,17 +43,12 @@ export const TOOL_RESULT_PRUNE_CACHE_MIB_DEFAULT: ToolResultPruneCacheMib = 32
 
 /**
  * `routing.compatibility.count_tokens_mode`。
- * - `calibrated`（默认）：转发上游计数并自动校算扣减网关注入的 system / 工具改写开销；不支持时回退本地估算。
- * - `local`：纯本地 CJK 感知与结构化估算，不发起上游请求。
- * - `passthrough`：上游原值透传（遵循预设遮罩规则），不支持时回退本地估算。
+ * 固定为 `local`：纯本地 CJK 感知与结构化开销估算，不发起上游请求、不选号、不绑定 sticky、不计费；
+ * 兼容读取历史 `calibrated` / `passthrough` 等旧值并在保存时归一化为 `local`。
  */
-export const COUNT_TOKENS_MODES = [
-  'calibrated',
-  'local',
-  'passthrough',
-] as const
+export const COUNT_TOKENS_MODES = ['local'] as const
 export type CountTokensMode = (typeof COUNT_TOKENS_MODES)[number]
-export const DEFAULT_COUNT_TOKENS_MODE: CountTokensMode = 'calibrated'
+export const DEFAULT_COUNT_TOKENS_MODE: CountTokensMode = 'local'
 
 /**
  * persona / overlay 模板的一个 system 块。
@@ -824,7 +819,7 @@ export type GeminiRoutingPoolConfig = {
 
 /** `routing.failover`：全池共享的容灾与单请求账号总数上限（Web SSOT）。 */
 export type RoutingFailoverConfig = {
-  /** 单次请求最多尝试的不同账号总数（含首号，1..3，权威上限）。 */
+  /** 单次请求最多尝试的不同账号总数（含首号，1..16，权威上限）。 */
   max_accounts_per_request?: number
   /** 切号次数上限（不含首号，受 `max_accounts_per_request - 1` 封顶）。 */
   max_account_switches?: number

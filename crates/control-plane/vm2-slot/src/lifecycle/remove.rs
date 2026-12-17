@@ -26,7 +26,7 @@ use std::path::Path;
 use crate::exit_control::BootKind;
 use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
 use crate::jscompat_local::path as jspath;
-use crate::kind::{is_codex_vm, str_or_empty};
+use crate::kind::{is_codex_vm, is_host_codex_slot, is_host_runtime, stamp_vm_kind, str_or_empty};
 use crate::lifecycle::Destroy;
 use crate::machine_profile::valid_timezone;
 use crate::naming::has_bound_exit;
@@ -39,8 +39,8 @@ use super::{
     Done, SlotLifecycle, StartOpts, StepError, normalize_owner_id, pending_auto_stop, vm_email,
 };
 
-/// `KEEP_HOME` (vm-recreate.mjs:44) without the Codex entries.
-pub const KEEP_HOME: [&str; 12] = [
+/// `KEEP_HOME` (vm-recreate.mjs:44).
+pub const KEEP_HOME: [&str; 15] = [
     "cli-home/.claude.json",
     "cli-home/.claude/.claude.json",
     "cli-home/.claude/settings.json",
@@ -51,6 +51,9 @@ pub const KEEP_HOME: [&str; 12] = [
     "cli-home/.claude/credentials.json",
     "cli-home/.claude/credentials.json.lock",
     "cli-home/.claude/.credentials.json",
+    "cli-home/.codex/auth.json",
+    "codex-credentials.json",
+    "run/codex-installation-id",
     "machine-id",
     "kvm/fingerprint",
 ];
@@ -76,6 +79,20 @@ pub trait IdentitySource: Send + Sync {
     ) -> JsObject;
     /// `crypto.randomBytes(8).toString('hex')`.
     fn nonce_hex(&self) -> String;
+    /// `createUnifiedComputerIdentity({ provider: "codex", platform: "linux", ... })`.
+    /// Returns `Ok(Some(profile))` when unified identity was created, `Ok(None)` when
+    /// `kin-computer` is absent (caller falls back to a UUIDv4 `device_id`/`installation_id`).
+    /// `proxy_geo` / `proxy_ip`: `resolveProxyGeoAndIp` of the bound exit (pool row first).
+    fn ensure_codex_identity(
+        &self,
+        _id: &str,
+        _vm: &JsObject,
+        _explicit_geo: Option<&JsValue>,
+        _proxy_geo: Option<&JsValue>,
+        _proxy_ip: Option<&str>,
+    ) -> Result<Option<JsObject>, StepError> {
+        Ok(None)
+    }
 }
 
 /// `applyGeneratedFingerprint(prev, generated)` (identity/workstation-fingerprint.mjs:88).
@@ -273,7 +290,18 @@ fn kept_claude(prev: &JsObject) -> JsObject {
     c
 }
 
+fn kept_codex(prev: &JsObject) -> Option<JsObject> {
+    let mut c = plain(prev.get("codex")).cloned()?;
+    for k in ["access_token", "refresh_token", "id_token"] {
+        c.remove(k);
+    }
+    Some(c)
+}
+
 fn recreated_machine(prev: &JsObject, keep: bool, ids: &dyn IdentitySource) -> Option<JsObject> {
+    if is_host_runtime(&JsValue::Object(prev.clone())) {
+        return None;
+    }
     let machine = plain(prev.get("machine"));
     let kvm = prev
         .get("runtime")
@@ -400,9 +428,13 @@ pub fn build_recreated_vm_record(
         .map(|n| n.max(0.0))
         .unwrap_or(0.0);
     let next_epoch = if keep { prev_epoch } else { prev_epoch + 1.0 };
-    let had_3os = plain(prev.get("machine_profile")).is_some()
-        || prev.get("machine_profile_opt_in") == Some(&JsValue::Bool(true))
-        || prev.get("machine_profile_mode").and_then(JsValue::as_str) == Some("3os");
+    let prev_val = JsValue::Object(prev.clone());
+    let is_codex = is_codex_vm(&prev_val);
+    let host_runtime = is_host_runtime(&prev_val);
+    let had_3os = !is_codex
+        && (plain(prev.get("machine_profile")).is_some()
+            || prev.get("machine_profile_opt_in") == Some(&JsValue::Bool(true))
+            || prev.get("machine_profile_mode").and_then(JsValue::as_str) == Some("3os"));
     let reseed: Option<String> = if keep {
         prev.get("profile_reseed_nonce")
             .and_then(JsValue::as_str)
@@ -428,10 +460,16 @@ pub fn build_recreated_vm_record(
         next.set("name", n.clone());
     }
     next.set("status", "stopped");
-    next.set(
-        "kernel",
-        truthy(prev.get("kernel")).unwrap_or_else(|| JsValue::from("ubuntu-24.04")),
-    );
+    if host_runtime {
+        if let Some(k) = truthy(prev.get("kernel")) {
+            next.set("kernel", k);
+        }
+    } else {
+        next.set(
+            "kernel",
+            truthy(prev.get("kernel")).unwrap_or_else(|| JsValue::from("ubuntu-24.04")),
+        );
+    }
     next.set("timezone", timezone.clone());
     next.set(
         "timezone_source",
@@ -493,7 +531,7 @@ pub fn build_recreated_vm_record(
     if next_epoch > 0.0 {
         next.set("slot_epoch", next_epoch);
     }
-    if keep {
+    if keep && !is_codex {
         if let Some(mp) = plain(prev.get("machine_profile")) {
             next.set("machine_profile", mp.clone());
         }
@@ -524,16 +562,22 @@ pub fn build_recreated_vm_record(
                 base.remove("locale");
             }
         }
-        let mut projected = match plain(prev.get("machine_profile")) {
-            Some(mp) => ids.project_profile(mp, &base),
-            None => base,
+        let mut projected = if !is_codex {
+            match plain(prev.get("machine_profile")) {
+                Some(mp) => ids.project_profile(mp, &base),
+                None => base,
+            }
+        } else {
+            base
         };
         if let Some(g) = prev_fp.get("guest_machine_id").filter(|v| v.truthy()) {
             projected.set("guest_machine_id", g.clone());
         }
         projected
     };
-    next.set("fingerprint", fingerprint);
+    if !is_host_codex_slot(&prev_val) {
+        next.set("fingerprint", fingerprint);
+    }
     next.set(
         "stats",
         if keep {
@@ -553,25 +597,29 @@ pub fn build_recreated_vm_record(
         default_seed_policy(plain(prev.get("seed_policy").filter(|v| v.truthy()))),
     );
     let mut rt = JsObject::new();
-    rt.set(
-        "type",
-        if prev
+    if host_runtime {
+        rt.set("type", "host");
+    } else {
+        rt.set(
+            "type",
+            if prev
+                .get("runtime")
+                .and_then(|r| r.get("type"))
+                .and_then(JsValue::as_str)
+                == Some("kvm")
+            {
+                "kvm"
+            } else {
+                "docker"
+            },
+        );
+        if let Some(a) = prev
             .get("runtime")
-            .and_then(|r| r.get("type"))
-            .and_then(JsValue::as_str)
-            == Some("kvm")
+            .and_then(|r| r.get("arch"))
+            .filter(|v| v.truthy())
         {
-            "kvm"
-        } else {
-            "docker"
-        },
-    );
-    if let Some(a) = prev
-        .get("runtime")
-        .and_then(|r| r.get("arch"))
-        .filter(|v| v.truthy())
-    {
-        rt.set("arch", a.clone());
+            rt.set("arch", a.clone());
+        }
     }
     next.set("runtime", rt);
     if let Some(m) = recreated_machine(prev, keep, ids) {
@@ -604,21 +652,35 @@ pub fn build_recreated_vm_record(
             }
         }
     }
-    let has_kept = prev
-        .get("claude")
-        .and_then(|c| c.get("has_access"))
-        .is_some_and(JsValue::truthy);
+    let has_kept = if is_codex {
+        prev.get("codex")
+            .and_then(|c| c.get("has_access"))
+            .is_some_and(JsValue::truthy)
+            || prev
+                .get("codex")
+                .and_then(|c| c.get("has_refresh"))
+                .is_some_and(JsValue::truthy)
+            || prev.get("has_token").is_some_and(JsValue::truthy)
+    } else {
+        prev.get("claude")
+            .and_then(|c| c.get("has_access"))
+            .is_some_and(JsValue::truthy)
+    };
     if keep && has_kept {
         next.assign(&pick_schedule_fields(prev));
     } else {
         let _ = apply_unschedulable(&mut next, "no_credential", None, now_ms);
     }
     derive_schedule_fields(&mut next, true);
-    // stampVmKind(next, prev) for a Claude record.
-    next.set("platform", "anthropic");
-    next.set("family", "claude");
-    next.remove("codex");
-    next.remove("codex_kernel");
+    stamp_vm_kind(&mut next, &prev_val);
+    if keep && is_codex {
+        if let Some(c) = kept_codex(prev) {
+            next.set("codex", c);
+        }
+        if let Some(d) = prev.get("device_id").filter(|v| v.truthy()) {
+            next.set("device_id", d.clone());
+        }
+    }
     next
 }
 
@@ -720,13 +782,6 @@ impl SlotLifecycle {
         let vm = self
             .read(id)
             .ok_or_else(|| StepError::new(404, "vm_not_found", "vm not found"))?;
-        if is_codex_vm(&JsValue::Object(vm.clone())) {
-            return Err(StepError::new(
-                409,
-                "codex_unsupported",
-                "Codex/GPT slots are not supported",
-            ));
-        }
         let active = self.active_vm_id();
         if active.as_deref() == Some(id) && self.other_slot_exists(id) {
             return Err(StepError::new(
@@ -847,6 +902,10 @@ impl SlotLifecycle {
         let pg = self.deps.mirror.delete(id).await;
         let chat = jspath::join(&[&self.deps.project_root, "vms", &format!("{id}-chat.json")]);
         let _ = fs::remove_file(chat);
+        if is_codex_vm(&JsValue::Object(vm.clone())) {
+            let computer_dir = jspath::join(&[&self.deps.project_root, "data", "computers", id]);
+            let _ = fs::remove_dir_all(computer_dir);
+        }
         let mut extra = JsObject::new();
         extra.set("deleted", id);
         extra.set("trash_entry", entry.entry.clone());
@@ -920,22 +979,85 @@ impl SlotLifecycle {
         }
         let chat = jspath::join(&[&self.deps.project_root, "vms", &format!("{id}-chat.json")]);
         let _ = fs::remove_file(chat);
-        let pack = if keep {
+        let prev_val = JsValue::Object(prev.clone());
+        let host_runtime = is_host_runtime(&prev_val);
+        let host_codex = is_host_codex_slot(&prev_val);
+        let pack = if keep || host_runtime {
             None
         } else {
             Some(self.deps.identity.computer_pack(prev)?)
         };
-        let vm = build_recreated_vm_record(
+        let mut vm = build_recreated_vm_record(
             prev,
             keep,
             pack.as_ref(),
             self.now(),
             self.deps.identity.as_ref(),
         );
+        let mut refreshed_install_id: Option<String> = None;
+        if host_codex && !keep {
+            let comp_dir = jspath::join(&[&self.deps.project_root, "data", "computers", &id]);
+            let _ = fs::remove_dir_all(&comp_dir);
+            let proxy_geo = vm.get("proxy").and_then(|p| p.get("geo")).cloned();
+            let bound_ip = vm
+                .get("proxy")
+                .and_then(|p| {
+                    p.get("exit_ip")
+                        .or_else(|| p.get("ip"))
+                        .or_else(|| p.get("geo").and_then(|g| g.get("ip")))
+                        .or_else(|| p.get("host"))
+                })
+                .and_then(JsValue::as_str)
+                .map(|s| js_trim(s).to_string())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+            let next_rev = vm
+                .get("slot_epoch")
+                .and_then(JsValue::as_f64)
+                .map(|e| e + 1.0)
+                .unwrap_or(2.0);
+            let profile = match self.deps.identity.ensure_codex_identity(
+                &id,
+                &vm,
+                None,
+                proxy_geo.as_ref(),
+                bound_ip.as_deref(),
+            ) {
+                Ok(Some(p)) => Some(p),
+                _ => crate::identity::native::init_host_codex_computer_identity(
+                    &self.deps.project_root,
+                    &id,
+                    bound_ip.as_deref(),
+                    proxy_geo.as_ref(),
+                    None,
+                    next_rev,
+                    &self.iso_now(),
+                )
+                .ok()
+                .and_then(|ident| ident.get("profile").and_then(JsValue::as_object).cloned()),
+            };
+            let iid = profile
+                .as_ref()
+                .and_then(|p| p.get("device"))
+                .and_then(|d| d.get("installation_id"))
+                .and_then(JsValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(super::power::uuid_v4);
+            vm.set("device_id", iid.as_str());
+            let mut cx = vm
+                .get("codex")
+                .and_then(JsValue::as_object)
+                .cloned()
+                .unwrap_or_default();
+            cx.set("installation_id", iid.as_str());
+            vm.set("codex", cx);
+            refreshed_install_id = Some(iid);
+        }
         if !keep {
             let account = prev
                 .get("claude")
                 .and_then(|c| c.get("account_uuid"))
+                .or_else(|| prev.get("codex").and_then(|c| c.get("chatgpt_account_id")))
                 .or_else(|| prev.get("account_uuid"))
                 .filter(|v| v.truthy())
                 .map(JsValue::to_js_string);
@@ -946,28 +1068,55 @@ impl SlotLifecycle {
             );
         }
         self.write(&id, &vm).await?;
-        let mid_path = slot_dir.join("machine-id");
-        let physical = if keep {
-            prev.get("fingerprint")
-                .and_then(|f| f.get("guest_machine_id"))
-                .filter(|v| v.truthy())
-                .or_else(|| {
-                    vm.get("fingerprint")
-                        .and_then(|f| f.get("guest_machine_id"))
-                })
-        } else {
-            vm.get("fingerprint")
-                .and_then(|f| f.get("guest_machine_id"))
-        }
-        .filter(|v| v.truthy())
-        .map(JsValue::to_js_string);
-        if let Some(mid) = physical {
-            if !keep || !mid_path.exists() {
-                crate::protocols::write_guest_machine_id(&mid_path.to_string_lossy(), &mid)
-                    .map_err(|e| StepError::new(500, "machine_id_write_failed", &e.to_string()))?;
+        if host_runtime {
+            let run_dir = slot_dir.join("run");
+            let _ = fs::create_dir_all(&run_dir);
+            let inst_path = run_dir.join("codex-installation-id");
+            let write_iid = refreshed_install_id.clone().or_else(|| {
+                if keep && !inst_path.exists() {
+                    vm.get("codex")
+                        .and_then(|c| c.get("installation_id"))
+                        .or_else(|| vm.get("device_id"))
+                        .and_then(JsValue::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            });
+            if let Some(ref iid) = write_iid {
+                let _ = crate::vm_file::write_atomic_text(
+                    &inst_path.to_string_lossy(),
+                    &format!("{iid}\n"),
+                    Some(0o600),
+                );
             }
+        } else {
+            let mid_path = slot_dir.join("machine-id");
+            let physical = if keep {
+                prev.get("fingerprint")
+                    .and_then(|f| f.get("guest_machine_id"))
+                    .filter(|v| v.truthy())
+                    .or_else(|| {
+                        vm.get("fingerprint")
+                            .and_then(|f| f.get("guest_machine_id"))
+                    })
+            } else {
+                vm.get("fingerprint")
+                    .and_then(|f| f.get("guest_machine_id"))
+            }
+            .filter(|v| v.truthy())
+            .map(JsValue::to_js_string);
+            if let Some(mid) = physical {
+                if !keep || !mid_path.exists() {
+                    crate::protocols::write_guest_machine_id(&mid_path.to_string_lossy(), &mid)
+                        .map_err(|e| {
+                            StepError::new(500, "machine_id_write_failed", &e.to_string())
+                        })?;
+                }
+            }
+            self.deps.runtime.seed_fresh_home(&vm).await?;
         }
-        self.deps.runtime.seed_fresh_home(&vm).await?;
         Ok(vm)
     }
 
@@ -981,17 +1130,13 @@ impl SlotLifecycle {
         let prev = self
             .read(id)
             .ok_or_else(|| StepError::new(404, "vm_not_found", "vm not found"))?;
-        if is_codex_vm(&JsValue::Object(prev.clone())) {
-            return Err(StepError::new(
-                409,
-                "codex_unsupported",
-                "Codex/GPT slots are not supported",
-            ));
-        }
+        let prev_val = JsValue::Object(prev.clone());
+        let is_codex = is_codex_vm(&prev_val);
         let keep = mode == super::ResetMode::Keep;
         let prev_account = prev
             .get("claude")
             .and_then(|c| c.get("account_uuid"))
+            .or_else(|| prev.get("codex").and_then(|c| c.get("chatgpt_account_id")))
             .or_else(|| prev.get("account_uuid"))
             .filter(|v| v.truthy())
             .map(JsValue::to_js_string);
@@ -1031,7 +1176,14 @@ impl SlotLifecycle {
             ev.set("reason", "vm_reset");
             ev.set("actor", actor);
             self.deps.events.credential_ended(ev);
-            self.deps.scheduler.delete_sticky("claude_vm", id);
+            self.deps
+                .scheduler
+                .delete_sticky(if is_codex { "codex_vm" } else { "claude_vm" }, id);
+            if is_codex && !is_host_codex_slot(&prev_val) {
+                let computer_dir =
+                    jspath::join(&[&self.deps.project_root, "data", "computers", id]);
+                let _ = fs::remove_dir_all(computer_dir);
+            }
             self.deps.scheduler.reset_session_state(
                 id,
                 prev_account.as_deref(),

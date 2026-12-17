@@ -30,6 +30,156 @@ pub const STATES: &[&str] = &[
 ];
 pub const MAX_CONCURRENCY: i64 = 64;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collab::ModelProjection;
+    use serde_json::json;
+
+    struct ViewDefaults;
+
+    impl EnvCatalog for ViewDefaults {
+        fn project_models(&self, _: &Value) -> ModelProjection {
+            ModelProjection::default()
+        }
+
+        fn quota_status(&self, _: Option<&Value>, _: &[String], _: i64) -> Value {
+            Value::Null
+        }
+    }
+
+    impl ProfileSanitizer for ViewDefaults {
+        fn sanitize(&self, _: &Value) -> Option<Value> {
+            None
+        }
+    }
+
+    #[test]
+    fn lifetime_usage_prefers_current_lifecycle_then_archive_then_retained_logs() {
+        let env = json!({"id": "env-01", "proxy_id": "proxy-01", "auth_state": "authorized"});
+        let archive = [
+            (
+                "env-01".into(),
+                json!({"total_cost": 4, "total_tokens": 40}),
+            ),
+            (
+                "gemini:slot:env-01".into(),
+                json!({"total_cost": 8, "total_tokens": 80}),
+            ),
+            (
+                "gemini:credential".into(),
+                json!({"total_cost": 16, "total_tokens": 160}),
+            ),
+        ];
+        let retained = json!({"total_cost": 2, "total_tokens": 20, "requests": 7});
+        let mut opts = EnvViewInput::bare(&ViewDefaults, &ViewDefaults, 0);
+        opts.lifetime_accounts = Some(&archive);
+        opts.usage = retained.clone();
+        for (lifecycle, expected) in [
+            (
+                json!({"credential_key": "gemini:credential", "total_cost": 3, "total_tokens": 30, "requests": 5}),
+                json!({"cost": 3, "tokens": 30, "requests": 5}),
+            ),
+            (
+                json!({"credential_key": "gemini:credential"}),
+                json!({"cost": 28, "tokens": 280, "requests": 7}),
+            ),
+            (
+                json!({"credential_key": "gemini:slot:env-01"}),
+                json!({"cost": 12, "tokens": 120, "requests": 7}),
+            ),
+            (
+                Value::Null,
+                json!({"cost": 12, "tokens": 120, "requests": 7}),
+            ),
+        ] {
+            opts.credential_lifecycle = Some(lifecycle);
+            assert_eq!(
+                environment_view(&env, &opts).unwrap()["lifetime_usage"],
+                expected
+            );
+        }
+        opts.lifetime_accounts = None;
+        opts.credential_lifecycle = Some(json!({}));
+        assert_eq!(
+            environment_view(&env, &opts).unwrap()["lifetime_usage"],
+            json!({"cost": 2, "tokens": 20, "requests": 7})
+        );
+        opts.usage = Value::Null;
+        assert_eq!(
+            environment_view(&env, &opts).unwrap()["lifetime_usage"],
+            json!({"cost": 0, "tokens": 0, "requests": 0})
+        );
+        opts.credential_lifecycle = None;
+        assert!(
+            environment_view(&env, &opts)
+                .unwrap()
+                .get("lifetime_usage")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn effective_max_concurrency_uses_live_node_and_feeds_saturation() {
+        let oauth_env = json!({
+            "id": "gemini-oauth-1",
+            "proxy_id": "proxy-01",
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "models_discovered": true,
+            "models": ["gemini-4-neon"]
+        });
+        let mut opts = EnvViewInput::bare(&ViewDefaults, &ViewDefaults, 1_000_000);
+        opts.inflight = Some(json!(1));
+        opts.live_node = json!({
+            "effective_max_concurrency": 20,
+            "max_concurrency": 20,
+            "in_flight": 1,
+            "restrict_reasons": [],
+            "source": "rust-live"
+        });
+        let oauth_view = environment_view(&oauth_env, &opts).unwrap();
+        assert_eq!(oauth_view["effective_max_concurrency"], json!(20));
+        assert!(oauth_view.get("max_concurrency").is_none());
+        assert_eq!(oauth_view["inflight"], json!(1));
+        assert_eq!(oauth_view["restricted"], json!(false));
+
+        let clamped_env = json!({
+            "id": "gemini-oauth-2",
+            "proxy_id": "proxy-01",
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "max_concurrency": 20,
+            "models_discovered": true,
+            "models": ["gemini-4-neon"]
+        });
+        opts.inflight = Some(json!(4));
+        opts.live_node = json!({
+            "effective_max_concurrency": 4,
+            "max_concurrency": 20,
+            "in_flight": 4,
+            "restrict_reasons": ["seats_full"],
+            "source": "rust-live"
+        });
+        let clamped_view = environment_view(&clamped_env, &opts).unwrap();
+        assert_eq!(clamped_view["max_concurrency"], json!(20));
+        assert_eq!(clamped_view["effective_max_concurrency"], json!(4));
+        assert_eq!(clamped_view["restricted"], json!(true));
+        assert_eq!(
+            clamped_view["restrict_reasons"],
+            json!(["concurrency_full"])
+        );
+
+        opts.inflight = None;
+        opts.live_node = Value::Null;
+        let fallback_view = environment_view(&clamped_env, &opts).unwrap();
+        assert_eq!(fallback_view["effective_max_concurrency"], json!(20));
+
+        let bare_view = environment_view(&oauth_env, &opts).unwrap();
+        assert!(bare_view.get("effective_max_concurrency").is_none());
+    }
+}
+
 static CAPABILITY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9_]{1,40}$").expect("capability regex"));
 static LABEL: LazyLock<Regex> =
@@ -42,6 +192,15 @@ static SPECIAL_V4: LazyLock<Regex> = LazyLock::new(|| {
 /// `parseConcurrency(value)`.
 pub fn parse_concurrency(v: Option<&Value>) -> Option<i64> {
     safe_int(v).filter(|n| (1..=MAX_CONCURRENCY).contains(n))
+}
+
+/// `resolveEffectiveMaxConcurrency(value, liveNode)` (`routes.mjs:1239-1245`).
+pub fn resolve_effective_max_concurrency(value: &Value, live_node: &Value) -> Option<i64> {
+    let configured = parse_concurrency(value.get("max_concurrency"));
+    let live_max = safe_int(f(live_node, "effective_max_concurrency"))
+        .filter(|n| *n > 0)
+        .or_else(|| safe_int(f(live_node, "max_concurrency")).filter(|n| *n > 0));
+    live_max.or(configured)
 }
 
 /// `attributeGeminiSaturation(reasons, { inflight, maxConcurrency })`
@@ -538,9 +697,17 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
                 .and_then(Value::as_str)
                 == Some(sha256_hex(u).as_str())
     });
-    let inflight = safe_int(o.inflight.as_ref())
-        .filter(|n| *n >= 0)
-        .or_else(|| safe_int(value.get("active_slots")).filter(|n| *n >= 0));
+    let node_inflight = safe_int(o.inflight.as_ref()).filter(|n| *n >= 0);
+    let host_active = safe_int(value.get("active_slots")).filter(|n| *n >= 0);
+    let rust_inflight = if f(&o.live_node, "source").and_then(Value::as_str) == Some("rust-live") {
+        safe_int(f(&o.live_node, "in_flight")).filter(|n| *n >= 0)
+    } else {
+        None
+    };
+    let inflight = match rust_inflight {
+        Some(r) => Some(r.max(node_inflight.unwrap_or(0))),
+        None => node_inflight.or(host_active),
+    };
     let models = o.catalog.project_models(value);
     let raw_call_models_len = match value.get("call_models") {
         Some(Value::Array(_)) => Some(
@@ -839,7 +1006,6 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     let slot_seq = jsv::is_integer(f(&ident, "slot_seq"))
         .map(|_| ident["slot_seq"].clone())
         .or_else(|| jsv::is_integer(f(pref, "slot_seq")).map(|_| pref["slot_seq"].clone()));
-    // Lifetime usage: the archive first, else the lifecycle counters, else the retained logs.
     let lifecycle = o.credential_lifecycle.clone();
     let lc = lifecycle.clone().unwrap_or(Value::Null);
     let (mut archive_cost, mut archive_tokens) = (0.0, 0.0);
@@ -871,34 +1037,38 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     }
     let usage_set = truthy(&o.usage);
     let lifecycle_set = lifecycle.as_ref().is_some_and(truthy);
-    let lifetime_usage: Option<Value> = if archive_cost > 0.0 || archive_tokens > 0.0 {
-        let mut m = Map::new();
-        m.insert("cost".into(), number(archive_cost));
-        m.insert("tokens".into(), number(archive_tokens));
-        if lifecycle_set {
-            m.insert("requests".into(), number(num_or0(lc.get("requests"))));
-        } else if usage_set {
-            m.insert("requests".into(), number(num_or0(o.usage.get("requests"))));
-        }
-        Some(Value::Object(m))
-    } else if lifecycle_set {
-        let mut m = Map::new();
-        m.insert("cost".into(), number(num_or0(lc.get("total_cost"))));
-        m.insert("tokens".into(), number(num_or0(lc.get("total_tokens"))));
-        m.insert("requests".into(), number(num_or0(lc.get("requests"))));
-        Some(Value::Object(m))
-    } else if usage_set {
-        let mut m = Map::new();
-        m.insert("cost".into(), number(num_or0(o.usage.get("total_cost"))));
-        m.insert(
-            "tokens".into(),
-            number(num_or0(o.usage.get("total_tokens"))),
-        );
-        m.insert("requests".into(), number(num_or0(o.usage.get("requests"))));
-        Some(Value::Object(m))
-    } else {
-        None
+    let has_usage = |row: &Value| {
+        ["requests", "total_cost", "total_tokens"]
+            .iter()
+            .any(|key| num_or0(row.get(key)) > 0.0)
     };
+    let usage_totals = |row: &Value| {
+        serde_json::json!({
+            "cost": number(num_or0(row.get("total_cost"))),
+            "tokens": number(num_or0(row.get("total_tokens"))),
+            "requests": number(num_or0(row.get("requests"))),
+        })
+    };
+    let archive_has_usage = archive_cost > 0.0 || archive_tokens > 0.0;
+    let lifetime_usage =
+        if lifecycle_set && (has_usage(&lc) || (!archive_has_usage && !has_usage(&o.usage))) {
+            Some(usage_totals(&lc))
+        } else if archive_has_usage {
+            let mut m = Map::new();
+            m.insert("cost".into(), number(archive_cost));
+            m.insert("tokens".into(), number(archive_tokens));
+            if let Some(requests) = f(&lc, "requests")
+                .filter(|requests| !requests.is_null())
+                .or_else(|| f(&o.usage, "requests").filter(|requests| !requests.is_null()))
+            {
+                m.insert("requests".into(), number(num_or0(Some(requests))));
+            }
+            Some(Value::Object(m))
+        } else if usage_set {
+            Some(usage_totals(&o.usage))
+        } else {
+            None
+        };
     let current_account =
         normalize_subscription_account_key(gemini_email_of(value).map(Value::from).as_ref())
             .or_else(|| {
@@ -912,11 +1082,14 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     let quota = o
         .catalog
         .quota_status(value.get("account"), &models.raw_enabled, o.now_ms);
+    let gate = crate::onboarding::gate(value);
     let effective_schedulable = (o.slot_pref.is_none()
         || f(pref, "schedulable") != Some(&Value::Bool(false)))
-        && effective_unsched.is_none();
+        && effective_unsched.is_none()
+        && gate.is_none();
     let max_conc = parse_concurrency(value.get("max_concurrency"));
     let live_node = &o.live_node;
+    let effective_max_conc = resolve_effective_max_concurrency(value, live_node);
     let mut unavailable: Vec<String> = Vec::new();
     let add = |set: &mut Vec<String>, r: &str| {
         if !set.iter().any(|x| x == r) {
@@ -984,6 +1157,9 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     {
         add(&mut unavailable, "offline");
     }
+    if let Some(g) = gate {
+        add(&mut unavailable, g);
+    }
     let available = !(f(live_node, "availability_state").and_then(Value::as_str)
         == Some("unavailable")
         || !unavailable.is_empty());
@@ -1039,7 +1215,11 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     let restriction = &o.restriction;
     let mut restrict: Vec<String> = Vec::new();
     if available {
-        for r in attribute_gemini_saturation(f(live_node, "restrict_reasons"), inflight, max_conc) {
+        for r in attribute_gemini_saturation(
+            f(live_node, "restrict_reasons"),
+            inflight,
+            effective_max_conc,
+        ) {
             if !r.is_empty() {
                 add(&mut restrict, &r);
             }
@@ -1243,6 +1423,14 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
         "auto_stop".into(),
         summarize_auto_stop(f(pref, "auto_stop"), o.now_ms),
     );
+    // Post-login onboarding (absent on environments authorized before it existed).
+    if let Some(ob) = crate::onboarding::sanitized(value.get("onboarding")) {
+        m.insert("onboarding".into(), ob);
+        m.insert(
+            "onboarding_gate".into(),
+            gate.map_or(Value::Null, Value::from),
+        );
+    }
     if truthy(restriction) {
         m.insert("restriction".into(), restriction.clone());
     }
@@ -1263,6 +1451,9 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     );
     if let Some(c) = max_conc {
         put(&mut m, "max_concurrency", c);
+    }
+    if let Some(c) = effective_max_conc {
+        put(&mut m, "effective_max_concurrency", c);
     }
     if let Some(a) = safe_int(value.get("active_slots")).filter(|n| *n >= 0) {
         put(&mut m, "active_slots", a);

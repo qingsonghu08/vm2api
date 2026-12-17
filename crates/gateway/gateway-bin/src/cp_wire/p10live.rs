@@ -554,15 +554,76 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     Value::Object(s)
 }
 
-/// `poolScheduler.seatSnapshot(liveSnap)` for BOTH Claude (`claude_vm`) and Codex (`codex_vm`)
-/// nodes from the live scheduler engine snapshot.
+fn build_gemini_seat_entry(node: &Value, rank: Option<&SeatRank>) -> Value {
+    let in_flight = num0(node.get("in_flight"));
+    let live_max = [
+        num0(node.get("effective_max_concurrency")),
+        num0(node.get("max_concurrency")),
+    ]
+    .into_iter()
+    .find(|v| *v != 0.0)
+    .unwrap_or(0.0);
+    let mut s = Map::new();
+    s.insert("seats_used".into(), n(in_flight));
+    s.insert("seats_max".into(), n(live_max));
+    s.insert("queue_depth".into(), n(rank.map_or(0.0, |r| r.depth)));
+    s.insert("inflight".into(), n(in_flight));
+    s.insert("sessions".into(), json!([]));
+    s.insert(
+        "schedule_rank".into(),
+        rank.and_then(|r| r.rank).map_or(Value::Null, n),
+    );
+    s.insert(
+        "schedule_rank_reason".into(),
+        rank.map(|r| r.reason.clone()).unwrap_or(Value::Null),
+    );
+    s.insert(
+        "main_pool".into(),
+        node.get("main_pool")
+            .filter(|v| truthy(v))
+            .cloned()
+            .unwrap_or(json!("google")),
+    );
+    if let Some(v) = node.get("availability_state").filter(|v| truthy(v)) {
+        s.insert("availability_state".into(), v.clone());
+    }
+    if let Some(v) = node.get("restricted").filter(|v| v.is_boolean()) {
+        s.insert("restricted".into(), v.clone());
+    }
+    let inf_i = (in_flight.is_finite() && in_flight >= 0.0).then_some(in_flight as i64);
+    let max_i = (live_max.is_finite() && live_max > 0.0).then_some(live_max as i64);
+    let reasons = vm2_gemini_admin::envview::attribute_gemini_saturation(
+        node.get("restrict_reasons"),
+        inf_i,
+        max_i,
+    );
+    s.insert(
+        "restrict_reasons".into(),
+        Value::Array(reasons.into_iter().map(Value::from).collect()),
+    );
+    if let Some(v) = node.get("unavailable_reasons").filter(|v| v.is_array()) {
+        s.insert("unavailable_reasons".into(), v.clone());
+    }
+    for k in ["restriction_until_ms", "effective_sub_weight"] {
+        let x = num0(node.get(k));
+        if x > 0.0 {
+            s.insert(k.into(), n(x));
+        }
+    }
+    Value::Object(s)
+}
+
+/// `poolScheduler.seatSnapshot(liveSnap)` for Claude (`claude_vm`), Codex (`codex_vm`), and
+/// Gemini (`gemini_env`) nodes from the live scheduler engine snapshot.
 pub fn seat_snapshot(snap: Option<&Value>, queue_max_cfg: f64) -> Map<String, Value> {
     let mut seats = Map::new();
     let mut codex_seats = Map::new();
+    let mut gemini_seats = Map::new();
     let mut out = Map::new();
     let Some(snap) = snap.filter(|s| s.get("nodes").is_some_and(Value::is_array)) else {
         out.insert("seats".into(), Value::Object(seats));
         out.insert("codex_seats".into(), Value::Object(codex_seats));
+        out.insert("gemini_seats".into(), Value::Object(gemini_seats));
         out.insert("global_queue_depth".into(), json!(0));
         out.insert("queue_max".into(), n(queue_max_cfg));
         out.insert("pools".into(), json!([]));
@@ -630,6 +691,25 @@ pub fn seat_snapshot(snap: Option<&Value>, queue_max_cfg: f64) -> Map<String, Va
     }
     for node in &nodes {
         let node_type = node.get("node_type").and_then(Value::as_str).unwrap_or("");
+        if node_type == "gemini_env" {
+            let env_id = node
+                .get("node_id")
+                .map(to_js_string)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if env_id.is_empty() {
+                continue;
+            }
+            let key = node
+                .get("node_key")
+                .filter(|v| truthy(v))
+                .map(to_js_string)
+                .unwrap_or_else(|| format!("gemini_env:{env_id}"));
+            let rank = ranks.get(&key);
+            gemini_seats.insert(env_id, build_gemini_seat_entry(node, rank));
+            continue;
+        }
         if node_type != "claude_vm" && node_type != "codex_vm" {
             continue;
         }
@@ -666,6 +746,7 @@ pub fn seat_snapshot(snap: Option<&Value>, queue_max_cfg: f64) -> Map<String, Va
         .sum();
     out.insert("seats".into(), Value::Object(seats));
     out.insert("codex_seats".into(), Value::Object(codex_seats));
+    out.insert("gemini_seats".into(), Value::Object(gemini_seats));
     out.insert(
         "global_queue_depth".into(),
         n(num0(snap.get("global_queue_depth"))),
@@ -717,6 +798,7 @@ pub fn pool_scheduler_snapshot(live: Option<&Value>, routing: &Value) -> Value {
         "health_cache": {},
         "seats": seat.get("seats").cloned().unwrap_or(json!({})),
         "codex_seats": seat.get("codex_seats").cloned().unwrap_or(json!({})),
+        "gemini_seats": seat.get("gemini_seats").cloned().unwrap_or(json!({})),
         "main_pools": seat.get("main_pools").cloned().unwrap_or(Value::Null),
         "pool_queue": Value::Object(q),
     })
@@ -1270,7 +1352,11 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
             .map(|s| {
                 let id = s.get("id").map(to_js_string).unwrap_or_default();
                 let summary = match by_id.get(&id) {
-                    Some(raw) => vm2_panel::handlers::slots::summary::summarize_vm(raw, now),
+                    Some(raw) => vm2_panel::handlers::slots::summary::summarize_vm_with_routing(
+                        raw,
+                        now,
+                        Some(&inputs.routing),
+                    ),
                     None => s,
                 };
                 vm2_panel::handlers::slots::view::enrich_vm(&summary, &inputs, "admin", now)
@@ -1347,7 +1433,88 @@ impl vm2_panel::p10::OauthWorker for ProcessOauthWorker {
         })
     }
 
-    async fn refresh(&self, _vm_id: &str) -> Value {
-        json!({ "ok": false, "error": "worker_unavailable" })
+    async fn refresh(&self, vm_id: &str) -> Value {
+        let Some(vm) = slot_record(&self.rt.slots.vm_store, vm_id) else {
+            return json!({
+                "ok": false,
+                "vm_id": vm_id,
+                "error": { "code": "vm_not_found", "message": "VM not found" }
+            });
+        };
+        let cx = vm2_panel::handlers::slots::credw::commit::CommitCtx {
+            rt: Arc::clone(&self.rt)
+                as Arc<dyn vm2_panel::handlers::slots::credw::port::SlotCredRuntime>,
+            lc: Arc::clone(&self.rt.slots.lifecycle),
+            oauth: Arc::clone(&self.rt.slots.refresh),
+            clock: Arc::new(|| vm2_jscompat::time::now_millis() as i64),
+            import_retry_ms: 100,
+        };
+        vm2_panel::handlers::slots::credw::refresh::refresh_slot_for_admin(&cx, vm_id, &vm).await
+    }
+}
+
+#[cfg(test)]
+mod codex_routing_summary_tests {
+    use super::*;
+    use crate::cp_wire::panel::{FileLegacySlots, SlotRecordsDirectory};
+    use vm2_panel::p10::LegacySlots;
+    use vm2_panel::services::SlotDirectory;
+    use vm2_slot::jscompat_local::json::JsObject;
+    use vm2_slot::util::SystemClock;
+    use vm2_slot::vm_file::VmStore;
+
+    #[tokio::test]
+    async fn slot_directories_and_legacy_slots_propagate_codex_routing_quota() {
+        let dir = std::env::temp_dir().join(format!(
+            "kin-p10live-codex-routing-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        ));
+        std::fs::create_dir_all(dir.join("vms")).unwrap();
+        let store = Arc::new(VmStore::new(
+            dir.to_string_lossy().to_string(),
+            Arc::new(SystemClock),
+        ));
+        let mut vm = JsObject::new();
+        vm.set("id", "vm-cx-dir");
+        vm.set("platform", "openai");
+        vm.set("codex_kernel", true);
+        vm.set("runtime", JsObject::new().with("type", "host"));
+        store.write("vm-cx-dir", &vm).unwrap();
+
+        let routing: Arc<dyn Fn() -> Value + Send + Sync> = Arc::new(|| {
+            json!({
+                "codex": {
+                    "quota": {
+                        "max_sessions": 7,
+                        "max_concurrency": 3,
+                    }
+                }
+            })
+        });
+
+        let slot_dir = SlotRecordsDirectory {
+            vm_store: store.clone(),
+            routing: routing.clone(),
+        };
+        let views = slot_dir.list_views().await;
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0]["max_sessions"], json!(7));
+        assert_eq!(views[0]["scheduling_inherited"]["max_sessions"], json!(7));
+        assert_eq!(views[0]["quota_policy"]["max_sessions"], json!(7));
+
+        let legacy = FileLegacySlots {
+            vm_store: store,
+            project_root: dir.clone(),
+            routing,
+        };
+        let list = legacy.list().await;
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["max_sessions"], json!(7));
+
+        let one = legacy.summary("vm-cx-dir").await.expect("summary exists");
+        assert_eq!(one["max_sessions"], json!(7));
+        assert_eq!(one["quota_policy"]["max_sessions"], json!(7));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -256,6 +256,67 @@ impl IdentitySource for SlotIdentity {
     fn nonce_hex(&self) -> String {
         hex::encode(self.random.bytes(8))
     }
+
+    fn ensure_codex_identity(
+        &self,
+        id: &str,
+        _vm: &JsObject,
+        explicit_geo: Option<&JsValue>,
+        proxy_geo: Option<&JsValue>,
+        proxy_ip: Option<&str>,
+    ) -> Result<Option<JsObject>, StepError> {
+        let out_dir =
+            crate::jscompat_local::path::join(&[&self.project_root, "data", "computers", id]);
+        let proxy_geo = proxy_geo.cloned();
+        let bound_ip_str = proxy_ip
+            .map(|s| crate::jscompat_local::json::js_trim(s).to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+        let mut opts = JsObject::new();
+        opts.set("provider", "codex");
+        opts.set("platform", "linux");
+        opts.set("fingerprintRev", 1.0);
+        if let Some(ref ip) = bound_ip_str {
+            opts.set("boundIp", ip.as_str());
+            opts.set("requestIp", ip.as_str());
+        }
+        if let Some(ref g) = proxy_geo {
+            if g.truthy() {
+                opts.set("proxyGeo", g.clone());
+            }
+        }
+        if let Some(g) = explicit_geo {
+            if g.truthy() {
+                opts.set("explicitGeo", g.clone());
+            }
+        }
+        let now_iso = self.now_iso();
+        let args = super::native::CreateIdentityArgs::from_js(&out_dir, id, &JsValue::Object(opts));
+        match super::native::create_unified_computer_identity(&args, &self.computer_env(), &now_iso)
+        {
+            Ok(res) => Ok(res.get("profile").and_then(JsValue::as_object).cloned()),
+            Err(e) if e.code.as_deref() == Some("computer_service_missing") => {
+                match super::native::init_host_codex_computer_identity(
+                    &self.project_root,
+                    id,
+                    bound_ip_str.as_deref(),
+                    proxy_geo.as_ref(),
+                    explicit_geo,
+                    1.0,
+                    &now_iso,
+                ) {
+                    Ok(res) => Ok(res.get("profile").and_then(JsValue::as_object).cloned()),
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&out_dir);
+                        Err(step_error(err, "computer_create_failed", 400))
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&out_dir);
+                Err(step_error(e, "computer_create_failed", 400))
+            }
+        }
+    }
 }
 
 /// The create route's `CreateEnv` with the computer identity and the machine
@@ -297,6 +358,21 @@ impl CreateEnv for IdentityCreateEnv {
         created_at: &str,
     ) -> Option<(String, f64)> {
         self.host.ensure_slot(id, display_name, created_at)
+    }
+
+    fn ensure_slot_for_provider(
+        &self,
+        id: &str,
+        provider: &str,
+        display_name: Option<&str>,
+        created_at: &str,
+    ) -> Option<(String, f64)> {
+        self.host
+            .ensure_slot_for_provider(id, provider, display_name, created_at)
+    }
+
+    fn sync_slot_display_name(&self, id: &str, provider: &str, display_name: &str) {
+        self.host.sync_slot_display_name(id, provider, display_name)
     }
 
     fn picked_proxy_state(&self, proxy_id: &str, owner: Option<&str>, role: &str) -> Option<bool> {
@@ -415,6 +491,16 @@ impl PackageIdentity for IdentityPackage {
 
     fn ensure_slot(&self, id: &str, display_name: Option<&str>) -> Option<(String, f64)> {
         self.rest.ensure_slot(id, display_name)
+    }
+
+    fn ensure_slot_for_provider(
+        &self,
+        id: &str,
+        provider: &str,
+        display_name: Option<&str>,
+    ) -> Option<(String, f64)> {
+        self.rest
+            .ensure_slot_for_provider(id, provider, display_name)
     }
 
     fn lifecycle(&self, event: JsObject) {

@@ -1206,6 +1206,7 @@ static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
 fn ensure_slot_code(
     store: &vm2_store::Store,
     vm_id: &str,
+    provider: &str,
     email: Option<&str>,
     display_name: Option<&str>,
     created_at: Option<&str>,
@@ -1216,7 +1217,7 @@ fn ensure_slot_code(
     };
     let args = vm2_slot::slot_code::EnsureSlot {
         raw_id: Some(vm_id.to_owned()),
-        provider: "anthropic".into(),
+        provider: provider.to_owned(),
         email: email.map(str::to_owned),
         display_name: display_name.map(str::to_owned),
         created_at: created_at.map(str::to_owned),
@@ -1400,7 +1401,16 @@ impl vm2_slot::package_import::PackageIdentity for PackageRest {
         );
     }
     fn ensure_slot(&self, id: &str, display_name: Option<&str>) -> Option<(String, f64)> {
-        ensure_slot_code(&self.store, id, None, display_name, None)
+        ensure_slot_code(&self.store, id, "anthropic", None, display_name, None)
+            .map(|r| (r.slot_code, r.slot_seq as f64))
+    }
+    fn ensure_slot_for_provider(
+        &self,
+        id: &str,
+        provider: &str,
+        display_name: Option<&str>,
+    ) -> Option<(String, f64)> {
+        ensure_slot_code(&self.store, id, provider, None, display_name, None)
             .map(|r| (r.slot_code, r.slot_seq as f64))
     }
     fn lifecycle(&self, event: JsObject) {
@@ -1604,10 +1614,12 @@ pub struct P6Runtime {
     proxies_view: PoolProxies,
     package_exit: vm2_hostports::package_exit::ControllerPackageExit,
     package_identity: vm2_slot::identity::source::IdentityPackage,
-    package_credentials: vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials,
+    package_credentials: GatewayPackageCredentials,
     create_env: Arc<vm2_slot::identity::source::IdentityCreateEnv>,
     /// The Gemini host (`listGeminiEnvs` for `/suppliers`), set once the Gemini panel exists.
     pub gemini_host: OnceLock<Arc<dyn vm2_gemini_admin::host_api::HostApi>>,
+    /// The Gemini panel (`POST /api/panel/vms/package` Gemini delegation), set once assembled.
+    pub gemini_panel: OnceLock<Arc<vm2_gemini_admin::panel::GeminiPanel>>,
     crs_mock: bool,
     /// OAUTH2: the usage probe, its monitor, and reset cards.
     pub usage: OnceLock<Arc<crate::cp_wire::usage::Usage>>,
@@ -1654,6 +1666,7 @@ impl P6Runtime {
             rest,
         };
         let store_e = i.store.clone();
+        let store_sync = i.store.clone();
         let proxies_c = i.slots.proxies.clone();
         let create_host = Arc::new(vm2_hostports::create_env::HostCreateEnv {
             kvm: host.kvm_probe.clone(),
@@ -1661,10 +1674,26 @@ impl P6Runtime {
             crag_supported: crate::cp_wire::host::crag_supported(&host.package),
             wrap: host.wrap.clone(),
             package: host.package.clone(),
-            ensure_slot: Arc::new(move |id: &str, display: Option<&str>, created: &str| {
-                ensure_slot_code(&store_e, id, None, display, Some(created))
-                    .map(|r| (r.slot_code, r.slot_seq as f64))
-            }),
+            ensure_slot: Arc::new(
+                move |id: &str, provider: &str, display: Option<&str>, created: &str| {
+                    ensure_slot_code(&store_e, id, provider, None, display, Some(created))
+                        .map(|r| (r.slot_code, r.slot_seq as f64))
+                },
+            ),
+            sync_slot_name: Some(Arc::new(
+                move |id: &str, provider: &str, display_name: &str| {
+                    let st = store_sync.clone();
+                    let slot_id = vm2_slot::slot_code::canonical_slot_id(id, provider);
+                    let mut patch = Map::new();
+                    patch.insert("display_name".into(), json!(display_name));
+                    let _ = block(async move {
+                        if let Ok(c) = st.slot_identities().update_metadata(&slot_id, &patch).await
+                        {
+                            c.publish(st.cache().as_ref());
+                        }
+                    });
+                },
+            )),
             proxy_row: Arc::new(move |proxy_id: &str| {
                 PoolProxies(proxies_c.clone())
                     .row(proxy_id)
@@ -1682,9 +1711,13 @@ impl P6Runtime {
             store: i.store.clone(),
             routing: host.routing.clone(),
         };
-        let package_credentials = vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials(
-            i.slots.refresh.clone(),
-        );
+        let package_credentials = GatewayPackageCredentials {
+            claude: vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials(
+                i.slots.refresh.clone(),
+            ),
+            codex_supervisor: i.codex_cred.codex_supervisor.clone(),
+            routing: i.codex_cred.routing.clone(),
+        };
         Arc::new(Self {
             proxies_view: PoolProxies(i.slots.proxies.clone()),
             package_credentials,
@@ -1702,6 +1735,7 @@ impl P6Runtime {
             package_identity,
             create_env,
             gemini_host: OnceLock::new(),
+            gemini_panel: OnceLock::new(),
             crs_mock: i.crs_mock,
             usage: OnceLock::new(),
             models: OnceLock::new(),
@@ -1980,7 +2014,7 @@ impl P6Runtime {
     }
 
     /// Codex-aware scheduler node key (`codex_vm:<id>` for Codex slots, `claude_vm:<id>` otherwise).
-    pub fn node_key(&self, vm_id: &str) -> String {
+    pub fn slot_provider(&self, vm_id: &str) -> &'static str {
         let is_codex = self
             .slots
             .vm_store
@@ -1988,7 +2022,11 @@ impl P6Runtime {
             .ok()
             .flatten()
             .is_some_and(|vm| vm2_slot::kind::is_codex_vm(&JsValue::Object(vm)));
-        if is_codex {
+        if is_codex { "openai" } else { "anthropic" }
+    }
+
+    pub fn node_key(&self, vm_id: &str) -> String {
+        if self.slot_provider(vm_id) == "openai" {
             format!("codex_vm:{vm_id}")
         } else {
             format!("claude_vm:{vm_id}")
@@ -2158,7 +2196,8 @@ impl P6Runtime {
         email: Option<&str>,
         display: Option<&str>,
     ) -> Option<Value> {
-        ensure_slot_code(&self.store, vm_id, email, display, None).map(|r| {
+        let provider = self.slot_provider(vm_id);
+        ensure_slot_code(&self.store, vm_id, provider, email, display, None).map(|r| {
             json!({
                 "slot_id": r.slot_id, "raw_id": r.raw_id, "provider": r.provider,
                 "slot_seq": r.slot_seq, "slot_code": r.slot_code, "email": r.email,
@@ -2407,6 +2446,76 @@ impl SlotSchedRuntime for P6Runtime {
     }
 }
 
+/// The package commit's credential writer: Claude through the refresh coordinator (SAFEFIX
+/// M3), Codex through the shared Codex kernel (ABI 2 single writer of
+/// `codex-credentials.json`, Node `writeCodexPackageCredential`).
+struct GatewayPackageCredentials {
+    claude: vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials,
+    codex_supervisor: Arc<crate::codex_supervisor::CodexKernelSupervisor>,
+    routing: Arc<vm2_panel::routing::RoutingRuntime>,
+}
+
+impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials {
+    fn write(
+        &self,
+        vm_id: &str,
+        home: &std::path::Path,
+        credential: &Value,
+        opts: &vm2_oauth::credfile::WriteOptions,
+        refuse_if_newer: bool,
+    ) -> Result<Option<PathBuf>, vm2_oauth::mode::CodedError> {
+        self.claude
+            .write(vm_id, home, credential, opts, refuse_if_newer)
+    }
+
+    fn write_codex(
+        &self,
+        vm_id: &str,
+        vm: &JsObject,
+        account: &JsObject,
+    ) -> Result<bool, vm2_slot::package_import::PkgError> {
+        let pkg_err =
+            |status: u16, code: &str, message: String| vm2_slot::package_import::PkgError {
+                status: if (400..600).contains(&status) {
+                    status
+                } else {
+                    502
+                },
+                code: code.to_owned(),
+                message,
+            };
+        let vm_val = to_serde(&JsValue::Object(vm.clone()));
+        let mut account = match to_serde(&JsValue::Object(account.clone())) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        // `writeCodexPackageCredential` hands the kernel the enriched account.
+        crate::cp_routes::vm_codex::enrich_codex_account_identity(&mut account);
+        let routing = self.routing.current();
+        let fut = self
+            .codex_supervisor
+            .import_package_credential(&vm_val, &routing, &account);
+        // The commit is synchronous on the slot queue; the kernel call needs the gateway's
+        // multi-thread runtime (it may start the shared daemon, which must outlive this call).
+        let out = match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| h.block_on(fut))
+            }
+            _ => {
+                return Err(pkg_err(
+                    503,
+                    "codex_kernel_unavailable",
+                    "codex package import needs the gateway runtime".to_owned(),
+                ));
+            }
+        };
+        out.map_err(|e| {
+            tracing::error!(vm_id = %vm_id, error = %e, "codex package credential import through the shared kernel failed");
+            pkg_err(e.status, &e.code, e.message)
+        })
+    }
+}
+
 // ----------------------------------------------------------------------------- fleet
 
 #[async_trait]
@@ -2598,6 +2707,25 @@ impl SlotFleetRuntime for P6Runtime {
     }
     async fn reconcile_fingerprint(&self, vm_id: &str) -> Value {
         reconcile_fingerprint_value(self, vm_id).await
+    }
+    async fn import_gemini_package(
+        &self,
+        meta: &vm2_panel::handlers::RequestMeta,
+        auth: &vm2_panel::auth::AuthContext,
+        raw_body: Vec<u8>,
+    ) -> Option<axum::response::Response> {
+        let panel = self.gemini_panel.get()?;
+        Some(
+            vm2_gemini_admin::axum_routes::dispatch_buffered(
+                panel,
+                meta,
+                Some(auth),
+                "POST",
+                "/api/panel/gemini/package",
+                raw_body,
+            )
+            .await,
+        )
     }
 }
 
@@ -3109,7 +3237,7 @@ impl SlotOpsRuntime for P6Runtime {
             .await;
         claude_reset_answer(vm_id, r, "claude-reset-redeem")
     }
-    async fn test_models(&self, vm_id: &str, platform: &str, _refresh: bool) -> Value {
+    async fn test_models(&self, vm_id: &str, platform: &str, refresh: bool) -> Value {
         let slot_kind = if !vm_id.is_empty() {
             self.slots.vm_store.read(vm_id).ok().flatten().map(|vm| {
                 if vm2_slot::kind::is_codex_vm(&JsValue::Object(vm)) {
@@ -3121,24 +3249,51 @@ impl SlotOpsRuntime for P6Runtime {
         } else {
             None
         };
-        let kind = slot_kind.unwrap_or(platform);
-        match kind {
-            "openai" | "codex" | "gpt" => json!({
-                "platform": "openai",
-                "models": self.gpt_policy.models(),
-            }),
+        let kind_raw = slot_kind.unwrap_or(platform);
+        let kind_norm = kind_raw.trim().to_ascii_lowercase();
+        match kind_norm.as_str() {
+            "openai" | "codex" | "gpt" | "chatgpt" => {
+                let mut source = "policy";
+                if refresh {
+                    let routing = (self.host.routing)();
+                    let (data_dir, http_client) = match self.test_chat.get() {
+                        Some(shared) => (shared.data_dir.clone(), shared.http_client.clone()),
+                        None => (self.host.project_root.join("data"), reqwest::Client::new()),
+                    };
+                    if crate::cp_routes::codex_catalog::refresh_codex_catalog_for_test_models(
+                        &self.slots.vm_store,
+                        &self.host.project_root,
+                        &data_dir,
+                        &routing,
+                        &self.gpt_policy,
+                        &http_client,
+                        vm_id,
+                    )
+                    .await
+                    {
+                        source = "chatgpt";
+                    }
+                }
+                vm2_panel::handlers::slots::lifecycle_view::test_models_view_with_gpt(
+                    "openai",
+                    &json!([]),
+                    &json!([]),
+                    &self.gpt_policy.models(),
+                    source,
+                )
+            }
             "google" | "gemini" => match self.models.get() {
                 Some(m) => json!({ "platform": "google", "models": m.gemini_models() }),
                 None => json!({ "platform": "google", "models": [] }),
             },
             _ => match self.models.get() {
                 Some(m) => vm2_panel::handlers::slots::lifecycle_view::test_models_view(
-                    kind,
+                    kind_raw,
                     &m.official_models(),
                     &m.claude_models(),
                 ),
                 None => vm2_panel::handlers::slots::lifecycle_view::test_models_view(
-                    kind,
+                    kind_raw,
                     &json!([]),
                     &json!([]),
                 ),
@@ -3603,6 +3758,24 @@ impl SlotCredRuntime for P6Runtime {
 
     /// Real local + remote cluster-node + custom-KVM credential wipe via `HostCredentialsService`.
     async fn host_wipe_credentials(&self, vm: &Value) {
+        if vm2_slot::kind::is_codex_vm(&from_serde(vm)) {
+            let id = s(vm, "id");
+            if !id.is_empty() {
+                if let Err(e) = self
+                    .host
+                    .codex_supervisor
+                    .stop_codex_kernel_and_wait(&id)
+                    .await
+                {
+                    tracing::warn!(
+                        vm = %id,
+                        error = %e,
+                        "[p6r] codex_supervisor.stop_codex_kernel_and_wait failed during credential wipe"
+                    );
+                }
+            }
+            return;
+        }
         if let Err(e) = self.credentials.wipe_credentials(vm).await {
             tracing::warn!(
                 vm = %s(vm, "id"),
@@ -4024,7 +4197,7 @@ impl SlotCredRuntime for P6Runtime {
 
     fn sync_slot_metadata(&self, vm_id: &str, email: Option<&str>, clear_email: bool) {
         let st = self.store.clone();
-        let slot_id = vm2_slot::slot_code::canonical_slot_id(vm_id, "anthropic");
+        let slot_id = vm2_slot::slot_code::canonical_slot_id(vm_id, self.slot_provider(vm_id));
         let mut patch = Map::new();
         if clear_email {
             patch.insert("email".into(), Value::Null);
