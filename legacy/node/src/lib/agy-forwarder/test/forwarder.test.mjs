@@ -1168,6 +1168,167 @@ test('resident mode reuses one agy process across completed HTTP turns', async (
   assert.equal(secondPid, firstPid)
 })
 
+test('a settled conversation resumes the official agy conversation after the resident process is lost', async (t) => {
+  const previousArgs = process.env.FAKE_AGY_ARGS_FILE
+  const previousPrompt = process.env.FAKE_AGY_PROMPT_FILE
+  const harness = await createHarness(t, { AGY_PROCESS_MODE: 'resident' })
+  const argsFile = path.join(harness.directory, 'args.jsonl')
+  const promptFile = path.join(harness.directory, 'prompts.jsonl')
+  process.env.FAKE_AGY_ARGS_FILE = argsFile
+  process.env.FAKE_AGY_PROMPT_FILE = promptFile
+  t.after(() => {
+    if (previousArgs === undefined) delete process.env.FAKE_AGY_ARGS_FILE
+    else process.env.FAKE_AGY_ARGS_FILE = previousArgs
+    if (previousPrompt === undefined) delete process.env.FAKE_AGY_PROMPT_FILE
+    else process.env.FAKE_AGY_PROMPT_FILE = previousPrompt
+  })
+
+  const conversationId = '11111111-1111-4111-8111-111111111111'
+  const headers = { 'x-vm2api-session-id': 'resume-conversation' }
+  const messages = [{ role: 'user', content: 'hello mode=text' }]
+  const first = await (
+    await postJson(
+      harness.base,
+      '/v1/chat/completions',
+      {
+        model: 'gemini-test',
+        messages,
+      },
+      headers,
+    )
+  ).json()
+  const firstPid = pidOf(first.choices[0].message.content)
+  assert.ok(firstPid)
+
+  const conversationDir = path.join(harness.directory, '.gemini', 'antigravity-cli', 'conversations')
+  fs.mkdirSync(conversationDir, { recursive: true })
+  fs.writeFileSync(path.join(conversationDir, `${conversationId}.db`), '')
+
+  const session = [...harness.forwarder.pool.sessions.values()][0]
+  await harness.forwarder.pool.discard(session)
+
+  const secondResponse = await postJson(
+    harness.base,
+    '/v1/chat/completions',
+    {
+      model: 'gemini-test',
+      messages: [
+        ...messages,
+        { role: 'assistant', content: first.choices[0].message.content },
+        { role: 'user', content: 'follow up' },
+      ],
+    },
+    headers,
+  )
+  assert.equal(secondResponse.status, 200)
+  const second = await secondResponse.json()
+  assert.notEqual(pidOf(second.choices[0].message.content), firstPid)
+
+  const spawns = fs
+    .readFileSync(argsFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  assert.equal(spawns.length, 2)
+  assert.ok(!spawns[0].args.includes('--conversation'))
+  const flagIndex = spawns[1].args.indexOf('--conversation')
+  assert.ok(flagIndex >= 0)
+  assert.equal(spawns[1].args[flagIndex + 1], conversationId)
+
+  const prompts = fs
+    .readFileSync(promptFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  assert.equal(prompts[1].prompt, 'follow up')
+  assert.equal(harness.forwarder.stats().counters.resumed, 1)
+})
+
+test('an account switch clears persisted agy resume bindings', async (t) => {
+  const previousArgs = process.env.FAKE_AGY_ARGS_FILE
+  const harness = await createHarness(t, { AGY_PROCESS_MODE: 'resident' })
+  const argsFile = path.join(harness.directory, 'args.jsonl')
+  process.env.FAKE_AGY_ARGS_FILE = argsFile
+  t.after(() => {
+    if (previousArgs === undefined) delete process.env.FAKE_AGY_ARGS_FILE
+    else process.env.FAKE_AGY_ARGS_FILE = previousArgs
+  })
+
+  const conversationId = '11111111-1111-4111-8111-111111111111'
+  const headers = { 'x-vm2api-session-id': 'drop-resume-conversation' }
+  const messages = [{ role: 'user', content: 'hello mode=text' }]
+  const first = await (
+    await postJson(
+      harness.base,
+      '/v1/chat/completions',
+      {
+        model: 'gemini-test',
+        messages,
+      },
+      headers,
+    )
+  ).json()
+  const conversationDir = path.join(harness.directory, '.gemini', 'antigravity-cli', 'conversations')
+  fs.mkdirSync(conversationDir, { recursive: true })
+  fs.writeFileSync(path.join(conversationDir, `${conversationId}.db`), '')
+
+  await harness.forwarder.dropAllSessions()
+  const next = await postJson(
+    harness.base,
+    '/v1/chat/completions',
+    {
+      model: 'gemini-test',
+      messages: [
+        ...messages,
+        { role: 'assistant', content: first.choices[0].message.content },
+        { role: 'user', content: 'after switch' },
+      ],
+    },
+    headers,
+  )
+  assert.equal(next.status, 200)
+  const spawns = fs
+    .readFileSync(argsFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  assert.equal(spawns.length, 2)
+  assert.ok(!spawns[1].args.includes('--conversation'))
+  assert.equal(harness.forwarder.stats().counters.resumed, 0)
+})
+
+test('oversized replay history is compacted instead of rejected', async (t) => {
+  const previousPrompt = process.env.FAKE_AGY_PROMPT_FILE
+  const harness = await createHarness(t, { AGY_PROCESS_MODE: 'resident', AGY_MAX_REPLAY_BYTES: '2048' })
+  const promptFile = path.join(harness.directory, 'prompts.jsonl')
+  process.env.FAKE_AGY_PROMPT_FILE = promptFile
+  t.after(() => {
+    if (previousPrompt === undefined) delete process.env.FAKE_AGY_PROMPT_FILE
+    else process.env.FAKE_AGY_PROMPT_FILE = previousPrompt
+  })
+
+  const messages = [
+    { role: 'user', content: `start-marker ${'a'.repeat(1500)}` },
+    { role: 'assistant', content: `middle-marker ${'b'.repeat(1500)}` },
+    { role: 'user', content: `tail-marker ${'c'.repeat(1500)}` },
+  ]
+  const response = await postJson(harness.base, '/v1/chat/completions', {
+    model: 'gemini-test',
+    messages,
+  })
+  assert.equal(response.status, 200)
+  const prompts = fs
+    .readFileSync(promptFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  const prompt = prompts[0].prompt
+  assert.ok(Buffer.byteLength(prompt, 'utf8') <= 2048)
+  assert.match(prompt, /start-marker/)
+  assert.match(prompt, /tail-marker/)
+  assert.match(prompt, /\[Earlier transcript omitted: \d+ messages\]/)
+})
+
 test('repeating a completed turn rebuilds instead of duplicating it', async (t) => {
   const { base, forwarder } = await createHarness(t, { AGY_PROCESS_MODE: 'resident' })
   const body = {

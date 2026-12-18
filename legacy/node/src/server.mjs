@@ -898,6 +898,14 @@ let agyForwarderConfig = null
 let agyConfigController = null
 let agyInstaller = null
 
+function resolveAgyProxyUrl(proxyId) {
+  const id = String(proxyId || '').trim()
+  if (!id || !proxyPool) return null
+  const proxy = proxyPool.getProxyByIdWithAuth(id)
+  if (!proxy?.url || proxy.kind === 'local' || proxy.scheme === 'local') return null
+  return String(proxy.url).replace(/^socks5:\/\//i, 'socks5h://')
+}
+
 async function activateInstalledAgy(result) {
   if (!result?.activate || !result.binary || !agyForwarderConfig) return
   await agyConfigController?.activateBinary(result.binary)
@@ -923,6 +931,7 @@ try {
   } catch (error) {
     console.warn('[agy-forwarder] runtime settings load failed:', error?.message || error)
   }
+  agyForwarderConfig = Object.freeze({ ...agyForwarderConfig, resolveProxyUrl: resolveAgyProxyUrl })
   agyAccountManager = createAgyAccountManager({ config: agyForwarderConfig })
   // `agy models` is a full CLI cold start (auth + catalog); warm it in the
   // background so the first turn does not pay 5-28s for the directory.
@@ -951,6 +960,7 @@ try {
 }
 agyInstaller = createAgyInstallManager({
   env: process.env,
+  getProxyUrl: () => resolveAgyProxyUrl(agyForwarderConfig?.proxyId),
   logger: (message, detail) => console.warn(`[agy-installer] ${message}:`, detail || ''),
   onInstalled: activateInstalledAgy,
 })
@@ -1050,6 +1060,7 @@ proxyPool = new ProxyPool({
   egressCheck: (proxy) => proxyEgressReadyAsync(proxy, cfg.paths.project),
   repairEgress: (proxy, shouldStart) => ensureProxyEgress(cfg.paths.project, proxy, { shouldStart }),
 })
+if (agyForwarderConfig?.proxyId) agyAccountManager?.refreshModels?.().catch(() => {})
 // An upgrade replaces bin/ files; slots mounting data/run/slot-guest-bin must see the new ones.
 // A blue/green standby has not refreshed bin/ yet: the exclusive pass does this after the sync.
 function refreshGuestBin() {

@@ -36,6 +36,7 @@ const DEFAULTS = Object.freeze({
   generationControls: 'reject',
   systemPrompt: 'strip-native',
   sessionIdentity: 'prefix',
+  resumeEnabled: true,
   sessionTtlMs: 60 * 60_000,
   maxSessions: 24,
   maxSessionsPerKey: 24,
@@ -47,6 +48,7 @@ const DEFAULTS = Object.freeze({
   toolTimeoutMs: 10 * 60_000,
   toolBatchMs: 50,
   maxRequestBytes: 4 * 1024 * 1024,
+  maxReplayBytes: 190_000,
   maxLineBytes: 1024 * 1024,
   maxStderrBytes: 64 * 1024,
   maxTextBytes: 8 * 1024 * 1024,
@@ -249,6 +251,9 @@ export function loadConfig(env = process.env, { requireToken = true } = {}) {
   const agyBin = String(env.AGY_BIN || 'agy').trim()
   if (!agyBin) throw fail('invalid_config', 'AGY_BIN must not be empty', { status: 500 })
   const home = path.resolve(String(env.AGY_HOME || env.HOME || '').trim() || os.homedir())
+  const resumeStateFile = path.resolve(
+    String(env.AGY_RESUME_STATE_FILE || '').trim() || path.join(home, '.vm2api', 'agy-resume.json'),
+  )
   const routing = parseRouting(env)
 
   return Object.freeze({
@@ -271,6 +276,9 @@ export function loadConfig(env = process.env, { requireToken = true } = {}) {
     generationControls,
     systemPrompt,
     sessionIdentity,
+    resumeEnabled: bool(env.AGY_RESUME_ENABLED, DEFAULTS.resumeEnabled),
+    resumeStateFile,
+    proxyId: String(env.AGY_PROXY_ID || '').trim() || null,
     sessionTtlMs: configInt(env, 'AGY_SESSION_TTL_MS', DEFAULTS.sessionTtlMs, { min: 60_000, max: 86_400_000 }),
     maxSessions: configInt(env, 'AGY_MAX_SESSIONS', DEFAULTS.maxSessions, { min: 1, max: 32 }),
     maxSessionsPerKey: configInt(env, 'AGY_MAX_SESSIONS_PER_KEY', DEFAULTS.maxSessionsPerKey, { min: 1, max: 32 }),
@@ -282,6 +290,10 @@ export function loadConfig(env = process.env, { requireToken = true } = {}) {
     toolTimeoutMs: configInt(env, 'AGY_TOOL_TIMEOUT_MS', DEFAULTS.toolTimeoutMs, { min: 1_000 }),
     toolBatchMs: configInt(env, 'AGY_TOOL_BATCH_MS', DEFAULTS.toolBatchMs, { min: 0, max: 5_000 }),
     maxRequestBytes: configInt(env, 'AGY_MAX_REQUEST_BYTES', DEFAULTS.maxRequestBytes, { min: 1024 }),
+    maxReplayBytes: configInt(env, 'AGY_MAX_REPLAY_BYTES', DEFAULTS.maxReplayBytes, {
+      min: 1024,
+      max: 4 * 1024 * 1024,
+    }),
     maxLineBytes: configInt(env, 'AGY_MAX_LINE_BYTES', DEFAULTS.maxLineBytes, { min: 1024 }),
     maxStderrBytes: configInt(env, 'AGY_MAX_STDERR_BYTES', DEFAULTS.maxStderrBytes, { min: 1024 }),
     maxTextBytes: configInt(env, 'AGY_MAX_TEXT_BYTES', DEFAULTS.maxTextBytes, { min: 1024 }),
@@ -294,7 +306,7 @@ export function loadConfig(env = process.env, { requireToken = true } = {}) {
 }
 
 /** Official agy CLI suffix for a streaming stdin session. */
-export function chatArgs(config, model, effort = null) {
+export function chatArgs(config, model, effort = null, { conversationId = null } = {}) {
   if (!MODEL_RE.test(model)) throw fail('invalid_model', 'model is not a valid slug', { status: 400 })
   const args = [
     '--mode',
@@ -308,6 +320,13 @@ export function chatArgs(config, model, effort = null) {
     model,
   ]
   if (effort) args.push('--effort', effort)
+  if (conversationId) {
+    const id = String(conversationId).trim()
+    if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(id)) {
+      throw fail('invalid_config', 'agy conversation id is malformed', { status: 500 })
+    }
+    args.push('--conversation', id)
+  }
   args.push(...config.extraArgs)
   return args
 }

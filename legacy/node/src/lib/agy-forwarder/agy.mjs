@@ -272,6 +272,43 @@ export function childEnvironment(env = process.env) {
   return out
 }
 
+/** Proxy variables for one selected panel proxy; no credentials are logged or returned. */
+export function agyProxyEnvironment(proxyUrl, baseEnv = {}) {
+  const raw = String(proxyUrl || '').trim()
+  if (!raw) return {}
+  const url = raw.replace(/^socks5:\/\//i, 'socks5h://')
+  const existing = String(baseEnv.NO_PROXY || baseEnv.no_proxy || '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+  for (const host of ['127.0.0.1', 'localhost', '::1']) {
+    if (!existing.includes(host)) existing.push(host)
+  }
+  const noProxy = existing.join(',')
+  return {
+    HTTP_PROXY: url,
+    HTTPS_PROXY: url,
+    ALL_PROXY: url,
+    http_proxy: url,
+    https_proxy: url,
+    all_proxy: url,
+    NO_PROXY: noProxy,
+    no_proxy: noProxy,
+  }
+}
+
+/** Build the agy child environment, applying the panel-selected proxy when configured. */
+export function agyChildEnvironment(config, baseEnv = process.env) {
+  const env = childEnvironment(baseEnv)
+  const proxyId = String(config?.proxyId || '').trim()
+  if (!proxyId) return env
+  const proxyUrl = typeof config?.resolveProxyUrl === 'function' ? config.resolveProxyUrl(proxyId) : null
+  if (!proxyUrl) {
+    throw fail('agy_proxy_unavailable', `AGY proxy is unavailable: ${proxyId}`, { status: 502 })
+  }
+  return { ...env, ...agyProxyEnvironment(proxyUrl, env) }
+}
+
 /**
  * Builds the `--settings` document. Official agy 1.5.x rejects `mcpServers`
  * here, so MCP servers live in the session HOME's `mcp_config.json` instead.
@@ -450,6 +487,7 @@ export class AgyProcess {
     token,
     shimPath,
     logger,
+    conversationId = null,
     env = null,
   }) {
     this.config = config
@@ -471,6 +509,8 @@ export class AgyProcess {
     this.settingsJson = null
     this.home = null
     this.readerEnded = false
+    this.conversationId = typeof conversationId === 'string' && conversationId.trim() ? conversationId.trim() : null
+    this.onConversationId = null
     this.onGone = null
     this.onNativeEvent = null
     this.onBeforeResult = null
@@ -480,6 +520,13 @@ export class AgyProcess {
     this.exitDeferred = deferred()
     this.initError = null
     this.pendingResults = []
+  }
+
+  rememberConversationId(conversationId) {
+    const id = typeof conversationId === 'string' ? conversationId.trim() : ''
+    if (!id || this.conversationId === id) return
+    this.conversationId = id
+    this.onConversationId?.(id)
   }
 
   async spawn() {
@@ -502,9 +549,13 @@ export class AgyProcess {
     const settings = buildSettings(this.config, { sessionHome: this.home })
     this.settingsJson = JSON.stringify(settings)
 
-    const args = [...chatArgs(this.config, this.model, this.effort), '--settings', this.settingsJson]
+    const args = [
+      ...chatArgs(this.config, this.model, this.effort, { conversationId: this.conversationId }),
+      '--settings',
+      this.settingsJson,
+    ]
 
-    const env = { ...childEnvironment(this.env || process.env), HOME: this.home }
+    const env = { ...agyChildEnvironment(this.config, this.env || process.env), HOME: this.home }
     if (!env.AGY_CLI_DISABLE_AUTO_UPDATE) env.AGY_CLI_DISABLE_AUTO_UPDATE = '1'
     const child = spawn(this.config.agyBin, args, {
       cwd: this.config.workdir,
@@ -676,6 +727,7 @@ export class AgyProcess {
     this.init = isPlainObject(init) ? init : {}
     const id = typeof conversationId === 'string' ? conversationId.trim() : ''
     if (id) this.init.conversation_id = id
+    this.rememberConversationId(id)
     const mode = this.init.permission_mode
     if (mode != null && !PERMISSION_MODES.has(mode) && !this.initError) {
       this.initError = fail(
@@ -757,6 +809,7 @@ export class AgyProcess {
           : ''
     if (resultConversationId) {
       this.init = { ...(this.init || {}), conversation_id: resultConversationId }
+      this.rememberConversationId(resultConversationId)
       this.notifyInit(turn)
     }
     if (this.onBeforeResult?.() === true) {

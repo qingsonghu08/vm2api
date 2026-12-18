@@ -577,7 +577,109 @@ function geminiUnsupportedControls(body) {
  * `replay` sends the whole transcript, used for a freshly spawned session that
  * has no memory yet (e.g. a stateless OpenAI client after a restart).
  */
-export function renderPrompt(turn, { mode = 'auto', hasSession = false, toolGuide = false } = {}) {
+export const DEFAULT_MAX_REPLAY_BYTES = 190_000
+
+function utf8Prefix(text, maxBytes) {
+  if (maxBytes <= 0) return ''
+  const buffer = Buffer.from(text, 'utf8')
+  if (buffer.length <= maxBytes) return text
+  let end = maxBytes
+  while (end > 0 && (buffer[end] & 0xc0) === 0x80) end -= 1
+  return buffer.subarray(0, end).toString('utf8')
+}
+
+function utf8Suffix(text, maxBytes) {
+  if (maxBytes <= 0) return ''
+  const buffer = Buffer.from(text, 'utf8')
+  if (buffer.length <= maxBytes) return text
+  let start = buffer.length - maxBytes
+  while (start < buffer.length && (buffer[start] & 0xc0) === 0x80) start += 1
+  return buffer.subarray(start).toString('utf8')
+}
+
+export function truncateMiddle(text, maxBytes) {
+  const value = String(text ?? '')
+  if (utf8Bytes(value) <= maxBytes) return value
+  if (maxBytes <= 0) return ''
+  const marker = '\n...[truncated]...\n'
+  const markerBytes = utf8Bytes(marker)
+  if (maxBytes <= markerBytes + 32) return utf8Prefix(value, maxBytes)
+  const remaining = maxBytes - markerBytes
+  const head = Math.floor(remaining / 2)
+  return `${utf8Prefix(value, head)}${marker}${utf8Suffix(value, remaining - head)}`
+}
+
+function replayBlocks(turn) {
+  const blocks = []
+  for (const message of turn.messages) {
+    if (message.role === 'tool') {
+      blocks.push({
+        role: 'tool',
+        text: `Tool result (${message.toolCallId || message.id || 'unknown'}): ${message.text.trim()}`,
+      })
+      continue
+    }
+    const label = message.role === 'assistant' ? 'Assistant' : 'User'
+    const parts = []
+    if (message.text.trim()) parts.push(`${label}: ${message.text.trim()}`)
+    for (const call of message.toolCalls || []) {
+      parts.push(`Assistant tool call (${call.id || 'unknown'}, ${call.name}): ${JSON.stringify(call.arguments ?? {})}`)
+    }
+    if (parts.length > 0) blocks.push({ role: message.role, text: parts.join('\n\n') })
+  }
+  return blocks
+}
+
+function composeReplay(blocks, used, tail, headText) {
+  const tailIndexes = new Set(tail.map((item) => item.idx))
+  let omitted = 0
+  for (let index = 0; index < blocks.length; index += 1) {
+    if (!used.has(index) && !tailIndexes.has(index)) omitted += 1
+  }
+  const parts = []
+  if (headText) parts.push(headText)
+  if (omitted > 0) parts.push(`[Earlier transcript omitted: ${omitted} messages]`)
+  for (const item of tail) parts.push(item.text)
+  return parts.join('\n\n')
+}
+
+function compactReplayBlocks(blocks, maxBytes) {
+  if (blocks.length === 0 || maxBytes <= 0) return ''
+  const full = blocks.map((block) => block.text).join('\n\n')
+  if (utf8Bytes(full) <= maxBytes) return full
+  if (blocks.length === 1) return truncateMiddle(blocks[0].text, maxBytes)
+
+  const used = new Set()
+  let headIdx = blocks.findIndex((block) => block.role === 'user')
+  if (headIdx < 0) headIdx = 0
+  if (headIdx === blocks.length - 1) return truncateMiddle(blocks[headIdx].text, maxBytes)
+  const headLimit = Math.min(utf8Bytes(blocks[headIdx].text), Math.max(0, Math.floor(maxBytes * 0.35)))
+  const headText = headLimit > 0 ? truncateMiddle(blocks[headIdx].text, headLimit) : ''
+  if (headText) used.add(headIdx)
+
+  const tail = []
+  for (let index = blocks.length - 1; index >= 0; index -= 1) {
+    if (used.has(index)) continue
+    const text = blocks[index].text
+    tail.unshift({ idx: index, text })
+    if (utf8Bytes(composeReplay(blocks, used, tail, headText)) <= maxBytes) continue
+    tail.shift()
+    if (tail.length > 0) break
+    const placeholder = [{ idx: index, text: '' }]
+    const base = composeReplay(blocks, used, placeholder, headText)
+    const available = maxBytes - utf8Bytes(base)
+    if (available > 0) tail.unshift({ idx: index, text: truncateMiddle(text, available) })
+    break
+  }
+
+  const out = composeReplay(blocks, used, tail, headText)
+  return utf8Bytes(out) <= maxBytes ? out : truncateMiddle(out, maxBytes)
+}
+
+export function renderPrompt(
+  turn,
+  { mode = 'auto', hasSession = false, toolGuide = false, maxReplayBytes = DEFAULT_MAX_REPLAY_BYTES } = {},
+) {
   const lastUser = [...turn.messages].reverse().find((message) => message.role === 'user')
   if (!lastUser) throw bad('a user message is required', 'missing_user_message')
 
@@ -588,23 +690,21 @@ export function renderPrompt(turn, { mode = 'auto', hasSession = false, toolGuid
     return attachToolPolicy(turn, text, toolGuide)
   }
 
-  const blocks = []
-  if (turn.system) blocks.push(turn.system.trim())
-  const body = []
-  for (const message of turn.messages) {
-    if (message.role === 'tool') {
-      body.push(`Tool result (${message.toolCallId || message.id || 'unknown'}): ${message.text.trim()}`)
-      continue
-    }
-    const label = message.role === 'assistant' ? 'Assistant' : 'User'
-    if (message.text.trim()) body.push(`${label}: ${message.text.trim()}`)
-    for (const call of message.toolCalls || []) {
-      body.push(`Assistant tool call (${call.id || 'unknown'}, ${call.name}): ${JSON.stringify(call.arguments ?? {})}`)
-    }
-  }
-  const rendered = `${blocks.join('\n\n')}${blocks.length && body.length ? '\n\n' : ''}${body.join('\n\n')}`.trim()
+  const system = turn.system ? turn.system.trim() : ''
+  const blocks = replayBlocks(turn)
+  const body = blocks.map((block) => block.text).join('\n\n')
+  const rendered = `${system}${system && body ? '\n\n' : ''}${body}`.trim()
   if (!rendered) throw bad('the prompt is empty', 'empty_prompt')
-  if (utf8Bytes(rendered) > 190_000) throw bad('prompt exceeds the agy text limit', 'prompt_too_large')
+  if (utf8Bytes(rendered) > maxReplayBytes) {
+    const guide = toolGuide ? renderToolGuide(turn.tools) : ''
+    const reserve = guide ? utf8Bytes(guide) + 2 : 0
+    const limit = Math.max(0, maxReplayBytes - reserve)
+    const systemText = utf8Bytes(system) > limit ? truncateMiddle(system, limit) : system
+    const bodyBudget = Math.max(0, limit - utf8Bytes(systemText) - (systemText ? 2 : 0))
+    const compacted = compactReplayBlocks(blocks, bodyBudget)
+    const truncated = `${systemText}${systemText && compacted ? '\n\n' : ''}${compacted}`.trim()
+    return attachToolPolicy(turn, truncated || '...', toolGuide)
+  }
   return attachToolPolicy(turn, rendered, toolGuide)
 }
 

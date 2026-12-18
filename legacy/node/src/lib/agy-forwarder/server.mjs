@@ -529,6 +529,7 @@ export function createAgyForwarder({
             mode: resident ? config.historyMode : 'replay',
             hasSession: resident && session.turnCount > 0,
             toolGuide: includeToolGuide,
+            maxReplayBytes: config.maxReplayBytes,
           })
       const text = []
       let textBytes = 0
@@ -560,7 +561,11 @@ export function createAgyForwarder({
             onDelta: collectDelta,
             onNotice: (notice) => logger('agy notice', notice?.kind || 'unknown'),
             onInit: (init) => {
-              if (init?.conversation_id) onConversation?.(String(init.conversation_id))
+              if (init?.conversation_id) {
+                const conversationId = String(init.conversation_id)
+                session.setConversationId(conversationId)
+                onConversation?.(conversationId)
+              }
             },
           },
         )
@@ -612,6 +617,7 @@ export function createAgyForwarder({
       ].filter(Boolean)
       session.lastAssistantHash = assistantBranchFingerprint(session.lastAssistantItems)
       session.userTurnHash = branchSensitive ? userTurnHashWithAssistant(turns, session.lastAssistantItems) : turns.hash
+      pool.remember(session)
       pool.counters.lastTurnAt = Date.now()
       return {
         type: 'result',
@@ -632,7 +638,7 @@ export function createAgyForwarder({
       // A cancelled turn is retired by cancelAfterDisconnect: it keeps the
       // resident process when the agy turn already settled, and kills it when the
       // turn is still running. Discarding here would undo that grace period.
-      if (session.turnInputAccepted && error?.code !== 'cancelled') await pool.discard(session)
+      if (error?.code !== 'cancelled' && (session.turnInputAccepted || !reused)) await pool.discard(session)
       if (error && typeof error === 'object') error.sessionId = sessionKey.sessionId
       throw error
     } finally {

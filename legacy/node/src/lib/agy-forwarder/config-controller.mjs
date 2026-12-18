@@ -84,7 +84,10 @@ export function createAgyConfigController({
       return enqueue(async () => {
         const previous = current
         const next = applyAgyRuntime(previous, settings)
-        const modeChanged = next.processMode !== previous.processMode || next.historyMode !== previous.historyMode
+        const modeChanged =
+          next.processMode !== previous.processMode ||
+          next.historyMode !== previous.historyMode ||
+          next.proxyId !== previous.proxyId
         return commit(previous, next, {
           dropSessions: modeChanged,
           persist: persistRuntime ? () => persistRuntime(settings) : null,

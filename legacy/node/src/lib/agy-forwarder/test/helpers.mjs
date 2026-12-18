@@ -17,6 +17,8 @@ export async function createHarness(t, overrides = {}, forwarderOptions = {}) {
     AGY_FORWARD_TOKEN: TOKEN,
     AGY_WORKDIR: directory,
     AGY_SOCKET_DIR: directory,
+    AGY_HOME: directory,
+    AGY_RESUME_STATE_FILE: path.join(directory, 'agy-resume.json'),
     AGY_MODELS: 'gemini-test,gemini-test-two',
     AGY_TURN_TIMEOUT_MS: '5000',
     AGY_FIRST_BYTE_TIMEOUT_MS: '1000',

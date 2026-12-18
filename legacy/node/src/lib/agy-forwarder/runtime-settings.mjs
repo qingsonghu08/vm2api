@@ -18,6 +18,7 @@ const PATCH_KEYS = new Set([
   'session_ttl_seconds',
   'max_sessions',
   'max_sessions_per_key',
+  'proxy_id',
 ])
 
 export function effectiveAgyRuntime(config) {
@@ -27,6 +28,7 @@ export function effectiveAgyRuntime(config) {
     session_ttl_seconds: Math.round(config.sessionTtlMs / 1000),
     max_sessions: config.maxSessions,
     max_sessions_per_key: config.maxSessionsPerKey ?? config.maxSessions,
+    proxy_id: String(config.proxyId || ''),
   }
 }
 
@@ -88,6 +90,15 @@ export function normalizeAgyRuntimePatch(patch, config) {
       next.max_sessions_per_key = value
     }
   }
+  if (patch.proxy_id !== undefined) {
+    if (patch.proxy_id !== null && typeof patch.proxy_id !== 'string') {
+      problems.push('proxy_id 必须是字符串或空')
+    } else {
+      const id = String(patch.proxy_id ?? '').trim()
+      if (id.length > 128) problems.push('proxy_id 不能超过 128 个字符')
+      else next.proxy_id = id
+    }
+  }
   if (next.max_sessions_per_key > next.max_sessions) {
     if (patch.max_sessions_per_key !== undefined) {
       problems.push('max_sessions_per_key 不能大于 max_sessions')
@@ -123,5 +134,6 @@ export function applyAgyRuntime(config, settings) {
     sessionTtlMs: Math.round(settings.session_ttl_seconds * 1000),
     maxSessions: settings.max_sessions,
     maxSessionsPerKey: settings.max_sessions_per_key,
+    proxyId: settings.proxy_id || null,
   })
 }

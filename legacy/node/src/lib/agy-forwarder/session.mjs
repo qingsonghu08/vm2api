@@ -4,6 +4,7 @@ import path from 'node:path'
 import { AgyProcess, bridgeToolDirectory } from './agy.mjs'
 import { consumeAgyUsage } from './codecs.mjs'
 import { McpBridge } from './mcp.mjs'
+import { ResumeStore, conversationDbExists, validConversationId } from './resume-store.mjs'
 import { fail, deferred, randomId, sleep, isPlainObject } from './util.mjs'
 import { chainContinues } from './session-key.mjs'
 
@@ -100,7 +101,7 @@ function inspectToolPayload(payload) {
  * carries its tool calls to the downstream client.
  */
 export class Session {
-  constructor({ config, key, model, effort = null, shimPath, logger }) {
+  constructor({ config, key, model, effort = null, shimPath, logger, resume = null }) {
     this.config = config
     this.key = key
     this.model = model
@@ -155,6 +156,20 @@ export class Session {
     this.bridge = null
     this.agy = null
     this.bridgeToolDirectory = null
+    this.conversationId = ''
+    this.resumeConversationId = ''
+    this.resumed = false
+    this.onBindingInvalidate = null
+    if (resume && validConversationId(resume.conversationId)) {
+      this.resumed = true
+      this.conversationId = resume.conversationId
+      this.resumeConversationId = resume.conversationId
+      this.turnCount = Math.max(1, Number(resume.turnCount) || 1)
+      this.userTurnCount = Math.max(1, Number(resume.userTurnCount) || 1)
+      this.userTurnHash = String(resume.userTurnHash || '')
+      this.lastAssistantHash = String(resume.lastAssistantHash || '')
+      this.toolGuideSignature = String(resume.toolGuideSignature || '')
+    }
   }
 
   get available() {
@@ -204,7 +219,11 @@ export class Session {
       token,
       shimPath: this.shimPath,
       logger: this.logger,
+      conversationId: this.resumeConversationId || this.conversationId || null,
     })
+    this.agy.onConversationId = (conversationId) => {
+      this.conversationId = conversationId
+    }
     this.agy.onGone = () => {
       this.dead = true
       this.closed = true
@@ -236,6 +255,11 @@ export class Session {
 
   setStickyTtl(ttlMs) {
     if (Number.isSafeInteger(ttlMs) && ttlMs > 0) this.stickyTtlMs = ttlMs
+  }
+
+  setConversationId(conversationId) {
+    const id = typeof conversationId === 'string' ? conversationId.trim() : ''
+    if (id) this.conversationId = id
   }
 
   /**
@@ -307,6 +331,7 @@ export class Session {
         onInit,
         onPromptAccepted: () => {
           this.turnInputAccepted = true
+          this.onBindingInvalidate?.()
         },
       })
       .finally(() => {
@@ -704,6 +729,7 @@ export class SessionPool {
     this.config = config
     this.shimPath = shimPath
     this.logger = logger
+    this.resumeStore = new ResumeStore({ file: config.resumeStateFile, logger })
     this.sessions = new Map()
     this.creating = new Map()
     this.creatingTenants = new Map()
@@ -723,6 +749,7 @@ export class SessionPool {
       evicted: 0,
       expired: 0,
       historyMismatch: 0,
+      resumed: 0,
       spawnFailed: 0,
       lastError: null,
       lastSpawnAt: null,
@@ -745,6 +772,9 @@ export class SessionPool {
 
   replaceConfig(config, { dropSessions = false } = {}) {
     if (!config || config === this.config) return
+    if (config.resumeStateFile !== this.resumeStore.file) {
+      this.resumeStore = new ResumeStore({ file: config.resumeStateFile, logger: this.logger })
+    }
     this.config = config
     this.scheduleReaper()
     if (dropSessions) {
@@ -818,14 +848,24 @@ export class SessionPool {
             })
           }
           this.counters.historyMismatch += 1
+          this.resumeStore.delete(key)
           this.sessions.delete(key)
           session.close().catch(() => {})
           session = undefined
         }
       }
       if (!session) {
+        const resume = this.resumeCandidate({
+          key,
+          model,
+          effort,
+          tenant,
+          userTurns,
+          branchSensitive,
+          continuation,
+        })
         try {
-          session = await this.create(key, model, effort, ttlMs, tenant)
+          session = await this.create(key, model, effort, ttlMs, tenant, resume)
         } catch (error) {
           if (error?.code === 'session_dropped' && Date.now() < deadline) continue
           throw error
@@ -848,7 +888,7 @@ export class SessionPool {
     }
   }
 
-  async create(key, model, effort = null, ttlMs = null, tenant = '') {
+  async create(key, model, effort = null, ttlMs = null, tenant = '', resume = null) {
     // Wait before registering the task. dropAll snapshots creating tasks and
     // waits for them; a new task that registered here and then waited on the
     // same drop barrier could deadlock the account switch.
@@ -889,9 +929,14 @@ export class SessionPool {
         effort,
         shimPath: this.shimPath,
         logger: this.logger,
+        resume,
       })
       session.tenant = tenant
       session.setStickyTtl(ttlMs)
+      session.onBindingInvalidate = () => {
+        this.resumeStore.delete(key)
+      }
+      if (resume) this.counters.resumed += 1
       const spawnStartedAt = Date.now()
       await session.start().catch((error) => {
         this.counters.spawnFailed += 1
@@ -921,6 +966,64 @@ export class SessionPool {
       this.creating.delete(key)
       this.creatingTenants.delete(key)
     }
+  }
+
+  resumeCandidate({
+    key,
+    model,
+    effort = null,
+    tenant = '',
+    userTurns = null,
+    branchSensitive = false,
+    continuation = false,
+  }) {
+    if (!this.config.resumeEnabled) return null
+    const record = this.resumeStore.get(key)
+    if (!record) return null
+    const discard = () => {
+      this.resumeStore.delete(key)
+      return null
+    }
+    if (!validConversationId(record.conversationId)) return discard()
+    if (record.model !== model || (record.effort ?? null) !== (effort ?? null)) return discard()
+    if (tenant && record.tenant && record.tenant !== tenant) return discard()
+    // A parked MCP tool call belongs to the dead process; a new process cannot
+    // answer it, so only a fresh top-level turn may resume the conversation.
+    if (continuation) return null
+    if (!userTurns) return null
+    if (
+      !chainContinues({
+        previousCount: record.userTurnCount,
+        previousHash: record.userTurnHash,
+        count: userTurns.count,
+        states: userTurns.states,
+      })
+    ) {
+      return discard()
+    }
+    if (branchSensitive) {
+      const clientAssistant = userTurns.assistantStates?.[record.userTurnCount - 1] || ''
+      if (record.userTurnCount > 0 && clientAssistant !== (record.lastAssistantHash || '')) return discard()
+    }
+    if (!conversationDbExists(this.config.home, record.conversationId)) return discard()
+    return record
+  }
+
+  remember(session) {
+    if (!session || !this.config.resumeEnabled) return
+    if (!validConversationId(session.conversationId)) return
+    if (!(session.turnCount > 0 && session.userTurnCount > 0)) return
+    this.resumeStore.set(session.key, {
+      conversationId: session.conversationId,
+      model: session.model,
+      effort: session.effort ?? null,
+      tenant: session.tenant || '',
+      turnCount: session.turnCount,
+      userTurnCount: session.userTurnCount,
+      userTurnHash: session.userTurnHash || '',
+      lastAssistantHash: session.lastAssistantHash || '',
+      toolGuideSignature: session.toolGuideSignature || '',
+    })
   }
 
   countSessions(tenant) {
@@ -1039,6 +1142,7 @@ export class SessionPool {
   dropAll() {
     const run = this.dropBarrier.then(async () => {
       this.epoch += 1
+      this.resumeStore.clear()
       await Promise.allSettled([...this.creating.values()])
       const sessions = [...this.sessions.values()]
       this.sessions.clear()

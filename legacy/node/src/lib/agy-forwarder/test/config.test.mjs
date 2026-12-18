@@ -182,6 +182,29 @@ test('official agy arguments stay on streaming stdin and never include a prompt'
     '--model',
     'gemini-test',
   ])
+  assert.deepEqual(
+    chatArgs(config, 'gemini-test', null, { conversationId: '11111111-1111-4111-8111-111111111111' }).slice(-2),
+    ['--conversation', '11111111-1111-4111-8111-111111111111'],
+  )
   assert.throws(() => chatArgs(config, '../bad'), /valid slug/)
   assert.throws(() => chatArgs(config, 'GEMINI-UPPER'), /valid slug/)
+})
+
+test('resume config defaults and replay byte limit are validated', () => {
+  const defaults = loadConfig(baseEnv({ AGY_HOME: '/tmp/agy-config-home' }))
+  assert.equal(defaults.resumeEnabled, true)
+  assert.equal(defaults.resumeStateFile, '/tmp/agy-config-home/.vm2api/agy-resume.json')
+  assert.equal(defaults.maxReplayBytes, 190_000)
+  const configured = loadConfig(
+    baseEnv({
+      AGY_HOME: '/tmp/agy-config-home',
+      AGY_RESUME_STATE_FILE: '/tmp/custom-resume.json',
+      AGY_MAX_REPLAY_BYTES: '4096',
+      AGY_RESUME_ENABLED: '0',
+    }),
+  )
+  assert.equal(configured.resumeEnabled, false)
+  assert.equal(configured.resumeStateFile, '/tmp/custom-resume.json')
+  assert.equal(configured.maxReplayBytes, 4096)
+  assert.throws(() => loadConfig(baseEnv({ AGY_MAX_REPLAY_BYTES: '100' })), /AGY_MAX_REPLAY_BYTES/)
 })

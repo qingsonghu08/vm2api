@@ -541,6 +541,7 @@ export class AgyInstallManager {
     manifestUrl = AGY_MANIFEST_URL,
     allowInsecureTestUrls = false,
     proxyUrl = null,
+    getProxyUrl = null,
     logger = () => {},
     onInstalled = null,
   } = {}) {
@@ -550,6 +551,7 @@ export class AgyInstallManager {
     this.allowInsecureTestUrls = allowInsecureTestUrls
     this.proxyUrl =
       proxyUrl ?? env.AGY_INSTALL_PROXY ?? env.HTTPS_PROXY ?? env.https_proxy ?? env.ALL_PROXY ?? env.all_proxy ?? ''
+    this.getProxyUrl = typeof getProxyUrl === 'function' ? getProxyUrl : null
     this.logger = logger
     this.onInstalled = onInstalled
     this.root = managedAgyRoot(env)
@@ -659,7 +661,8 @@ export class AgyInstallManager {
     await fsp.mkdir(this.root, { recursive: true, mode: 0o700 })
     const lock = await this.acquireLock()
     try {
-      const fetchImpl = await fetchImplFor({ fetchImpl: this.fetchImpl, proxyUrl: this.proxyUrl, env: this.env })
+      const proxyUrl = this.getProxyUrl?.() || this.proxyUrl
+      const fetchImpl = await fetchImplFor({ fetchImpl: this.fetchImpl, proxyUrl, env: this.env })
       const manifest = await resolveManifest({
         fetchImpl,
         url: this.manifestUrl,

@@ -9,10 +9,12 @@ function emit(value) {
 
 function parseArgs(argv) {
   let model = null
+  let conversation = null
   for (let index = 0; index < argv.length; index += 1) {
     if (argv[index] === '--model') model = argv[index + 1] || null
+    if (argv[index] === '--conversation') conversation = argv[index + 1] || null
   }
-  return { model }
+  return { model, conversation }
 }
 
 if (process.argv.slice(2)[0] === 'models') {
@@ -20,9 +22,17 @@ if (process.argv.slice(2)[0] === 'models') {
   process.exit(0)
 }
 
-const { model } = parseArgs(process.argv.slice(2))
+const { model, conversation } = parseArgs(process.argv.slice(2))
 let bridge = null
-const conversationId = process.env.FAKE_AGY_CONVERSATION_ID || '11111111-1111-4111-8111-111111111111'
+const conversationId = conversation || process.env.FAKE_AGY_CONVERSATION_ID || '11111111-1111-4111-8111-111111111111'
+if (process.env.FAKE_AGY_ARGS_FILE) {
+  try {
+    fs.appendFileSync(
+      process.env.FAKE_AGY_ARGS_FILE,
+      `${JSON.stringify({ args: process.argv.slice(2), conversationId })}\n`,
+    )
+  } catch {}
+}
 const preTurnInit = process.env.FAKE_AGY_PRETURN_INIT === '1'
 const skipInit = process.env.FAKE_AGY_SKIP_INIT === '1'
 

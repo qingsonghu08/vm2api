@@ -3181,6 +3181,18 @@ export function createPanelHandler(ctx) {
                 },
               })
             }
+            if (settings.proxy_id) {
+              const proxy = proxyPool?.getProxyByIdWithAuth?.(settings.proxy_id)
+              if (!proxy?.url || proxy.kind === 'local' || proxy.scheme === 'local') {
+                return json(res, 400, {
+                  ok: false,
+                  error: {
+                    code: 'invalid_agy_proxy',
+                    message: '所选代理不存在，或该代理不支持 AGY 使用',
+                  },
+                })
+              }
+            }
             const next = await ctx.applyAgyRuntimeSettings(settings)
             return json(res, 200, panel.ok({ effective: effectiveAgyRuntime(next) }))
           }

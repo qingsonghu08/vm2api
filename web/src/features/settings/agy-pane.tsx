@@ -30,6 +30,8 @@ import {
 } from '@/features/agy/queries'
 import type { AgyLoginState } from '@/features/agy/types'
 import { AgyUsageReadout } from '@/features/agy/usage-readout'
+import { proxiesQueryOptions } from '@/features/proxies/queries'
+import { proxyIsLocal, proxyLabel, proxyStatusLabel } from '@/features/proxies/proxy-sort'
 
 type AgyRuntimeSettings = {
   process_mode: 'one-shot' | 'resident'
@@ -37,6 +39,7 @@ type AgyRuntimeSettings = {
   session_ttl_seconds: number
   max_sessions: number
   max_sessions_per_key: number
+  proxy_id: string
 }
 
 type AgyRuntime = {
@@ -59,6 +62,7 @@ function RuntimeCard() {
     queryKey: agyQueryKeys.runtime,
     queryFn: readRuntime,
   })
+  const proxies = useQuery(proxiesQueryOptions())
   const [processMode, setProcessMode] =
     useState<AgyRuntimeSettings['process_mode']>('resident')
   const [historyMode, setHistoryMode] =
@@ -66,6 +70,7 @@ function RuntimeCard() {
   const [ttlMinutes, setTtlMinutes] = useState('60')
   const [maxSessions, setMaxSessions] = useState('8')
   const [maxSessionsPerKey, setMaxSessionsPerKey] = useState('8')
+  const [proxyId, setProxyId] = useState('')
 
   useEffect(() => {
     const effective = runtime.data?.effective
@@ -75,6 +80,7 @@ function RuntimeCard() {
     setTtlMinutes(String(Math.round(effective.session_ttl_seconds / 60)))
     setMaxSessions(String(effective.max_sessions))
     setMaxSessionsPerKey(String(effective.max_sessions_per_key))
+    setProxyId(effective.proxy_id || '')
   }, [runtime.data])
 
   const save = useMutation({
@@ -87,6 +93,7 @@ function RuntimeCard() {
           session_ttl_seconds: Math.round(Number(ttlMinutes) * 60),
           max_sessions: Number(maxSessions),
           max_sessions_per_key: Number(maxSessionsPerKey),
+          proxy_id: proxyId || '',
         }),
       }),
     onSuccess: async () => {
@@ -101,6 +108,9 @@ function RuntimeCard() {
       Number(maxSessions || 0)) /
     1024
   const resident = processMode === 'resident'
+  const proxyList = (proxies.data?.proxies ?? []).filter(
+    (proxy) => proxy.id && !proxyIsLocal(proxy)
+  )
 
   return (
     <section className='space-y-3 rounded-lg border p-4'>
@@ -175,6 +185,35 @@ function RuntimeCard() {
             value={maxSessionsPerKey}
             onChange={(event) => setMaxSessionsPerKey(event.target.value)}
           />
+        </label>
+        <label className='space-y-1 text-xs text-muted-foreground sm:col-span-2'>
+          <span>AGY 出口代理</span>
+          <Select
+            value={proxyId || '__default__'}
+            onValueChange={(value) =>
+              setProxyId(value === '__default__' ? '' : value)
+            }
+          >
+            <SelectTrigger className='w-full'>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value='__default__'>跟随容器环境（默认）</SelectItem>
+              {proxyList.map((proxy) => (
+                <SelectItem key={proxy.id} value={proxy.id!}>
+                  {proxyLabel(proxy)} · {proxyStatusLabel(proxy)}
+                </SelectItem>
+              ))}
+              {proxyId && !proxyList.some((proxy) => proxy.id === proxyId) ? (
+                <SelectItem value={proxyId}>
+                  {proxyId}（当前配置，代理不可用）
+                </SelectItem>
+              ) : null}
+            </SelectContent>
+          </Select>
+          <p className='text-xs text-muted-foreground'>
+            AGY 推理、登录、用量和模型查询会使用所选代理；切换后现有会话会重建。本地代理不适用于 AGY。
+          </p>
         </label>
       </div>
       <div className='flex flex-wrap items-center justify-between gap-2'>

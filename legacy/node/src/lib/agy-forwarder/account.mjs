@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 
-import { childEnvironment } from './agy.mjs'
+import { agyChildEnvironment } from './agy.mjs'
 import { MODEL_RE } from './config.mjs'
 import { fail, redactSecrets } from './util.mjs'
 
@@ -53,7 +53,7 @@ function runCapture(config, args, { timeoutMs, allowExitCodes = [0] } = {}) {
     const child = spawn(config.agyBin, args, {
       cwd: config.workdir,
       env: {
-        ...childEnvironment(process.env),
+        ...agyChildEnvironment(config, process.env),
         HOME: config.home,
         AGY_CLI_DISABLE_AUTO_UPDATE: process.env.AGY_CLI_DISABLE_AUTO_UPDATE || '1',
       },
@@ -151,7 +151,11 @@ export class AgyAccountManager {
     if (!config || config === this.config) return
     const previous = this.config
     this.config = config
-    if (previous?.agyBin !== config.agyBin || previous?.home !== config.home) {
+    if (
+      previous?.agyBin !== config.agyBin ||
+      previous?.home !== config.home ||
+      previous?.proxyId !== config.proxyId
+    ) {
       this.cancelLogin()
       this.statusCache = null
       this.modelCache = null
@@ -251,7 +255,7 @@ export class AgyAccountManager {
     const child = spawn(this.config.agyBin, ['login', '--no-browser'], {
       cwd: this.config.workdir,
       env: {
-        ...childEnvironment(process.env),
+        ...agyChildEnvironment(this.config, process.env),
         HOME: this.config.home,
         AGY_CLI_DISABLE_AUTO_UPDATE: process.env.AGY_CLI_DISABLE_AUTO_UPDATE || '1',
       },
