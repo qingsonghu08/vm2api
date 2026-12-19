@@ -16,8 +16,6 @@ import {
   cchEnabledFromCompat,
   countTokensEnabledFromCompat,
   countTokensModeFromCompat,
-  cragDropForeignThinkingFromCompat,
-  cragDropForeignThinkingToCompat,
   preservePrunedToolResultsFromCompat,
   sessionIdleTtlFromInference,
   thinkingDisplayFromCompat,
@@ -507,13 +505,6 @@ export function dirtySettingsTabLabels(
         delete dcRest[key]
         delete scRest[key]
       }
-      if (
-        !sameJson(dc.crag_drop_foreign_thinking, sc.crag_drop_foreign_thinking)
-      ) {
-        tabs.add('thinking-signatures')
-      }
-      delete dcRest.crag_drop_foreign_thinking
-      delete scRest.crag_drop_foreign_thinking
       if (!sameJson(dcRest, scRest)) tabs.add('protocol')
       continue
     }
@@ -568,23 +559,6 @@ export function buildRoutingSavePayload(
       delete other[key]
       delete otherPrevious[key]
     }
-    if (
-      Object.prototype.hasOwnProperty.call(
-        compat,
-        'crag_drop_foreign_thinking'
-      ) &&
-      !sameJson(
-        compat.crag_drop_foreign_thinking,
-        previous.crag_drop_foreign_thinking
-      )
-    ) {
-      signaturePatch.crag_drop_foreign_thinking =
-        cragDropForeignThinkingToCompat(
-          cragDropForeignThinkingFromCompat(compat)
-        )
-    }
-    delete other.crag_drop_foreign_thinking
-    delete otherPrevious.crag_drop_foreign_thinking
     body.compatibility = sameJson(other, otherPrevious)
       ? signaturePatch
       : {
@@ -598,9 +572,6 @@ export function buildRoutingSavePayload(
           official_cc_passthrough: compat.official_cc_passthrough === true,
           cch_enabled: cchEnabledFromCompat(compat),
           thinking_display: thinkingDisplayFromCompat(compat),
-          crag_drop_foreign_thinking: cragDropForeignThinkingToCompat(
-            cragDropForeignThinkingFromCompat(compat)
-          ),
           preserve_pruned_tool_results:
             preservePrunedToolResultsFromCompat(compat),
           tool_result_prune_cache_mib:
@@ -685,7 +656,7 @@ export function buildRoutingSavePayload(
         ...gemini,
         pool: {
           ...geminiPool,
-          strategy: normalizeMainPoolStrategy(geminiPool.strategy),
+          strategy: normalizeOptionalMainPoolStrategy(geminiPool.strategy),
         },
       }
     }
@@ -934,20 +905,25 @@ export type SettingsPendingCards = {
     rpm: boolean
     sessions: boolean
   }
+  gemini: {
+    strategy: boolean
+  }
 }
 
 export function normalizeMainPoolStrategy(
   raw: unknown
 ): 'balanced' | 'fill' | 'cache_first' {
-  if (raw === 'fill' || raw === 'cache_first') return raw
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (value === 'fill' || value === 'cache_first') return value
   return 'balanced'
 }
 
 export function normalizeOptionalMainPoolStrategy(
   raw: unknown
 ): 'balanced' | 'fill' | 'cache_first' | null {
-  if (raw == null || String(raw).trim() === '') return null
-  return normalizeMainPoolStrategy(raw)
+  const value = raw == null ? '' : String(raw).trim()
+  if (!value || value.toLowerCase() === 'inherit') return null
+  return normalizeMainPoolStrategy(value)
 }
 
 export const normalizePoolStrategy = normalizeMainPoolStrategy
@@ -974,6 +950,9 @@ export function computePendingCards(
         concurrency: false,
         rpm: false,
         sessions: false,
+      },
+      gemini: {
+        strategy: false,
       },
     }
   }
@@ -1104,6 +1083,15 @@ export function computePendingCards(
       concurrency: dqOpenai.max_concurrency !== sqOpenai.max_concurrency,
       rpm: dqOpenai.max_rpm !== sqOpenai.max_rpm,
       sessions: dqOpenai.max_sessions !== sqOpenai.max_sessions,
+    },
+    gemini: {
+      strategy:
+        normalizeOptionalMainPoolStrategy(
+          recordOf(objOf(draft, 'gemini').pool).strategy
+        ) !==
+        normalizeOptionalMainPoolStrategy(
+          recordOf(objOf(server, 'gemini').pool).strategy
+        ),
     },
   }
 }

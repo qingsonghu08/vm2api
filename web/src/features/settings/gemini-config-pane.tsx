@@ -26,9 +26,12 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
-import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
+import {
+  GEMINI_INVENTORY_KEY,
+  geminiInventoryOptions,
+} from '@/features/import/gemini-operations'
 import { GoogleAiPlanConfigSection } from './google-ai-plan-section'
+import { typingInt } from './int-input'
 import {
   GEMINI_CONFIG_KEY,
   geminiConfigQueryOptions,
@@ -37,16 +40,19 @@ import {
   type GeminiConfig,
   type GeminiDaemonStatus,
 } from './queries'
-import { normalizePoolStrategy } from './routing-draft'
+import { normalizeOptionalPoolStrategy } from './routing-draft'
 import {
+  COARSE_HIT_CLASS,
   ChipGroup,
   PaneSection,
   SliderSetting,
   StepperSetting,
+  handleRovingKeyDown,
 } from './scheduler-controls'
 
 type Block = Record<string, unknown>
 type Strategy = PoolStrategy
+type GeminiStrategyChoice = 'inherit' | Strategy
 type GeminiProtocolMode = 'native' | 'convert' | 'reject'
 export type GeminiPerformanceTier = 'low' | 'medium' | 'high'
 
@@ -150,7 +156,7 @@ export function toggleUsageProbeAccountId(
 export const GEMINI_DEFAULTS = {
   attach_native_side_requests: true,
   pool: {
-    strategy: 'balanced' as Strategy,
+    strategy: null as Strategy | null,
     accounts_per_daemon: 50,
     daemon_fault_isolation: true,
     max_concurrency_per_account: 10,
@@ -188,10 +194,15 @@ export const GEMINI_DEFAULTS = {
 }
 
 const STRATEGIES: {
-  id: Strategy
+  id: GeminiStrategyChoice
   title: string
   desc: string
 }[] = [
+  {
+    id: 'inherit',
+    title: '跟随全局',
+    desc: '未单独覆盖时沿用「账号池」配置的默认策略。',
+  },
   {
     id: 'balanced',
     title: '平衡',
@@ -308,7 +319,10 @@ function DaemonLivePanel({
             onClick={onRefresh}
             disabled={loading}
           >
-            <RefreshCw className={cn('size-3', loading && 'animate-spin')} />
+            <RefreshCw
+              className={cn('size-3', loading && 'motion-safe:animate-spin')}
+              aria-hidden='true'
+            />
             刷新
           </Button>
           <Button
@@ -438,8 +452,9 @@ function DaemonLivePanel({
                         })
                       }
                     >
-                      <RotateCcw className='size-3' />
+                      <RotateCcw className='size-3' aria-hidden='true' />
                       重启此分片
+                      <span className='sr-only'> {shard.shard_id}</span>
                     </Button>
                   ) : null}
                 </div>
@@ -470,10 +485,12 @@ export function GeminiConfigPane({
   value,
   onChange,
   saving = false,
+  pendingCards,
 }: {
   value: Block
   onChange: (next: Block) => void
   saving?: boolean
+  pendingCards?: Partial<Record<'strategy', boolean>>
 }) {
   const qc = useQueryClient()
   const daemonQuery = useQuery(geminiDaemonStatusQueryOptions())
@@ -539,7 +556,8 @@ export function GeminiConfigPane({
   const failover = asBlock(root.failover)
   const shm = asBlock(root.shm)
 
-  const strategy: Strategy = normalizePoolStrategy(pool.strategy)
+  const strategyChoice: GeminiStrategyChoice =
+    normalizeOptionalPoolStrategy(pool.strategy) ?? 'inherit'
   const accountsPerDaemon = numOf(
     pool,
     'accounts_per_daemon',
@@ -582,6 +600,9 @@ export function GeminiConfigPane({
   )
   const [usageIntervalDraft, setUsageIntervalDraft] = useState(() =>
     String(usageProbeInterval)
+  )
+  const [usageIntervalNotice, setUsageIntervalNotice] = useState<number | null>(
+    null
   )
   useEffect(() => {
     setUsageIntervalDraft(String(usageProbeInterval))
@@ -666,6 +687,9 @@ export function GeminiConfigPane({
       nextPool.min_warm_slots = nextPool.max_concurrency_per_account
     }
     update({ pool: nextPool })
+  }
+  const setGeminiStrategy = (next: GeminiStrategyChoice) => {
+    updatePool({ strategy: next === 'inherit' ? null : next })
   }
   const updateSticky = (patch: Block) =>
     update({ sticky: { ...sticky, ...patch } })
@@ -859,22 +883,33 @@ export function GeminiConfigPane({
         icon={Sparkles}
         title='调度策略与粘性会话'
         desc='控制 Google / Antigravity 账号池的选号策略、会话粘性绑定与限流后行为；保存后热更新至在线 CRAGGemini 分片与网关调度器。'
+        aside={
+          pendingCards?.strategy ? (
+            <Badge variant='secondary'>待保存</Badge>
+          ) : null
+        }
       >
         <div
           role='radiogroup'
           aria-label='Gemini 调度策略'
-          className='grid gap-3 sm:grid-cols-3'
+          className='grid gap-3 sm:grid-cols-2 xl:grid-cols-4'
         >
-          {STRATEGIES.map((item) => {
-            const selected = item.id === strategy
+          {STRATEGIES.map((item, index) => {
+            const selected = item.id === strategyChoice
             return (
               <button
                 key={item.id}
                 type='button'
                 role='radio'
                 aria-checked={selected}
+                tabIndex={saving ? undefined : selected ? 0 : -1}
                 disabled={saving}
-                onClick={() => updatePool({ strategy: item.id })}
+                onClick={() => setGeminiStrategy(item.id)}
+                onKeyDown={(event) =>
+                  handleRovingKeyDown(event, STRATEGIES, index, (next) =>
+                    setGeminiStrategy(next.id)
+                  )
+                }
                 className={cn(
                   'flex cursor-pointer flex-col gap-1.5 rounded-lg border p-3 text-left transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
                   selected
@@ -1136,18 +1171,30 @@ export function GeminiConfigPane({
           aria-label='CRAGGemini 性能配置'
           className='grid gap-3 sm:grid-cols-3'
         >
-          {GEMINI_PERFORMANCE_TIERS.map((tier) => {
+          {GEMINI_PERFORMANCE_TIERS.map((tier, index) => {
             const selected = tier.id === perfTier
+            const isTabbable = perfTier !== null ? selected : index === 0
             return (
               <button
                 key={tier.id}
                 type='button'
                 role='radio'
                 aria-checked={selected}
+                tabIndex={saving ? undefined : isTabbable ? 0 : -1}
                 disabled={saving}
                 onClick={() => {
                   if (!selected) updateShm({ ...tier.shm })
                 }}
+                onKeyDown={(event) =>
+                  handleRovingKeyDown(
+                    event,
+                    GEMINI_PERFORMANCE_TIERS,
+                    index,
+                    (next) => {
+                      if (next.id !== perfTier) updateShm({ ...next.shm })
+                    }
+                  )
+                }
                 className={cn(
                   'flex cursor-pointer flex-col gap-1.5 rounded-lg border p-3 text-left transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
                   selected
@@ -1322,9 +1369,9 @@ export function GeminiConfigPane({
             <div className='space-y-2.5'>
               <div className='flex flex-wrap items-start justify-between gap-3'>
                 <div className='min-w-0 space-y-0.5'>
-                  <Label htmlFor='gemini-usage-probe-interval'>
+                  <p className='text-sm leading-none font-medium'>
                     agy /usage 额度探测间隔
-                  </Label>
+                  </p>
                   <p className='text-xs leading-5 text-muted-foreground'>
                     通过隔离探测（<code>agy -p /usage</code>
                     ）实时获取 Google 账号官方剩余配额（5 小时 / 7
@@ -1382,21 +1429,26 @@ export function GeminiConfigPane({
                     htmlFor='gemini-usage-probe-interval'
                     className='text-xs text-muted-foreground'
                   >
-                    自定义秒数
+                    <span className='sr-only'>agy /usage </span>自定义秒数
                   </Label>
                   <Input
                     id='gemini-usage-probe-interval'
-                    aria-label='agy /usage 自定义探测间隔（秒）'
                     type='number'
                     min={0}
                     max={3600}
                     step={1}
                     disabled={saving}
                     value={usageIntervalDraft}
+                    aria-describedby={
+                      usageIntervalNotice !== null
+                        ? 'gemini-usage-probe-interval-notice'
+                        : undefined
+                    }
                     className='h-7 w-24 text-xs tabular-nums'
                     onChange={(event) => {
                       const raw = event.target.value
                       setUsageIntervalDraft(raw)
+                      setUsageIntervalNotice(null)
                       if (raw.trim() === '') return
                       const parsed = Number(raw)
                       if (
@@ -1409,10 +1461,15 @@ export function GeminiConfigPane({
                       }
                     }}
                     onBlur={() => {
+                      const trimmed = usageIntervalDraft.trim()
                       const next =
-                        usageIntervalDraft.trim() === ''
+                        trimmed === ''
                           ? GEMINI_DEFAULTS.pool.usage_probe_interval_secs
                           : normalizeUsageProbeIntervalSecs(usageIntervalDraft)
+                      const n = typingInt(trimmed)
+                      setUsageIntervalNotice(
+                        n !== null && n !== next ? next : null
+                      )
                       setUsageIntervalDraft(String(next))
                       if (next !== usageProbeInterval) {
                         updatePool({ usage_probe_interval_secs: next })
@@ -1422,6 +1479,15 @@ export function GeminiConfigPane({
                   <span className='text-xs text-muted-foreground'>秒</span>
                 </div>
               </div>
+              {usageIntervalNotice !== null ? (
+                <p
+                  id='gemini-usage-probe-interval-notice'
+                  aria-live='polite'
+                  className='text-xs text-muted-foreground'
+                >
+                  已调整为 {usageIntervalNotice} 秒（0 或 15–3600）
+                </p>
+              ) : null}
             </div>
 
             <div className='space-y-2 border-t pt-3'>
@@ -1477,6 +1543,7 @@ export function GeminiConfigPane({
                           })
                         }
                         className={cn(
+                          COARSE_HIT_CLASS,
                           'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-md border px-2.5 text-xs transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50',
                           selected
                             ? 'border-primary bg-primary text-primary-foreground'
@@ -1515,7 +1582,10 @@ export function GeminiConfigPane({
                           ),
                         })
                       }
-                      className='inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-primary bg-primary px-2.5 text-xs text-primary-foreground transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50'
+                      className={cn(
+                        COARSE_HIT_CLASS,
+                        'inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-primary bg-primary px-2.5 text-xs text-primary-foreground transition-colors duration-150 outline-none focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50'
+                      )}
                     >
                       <span className='font-mono'>{id}</span>
                     </button>

@@ -1,16 +1,19 @@
 //! Upstream raw/SSE stream decoding, stream masking, event encoding, tail flushing, pre-commit holding, and non-streaming aggregation.
 
 use super::{
-    AnyUpstreamDecoder, AttemptDiagnostics, AttemptIdMap, BTreeMap, Bytes, BytesMut,
-    CanonicalStreamError, ClientCancelDropState, ClientOutputLimiter, ClientStreamEncoder,
-    CodexBodyStream, CollectedFlatResponse, CompactString, DebugResponseCapture, DecodeError,
-    ExtraBillingUsage, FlatResultCollector, FlatStopReason, FlatStreamEvent, FlatUsage, Instant,
-    PersonaHideConfig, PersonaResponseMaskConfig, PersonaTextStreamMasker, SseCollectionDeadline,
-    SseRedactionRestorer, UpstreamStreamError, Utf8SseFrameDecoder, Value,
-    apply_persona_hide_to_flat_usage, flat_stop_reason_to_log, is_context_length_exceeded_message,
-    mpsc,
+    AnyUpstreamDecoder, Arc, AttemptDiagnostics, AttemptDraft, AttemptIdMap, BTreeMap, BTreeSet,
+    Bytes, BytesMut, CanonicalStreamError, CcIdentity, ClientCancelDropState, ClientOutputLimiter,
+    ClientStreamEncoder, CodexBodyStream, CollectedFlatResponse, CompactString,
+    DebugResponseCapture, DecodeError, ExtraBillingUsage, FlatResultCollector, FlatStopReason,
+    FlatStreamEvent, FlatUsage, Instant, PersonaHideConfig, PersonaResponseMaskConfig,
+    PersonaTextStreamMasker, RawSseGateInput, ResolvedRequestLog, SlotContext,
+    SseCollectionDeadline, SseMode, SseProcessorConfig, SseRedactionRestorer, SseStreamProcessor,
+    SseTransformOptions, SseTransformPlan, TargetChannel, UpstreamStreamError, Utf8SseFrameDecoder,
+    Value, WireProtocol, apply_persona_hide_to_flat_usage, evaluate_raw_sse_fast_path_parity,
+    flat_stop_reason_to_log, is_context_length_exceeded_message, mpsc,
 };
 
+use crate::anthropic_rate_limits::AnthropicResponseHeadersTap;
 use crate::codex_rate_limits::CodexRateLimitTap;
 
 pub(super) const MAX_UPSTREAM_JSON_BYTES: usize = 32 * 1024 * 1024;
@@ -20,6 +23,11 @@ pub(super) enum UnifiedRawStream {
     CodexOrGemini(CodexBodyStream),
     /// Codex body observed by a passive [`CodexRateLimitTap`] (#4496).
     CodexTapped(CodexBodyStream, Box<CodexRateLimitTap>),
+    /// Claude dataplane body observed by a passive [`AnthropicResponseHeadersTap`] (#4590).
+    CragTapped(
+        crate::crag_uds::CragBodyStream,
+        Box<AnthropicResponseHeadersTap>,
+    ),
     Gemini(crate::gemini_turn::GeminiBody),
     ApiDirect(crate::api_direct::ApiDirectBodyStream),
 }
@@ -30,6 +38,15 @@ impl UnifiedRawStream {
             Self::Crag(s) => s.next_chunk().await,
             Self::CodexOrGemini(s) => s.next_chunk().await,
             Self::CodexTapped(s, tap) => {
+                let next = s.next_chunk().await;
+                match &next {
+                    Some(Ok(bytes)) => tap.observe(bytes),
+                    None => tap.finish(),
+                    Some(Err(_)) => {}
+                }
+                next
+            }
+            Self::CragTapped(s, tap) => {
                 let next = s.next_chunk().await;
                 match &next {
                     Some(Ok(bytes)) => tap.observe(bytes),
@@ -50,8 +67,8 @@ impl UnifiedRawStream {
         match self {
             Self::Crag(s) => s.collect_bounded(max_bytes).await,
             Self::CodexOrGemini(s) => s.collect_bounded(max_bytes).await,
-            Self::CodexTapped(..) => {
-                // Same contract as `CodexBodyStream::collect_bounded`, routed through the tap.
+            Self::CodexTapped(..) | Self::CragTapped(..) => {
+                // Same contract as the untapped `collect_bounded`, routed through the tap.
                 let mut out = Vec::new();
                 while let Some(chunk) = self.next_chunk().await {
                     let bytes = chunk?;
@@ -72,6 +89,17 @@ impl UnifiedRawStream {
     pub(super) fn with_codex_rate_limit_tap(self, tap: CodexRateLimitTap) -> Self {
         match self {
             Self::CodexOrGemini(s) => Self::CodexTapped(s, Box::new(tap)),
+            other => other,
+        }
+    }
+
+    /// Route a Claude dataplane body through `tap`; other upstream kinds are returned unchanged.
+    pub(super) fn with_anthropic_response_headers_tap(
+        self,
+        tap: AnthropicResponseHeadersTap,
+    ) -> Self {
+        match self {
+            Self::Crag(s) => Self::CragTapped(s, Box::new(tap)),
             other => other,
         }
     }
@@ -119,13 +147,82 @@ pub(super) fn decode_upstream_json_events(
 // Model Routing, Token Estimation & Redactor Config Helpers
 // ============================================================================
 
+const MAX_PENDING_SIGNATURES: usize = 64;
+
+/// A Gemini part signature may occur inside a still-open text or thinking block.
+struct SignedBlockMasker {
+    text: PersonaTextStreamMasker,
+    markers: Vec<(usize, FlatStreamEvent)>,
+    overflowed_prefix: bool,
+}
+
+impl SignedBlockMasker {
+    fn new(cfg: &PersonaResponseMaskConfig) -> Self {
+        Self {
+            text: PersonaTextStreamMasker::new(cfg.clone()),
+            markers: Vec::new(),
+            overflowed_prefix: false,
+        }
+    }
+
+    fn marker(&mut self, event: FlatStreamEvent, out: &mut Vec<FlatStreamEvent>) {
+        let pending = self.text.pending_bytes();
+        if pending == 0 {
+            out.push(event);
+            return;
+        }
+        // A signature cannot resolve a partial match. Drop excess metadata and keep
+        // matching so ordinary text can still precede its queued signatures on mismatch.
+        if self.markers.len() == MAX_PENDING_SIGNATURES {
+            self.overflowed_prefix = true;
+            return;
+        }
+        self.markers.push((pending, event));
+    }
+
+    fn emit(
+        &mut self,
+        chunk: &str,
+        finish: bool,
+        delta: impl Fn(String) -> FlatStreamEvent,
+        out: &mut Vec<FlatStreamEvent>,
+    ) {
+        // A block ending during a flood must not expose the unresolved candidate.
+        if finish && self.overflowed_prefix {
+            out.extend(self.markers.drain(..).map(|(_, marker)| marker));
+            return;
+        }
+        let (text, ready) = self.text.process_marked(chunk, finish, &mut self.markers);
+        // The pending suffix no longer contains any bytes from before this chunk.
+        if self.text.pending_bytes() <= chunk.len() {
+            self.overflowed_prefix = false;
+        }
+        let mut start = 0;
+        for (end, marker) in self.markers.drain(..ready) {
+            if start < end {
+                out.push(delta(text[start..end].to_owned()));
+            }
+            out.push(marker);
+            start = end;
+        }
+        if start < text.len() {
+            out.push(delta(if start == 0 {
+                text
+            } else {
+                text[start..].to_owned()
+            }));
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct GenericStreamMaskState {
     pub(super) mask_cfg: Option<PersonaResponseMaskConfig>,
     pub(super) hide_cfg: Option<PersonaHideConfig>,
-    pub(super) text_maskers: BTreeMap<u32, PersonaTextStreamMasker>,
+    text_maskers: BTreeMap<u32, SignedBlockMasker>,
     pub(super) text_phases: BTreeMap<u32, CompactString>,
-    pub(super) thinking_maskers: BTreeMap<u32, PersonaTextStreamMasker>,
+    thinking_maskers: BTreeMap<u32, SignedBlockMasker>,
+    signed_index: Option<u32>,
     pub(super) raw_usage: FlatUsage,
     pub(super) client_usage_hide_applied: bool,
 }
@@ -144,31 +241,33 @@ impl GenericStreamMaskState {
 
     pub(super) fn flush_thinking_index(&mut self, idx: u32, out: &mut Vec<FlatStreamEvent>) {
         if let Some(mut m) = self.thinking_maskers.remove(&idx) {
-            let tail = m.flush();
-            if !tail.is_empty() {
-                out.push(FlatStreamEvent::ThinkingDelta {
-                    index: idx,
-                    text: tail,
-                });
-            }
+            m.emit(
+                "",
+                true,
+                |text| FlatStreamEvent::ThinkingDelta { index: idx, text },
+                out,
+            );
         }
     }
 
     pub(super) fn flush_text_index(&mut self, idx: u32, out: &mut Vec<FlatStreamEvent>) {
         if let Some(mut m) = self.text_maskers.remove(&idx) {
-            let tail = m.flush();
             let phase = self.text_phases.remove(&idx);
-            if !tail.is_empty() {
-                out.push(FlatStreamEvent::TextDelta {
+            m.emit(
+                "",
+                true,
+                |text| FlatStreamEvent::TextDelta {
                     index: idx,
-                    text: tail,
-                    phase,
-                });
-            }
+                    text,
+                    phase: phase.clone(),
+                },
+                out,
+            );
         }
     }
 
     pub(super) fn flush_open_maskers(&mut self, out: &mut Vec<FlatStreamEvent>) {
+        self.signed_index = None;
         let thinking_indices: Vec<u32> = self.thinking_maskers.keys().copied().collect();
         for idx in thinking_indices {
             self.flush_thinking_index(idx, out);
@@ -180,6 +279,19 @@ impl GenericStreamMaskState {
     }
 
     pub(super) fn process_event(&mut self, event: FlatStreamEvent, out: &mut Vec<FlatStreamEvent>) {
+        // A new content block must not overtake the preceding block's pending signature.
+        if let Some(previous) = self.signed_index
+            && matches!(&event, FlatStreamEvent::ThinkingStart { index, .. }
+                | FlatStreamEvent::ThinkingDelta { index, .. }
+                | FlatStreamEvent::TextDelta { index, .. }
+                | FlatStreamEvent::ThinkingSignature { index, .. }
+                | FlatStreamEvent::SealedThinking { index, .. }
+                | FlatStreamEvent::TextSignature { index, .. } if *index != previous)
+        {
+            self.flush_thinking_index(previous, out);
+            self.flush_text_index(previous, out);
+            self.signed_index = None;
+        }
         match event {
             FlatStreamEvent::Usage(ev_u) => {
                 self.raw_usage.merge_from(&ev_u);
@@ -240,15 +352,17 @@ impl GenericStreamMaskState {
                         let m = self
                             .text_maskers
                             .entry(index)
-                            .or_insert_with(|| PersonaTextStreamMasker::new(cfg.clone()));
-                        let next = m.push(&text);
-                        if !next.is_empty() {
-                            out.push(FlatStreamEvent::TextDelta {
+                            .or_insert_with(|| SignedBlockMasker::new(cfg));
+                        m.emit(
+                            &text,
+                            false,
+                            |text| FlatStreamEvent::TextDelta {
                                 index,
-                                text: next,
-                                phase: effective_phase,
-                            });
-                        }
+                                text,
+                                phase: effective_phase.clone(),
+                            },
+                            out,
+                        );
                     }
                 } else {
                     out.push(FlatStreamEvent::TextDelta {
@@ -263,26 +377,33 @@ impl GenericStreamMaskState {
                     let m = self
                         .thinking_maskers
                         .entry(index)
-                        .or_insert_with(|| PersonaTextStreamMasker::new(cfg.clone()));
-                    let next = m.push(&text);
-                    if !next.is_empty() {
-                        out.push(FlatStreamEvent::ThinkingDelta { index, text: next });
-                    }
+                        .or_insert_with(|| SignedBlockMasker::new(cfg));
+                    m.emit(
+                        &text,
+                        false,
+                        |text| FlatStreamEvent::ThinkingDelta { index, text },
+                        out,
+                    );
                 } else {
                     out.push(FlatStreamEvent::ThinkingDelta { index, text });
                 }
             }
-            FlatStreamEvent::ThinkingSignature { index, signature } => {
-                self.flush_thinking_index(index, out);
-                out.push(FlatStreamEvent::ThinkingSignature { index, signature });
+            FlatStreamEvent::ThinkingSignature { index, .. }
+            | FlatStreamEvent::SealedThinking { index, .. } => {
+                if let Some(block) = self.thinking_maskers.get_mut(&index) {
+                    self.signed_index = Some(index);
+                    block.marker(event, out);
+                } else {
+                    out.push(event);
+                }
             }
-            FlatStreamEvent::SealedThinking { index, sealed } => {
-                self.flush_thinking_index(index, out);
-                out.push(FlatStreamEvent::SealedThinking { index, sealed });
-            }
-            FlatStreamEvent::TextSignature { index, signature } => {
-                self.flush_text_index(index, out);
-                out.push(FlatStreamEvent::TextSignature { index, signature });
+            FlatStreamEvent::TextSignature { index, .. } => {
+                if let Some(block) = self.text_maskers.get_mut(&index) {
+                    self.signed_index = Some(index);
+                    block.marker(event, out);
+                } else {
+                    out.push(event);
+                }
             }
             other @ (FlatStreamEvent::ToolCallStart { .. }
             | FlatStreamEvent::SearchResult { .. }
@@ -1163,4 +1284,139 @@ pub(super) fn valid_utf8_prefix_len(buf: &[u8]) -> usize {
         Ok(_) => buf.len(),
         Err(e) => e.valid_up_to(),
     }
+}
+
+pub(super) struct RawSseFastPathInput<'a> {
+    pub(super) inbound_proto: WireProtocol,
+    pub(super) upstream_is_sse: bool,
+    pub(super) target_channel: TargetChannel,
+    pub(super) stream: bool,
+    pub(super) has_client_output_limiter: bool,
+    pub(super) slot_ctx: &'a SlotContext,
+    pub(super) draft: &'a AttemptDraft,
+    pub(super) attempt_persona_mask: Option<&'a PersonaResponseMaskConfig>,
+    pub(super) attempt_persona_hide: Option<&'a PersonaHideConfig>,
+    pub(super) panel_diagnostics: bool,
+    pub(super) delivery_mode: SseMode,
+    pub(super) stream_channel_capacity: usize,
+    pub(super) native_handoff_v1: bool,
+    pub(super) log_cfg: ResolvedRequestLog,
+    pub(super) cc_identity: Option<&'a Arc<CcIdentity>>,
+}
+
+pub(super) struct BuiltRawSseProcessor {
+    pub(super) delivery_mode: SseMode,
+    pub(super) channel_cap: usize,
+    pub(super) body_rx: mpsc::Receiver<Bytes>,
+    pub(super) tx_watch: mpsc::Sender<Bytes>,
+    pub(super) processor: SseStreamProcessor,
+}
+
+pub(super) fn try_build_raw_sse_processor(
+    input: RawSseFastPathInput<'_>,
+) -> Option<BuiltRawSseProcessor> {
+    let effective_strict_passthrough =
+        input.slot_ctx.official_passthrough && !input.slot_ctx.fixed_official;
+    let mut rust_sse_caps = BTreeSet::new();
+    rust_sse_caps.insert(CompactString::const_new("error_remapper"));
+    rust_sse_caps.insert(CompactString::const_new("tool_id_restore"));
+    rust_sse_caps.insert(CompactString::const_new("tool_name_restore"));
+    rust_sse_caps.insert(CompactString::const_new("slot_rewrite"));
+    rust_sse_caps.insert(CompactString::const_new("persona_mask"));
+    rust_sse_caps.insert(CompactString::const_new("persona_token_hide"));
+    let persona_mask_active = input.attempt_persona_mask.is_some();
+    let persona_hide_tokens = input
+        .attempt_persona_hide
+        .filter(|h| h.is_active())
+        .map(|h| h.input_hide.saturating_add(h.cache_hide).max(1))
+        .unwrap_or(0);
+    let raw_sse_eligible = input.inbound_proto == WireProtocol::Anthropic
+        && input.upstream_is_sse
+        && matches!(
+            input.target_channel,
+            TargetChannel::CcNativeCrag
+                | TargetChannel::CcNativeShm
+                | TargetChannel::ApiDirect(WireProtocol::Anthropic)
+        )
+        && !input.has_client_output_limiter
+        && !input.draft.id_map.has_tool_param_rewrites()
+        && evaluate_raw_sse_fast_path_parity(&RawSseGateInput {
+            stream: input.stream,
+            protocol: CompactString::const_new("anthropic.messages"),
+            api_non_anthropic: false,
+            replay_tracking_active: false,
+            slot_rewrite_active: input.slot_ctx.slot_rewrite_required
+                || !input.draft.id_map.is_empty(),
+            tool_id_restore_active: input.slot_ctx.tool_id_seed.is_some()
+                || !input.draft.id_map.is_empty(),
+            tool_name_restore_active: !input.draft.id_map.is_empty(),
+            persona_mask_active,
+            persona_hide_tokens,
+            error_remapper_active: !effective_strict_passthrough,
+            strict_passthrough: effective_strict_passthrough,
+            panel_diagnostics: input.panel_diagnostics,
+            redaction_enabled: input.draft.id_map.has_redactions(),
+            rust_capabilities: rust_sse_caps,
+        })
+        .eligible;
+    if !raw_sse_eligible {
+        return None;
+    }
+
+    let channel_cap = input.stream_channel_capacity.max(8);
+    let (body_tx, body_rx) = mpsc::channel::<Bytes>(channel_cap);
+    let tx_watch = body_tx.clone();
+    let tool_name_restore = input.draft.id_map.tool_name_restore_map();
+    let tool_id_restore = input.draft.id_map.tool_id_restore_map();
+    let effective_tool_id_seed = input
+        .draft
+        .id_map
+        .tool_id_seed()
+        .map(str::to_owned)
+        .or_else(|| input.slot_ctx.tool_id_seed.as_deref().map(str::to_owned));
+    let remap_errors = !effective_strict_passthrough;
+    let transform_plan =
+        if tool_name_restore.is_empty() && tool_id_restore.is_empty() && !remap_errors {
+            SseTransformPlan::RawFastPath
+        } else {
+            SseTransformPlan::StatefulTransform(SseTransformOptions {
+                tool_name_restore,
+                tool_id_restore,
+                strip_slot_markers: false,
+                remap_errors,
+            })
+        };
+    let sse_cfg = SseProcessorConfig {
+        native_handoff: input.native_handoff_v1,
+        strict_passthrough: effective_strict_passthrough,
+        panel_diagnostics: input.panel_diagnostics,
+        tool_id_seed: effective_tool_id_seed,
+        origin_account_id: Some(input.slot_ctx.account_id.clone()),
+        persona_hide: input.attempt_persona_hide.cloned(),
+        persona_mask: input.attempt_persona_mask.cloned(),
+        max_response_capture_bytes: if input.log_cfg.is_debug() {
+            input.log_cfg.max_debug_body_chars
+        } else {
+            0
+        },
+        defer_pre_commit_frames: true,
+        ..Default::default()
+    };
+    let text_path_id_map = input
+        .draft
+        .id_map
+        .has_text_path_rewrites()
+        .then(|| Arc::new(input.draft.id_map.clone()));
+    let processor =
+        SseStreamProcessor::with_config(input.delivery_mode, transform_plan, sse_cfg, body_tx)
+            .with_cc_identity(input.cc_identity.cloned())
+            .with_text_path_id_map(text_path_id_map);
+
+    Some(BuiltRawSseProcessor {
+        delivery_mode: input.delivery_mode,
+        channel_cap,
+        body_rx,
+        tx_watch,
+        processor,
+    })
 }

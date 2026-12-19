@@ -23,6 +23,7 @@
 pub mod api;
 pub mod claude;
 pub mod codex;
+pub mod codex_quota_record;
 pub mod credential_weight;
 pub mod drift;
 pub mod gate;
@@ -123,9 +124,8 @@ fn openai_own(vm: &Value, raw_keys: [&[&str]; 2], own_keys: &[&[&str]], global: 
 /// `buildConfigSnapshot` / `buildTelemetryBatch` read off a Codex summary: identity
 /// (`codex_kernel`, `email`, `account_uuid`, `org_uuid`, `account_tier`), the effective OpenAI
 /// policy (`effectiveOpenAIPolicy(vm, normalizeOpenAIQuotaPolicy(routing.codex.quota))`) and the
-/// Claude-only fields Codex nulls out. `codex_usage` (`summarizeCodexSlot` reads the slot's
-/// credential files) is not produced: the builder takes Codex usage from the merged
-/// `codex_slot_runtime` row instead (`mergeCodexRuntimeIntoVm`).
+/// Claude-only fields Codex nulls out. Retain the disk reading so the builder can compare
+/// individual field times with the runtime row, including after a failed PG write.
 pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) {
     let Value::Object(m) = summary else {
         return;
@@ -195,6 +195,17 @@ pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) 
         .filter(|v| crate::js::truthy(Some(v)))
         .cloned()
         .unwrap_or(Value::Null);
+    if let Some(codex) = codex_obj {
+        let mut quota = serde_json::Map::new();
+        for key in ["chatgpt_account_id", "credits", "extra", "usage"] {
+            if let Some(value) = codex.get(key) {
+                quota.insert(key.into(), value.clone());
+            }
+        }
+        if !quota.is_empty() {
+            m.insert("codex".into(), Value::Object(quota));
+        }
+    }
     m.insert("codex_kernel".into(), Value::Bool(true));
     m.insert("email".into(), email);
     m.insert("account_uuid".into(), Value::Null);
@@ -364,15 +375,15 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
         }
     }
 
+    let vcfg = pools::VirtualCfg::from_routing(routing);
     let mut pools: Vec<Value> = input
         .db_pools
         .iter()
-        .map(|p| pools::map_db_pool(p, pool_routing))
+        .map(|p| pools::map_db_pool(p, pool_routing, &vcfg))
         .collect();
     let trusted = pools::trusted_downgrade_ids(&pools, routing, input.risk_audit_policy.as_ref());
     let has_claude_nodes = !claude_members.is_empty();
     let has_codex_nodes = !codex_members.is_empty();
-    let vcfg = pools::VirtualCfg::from_routing(routing);
     for vp in vcfg.virtual_pools(claude_members, codex_members, gemini_members, api_members) {
         let id = vp.get("id").cloned();
         if !pools.iter().any(|p| p.get("id") == id.as_ref()) {

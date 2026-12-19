@@ -358,6 +358,7 @@ impl RoutingRuntime {
         };
         let pre: Result<(), Bad> = (|| {
             validate::notify(&body)?;
+            validate::pool(&body)?;
             validate::websocket(&body)?;
             validate::gemini(&body)?;
             validate::anthropic(&body)?;
@@ -562,14 +563,12 @@ impl RoutingRuntime {
             prop(prop(c, "compatibility"), "persona_preset")
                 .or_else(|| prop(prop(c, "compatibility"), "crag_persona_preset")),
         )));
-        let prev_craggemini_preset = normalize_craggemini_persona_preset(prop(
-            prop(c, "compatibility"),
-            "craggemini_persona_preset",
-        ));
+        let prev_craggemini_preset = effective_craggemini_preset(prop(c, "compatibility"));
         let prev_craggemini_agent = normalize_craggemini_custom_agent_profile(prop(
             prop(c, "compatibility"),
             "craggemini_custom_agent_profile",
         ));
+        let prev_gemini_strategy = effective_gemini_strategy(&cur);
 
         if let Some(st) = prop(b, "sticky").filter(|v| truthy(Some(v))) {
             let patch = plain_object(Some(st)).cloned().unwrap_or_default();
@@ -642,14 +641,11 @@ impl RoutingRuntime {
                 .filter(|v| truthy(Some(v)))
                 .cloned();
             let mut nc = merge2(prev_c.as_ref(), Some(cp));
-            if let Some(pb) = plain_object(cpm.get("blocked_clients")) {
-                let base = prop(prev_c.as_ref(), "blocked_clients")
-                    .filter(|v| plain_object(Some(v)).is_some());
-                set(
-                    &mut nc,
-                    "blocked_clients",
-                    Value::Object(merge2(base, Some(&Value::Object(pb.clone())))),
-                );
+            for key in ["blocked_clients", "craggemini_usage_passthrough_presets"] {
+                if let Some(patch) = cpm.get(key).filter(|v| v.is_object()) {
+                    let base = prop(prev_c.as_ref(), key).filter(|v| v.is_object());
+                    set(&mut nc, key, Value::Object(merge2(base, Some(patch))));
+                }
             }
             nc.shift_remove("persona_rules");
             nc.shift_remove("persona_leak_append");
@@ -903,6 +899,7 @@ impl RoutingRuntime {
                 prev_disable_ne,
                 prev_craggemini_preset,
                 &prev_craggemini_agent,
+                prev_gemini_strategy,
                 next_session_slots,
             )
             .await)
@@ -921,6 +918,7 @@ impl RoutingRuntime {
         prev_disable_ne: bool,
         prev_craggemini_preset: &str,
         prev_craggemini_agent: &str,
+        prev_gemini_strategy: &str,
         next_session_slots: f64,
     ) -> Applied {
         let b = Some(body);
@@ -1064,30 +1062,20 @@ impl RoutingRuntime {
             self.record("kernel_reload", json!({ "idle_only": true }));
             kernel_reload = num(n);
         }
-        let next_craggemini_preset = normalize_craggemini_persona_preset(prop(
-            prop(rv, "compatibility"),
-            "craggemini_persona_preset",
-        ));
+        let next_craggemini_preset = effective_craggemini_preset(prop(rv, "compatibility"));
         let next_craggemini_agent = normalize_craggemini_custom_agent_profile(prop(
             prop(rv, "compatibility"),
             "craggemini_custom_agent_profile",
         ));
+        let next_gemini_strategy = effective_gemini_strategy(r);
         let craggemini_preset_changed = next_craggemini_preset != prev_craggemini_preset
             || next_craggemini_agent != prev_craggemini_agent;
-        let gemini_policy_with_mode = {
-            let mut m = spread(r.get("gemini").filter(|v| is_objlike(Some(v))));
-            set(
-                &mut m,
-                "default_system_prompt_mode",
-                s(next_craggemini_preset),
-            );
-            set(
-                &mut m,
-                "default_custom_agent_profile",
-                s(&next_craggemini_agent),
-            );
-            Value::Object(m)
-        };
+        let gemini_strategy_inherited_changed = next_gemini_strategy != prev_gemini_strategy;
+        let gemini_policy_with_mode = gemini_policy_with_effective_strategy(
+            r,
+            next_craggemini_preset,
+            &next_craggemini_agent,
+        );
         let gem = prop(b, "gemini");
         let gem_touches = truthy(gem)
             && is_objlike(gem)
@@ -1103,18 +1091,25 @@ impl RoutingRuntime {
             self.record("gemini_apply", r["gemini"].clone());
             v
         } else {
-            if craggemini_preset_changed {
+            if craggemini_preset_changed || gemini_strategy_inherited_changed {
                 h.gemini_default_prompt_mode_changed(
                     next_craggemini_preset,
                     &gemini_policy_with_mode,
                 );
-                self.record(
-                    "gemini_prompt_mode_broadcast",
-                    json!({
-                        "default_system_prompt_mode": next_craggemini_preset,
-                        "default_custom_agent_profile": next_craggemini_agent,
-                    }),
-                );
+                if craggemini_preset_changed {
+                    self.record(
+                        "gemini_prompt_mode_broadcast",
+                        json!({
+                            "default_system_prompt_mode": next_craggemini_preset,
+                            "default_custom_agent_profile": next_craggemini_agent,
+                        }),
+                    );
+                } else {
+                    self.record(
+                        "gemini_strategy_broadcast",
+                        json!({ "strategy": next_gemini_strategy }),
+                    );
+                }
             }
             Value::Null
         };
@@ -1132,6 +1127,33 @@ impl RoutingRuntime {
             gemini_sync,
         }
     }
+}
+
+/// Resolve effective Gemini scheduling strategy (`gemini.pool.strategy` -> global `pool.strategy` -> `"balanced"`).
+fn effective_gemini_strategy(r: &Value) -> &'static str {
+    use vm2_core::routing::normalize::canonical_strategy_token;
+    canonical_strategy_token(r.pointer("/gemini/pool/strategy"))
+        .or_else(|| canonical_strategy_token(r.pointer("/pool/strategy")))
+        .unwrap_or("balanced")
+}
+
+/// Build the `gemini-host` `apply-policy` payload with inherited `pool.strategy` resolved.
+fn gemini_policy_with_effective_strategy(r: &Value, preset: &str, agent: &str) -> Value {
+    let mut m = spread(r.get("gemini").filter(|v| is_objlike(Some(v))));
+    let mut pool = spread(m.get("pool").filter(|v| is_objlike(Some(v))));
+    set(&mut pool, "strategy", s(effective_gemini_strategy(r)));
+    set(&mut m, "pool", Value::Object(pool));
+    set(&mut m, "default_system_prompt_mode", s(preset));
+    set(&mut m, "default_custom_agent_profile", s(agent));
+    Value::Object(m)
+}
+
+fn effective_craggemini_preset(compat: Js<'_>) -> &'static str {
+    normalize_craggemini_persona_preset(
+        prop(compat, "craggemini_persona_preset")
+            .or_else(|| prop(compat, "persona_preset"))
+            .or_else(|| prop(compat, "preset")),
+    )
 }
 
 /// Normalize `compatibility.craggemini_persona_preset` to `"zero"` or `"official_full"`.
@@ -1425,6 +1447,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn google_mask_patch_is_independent_and_does_not_broadcast() {
+        assert_eq!(
+            effective_craggemini_preset(Some(&json!({"persona_preset":"zero"}))),
+            "zero"
+        );
+        assert_eq!(
+            effective_craggemini_preset(Some(
+                &json!({"persona_preset":"zero","craggemini_persona_preset":"official_full"})
+            )),
+            "official_full"
+        );
+        let dir =
+            std::env::temp_dir().join(format!("vm2-panel-google-mask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hooks = Arc::new(RecordingHooks {
+            broadcasts: StdMutex::new(Vec::new()),
+        });
+        let seed = json!({"compatibility":{"usage_passthrough_presets":{"zero":true}},"gemini":{}});
+        let rt = RoutingRuntime::new(dir.join("routing.json"), seed, hooks.clone());
+        let field = "craggemini_usage_passthrough_presets";
+        for bad in [
+            json!(null),
+            json!([]),
+            json!({"official":true}),
+            json!({"zero":null}),
+            json!({"official_full":"true"}),
+        ] {
+            let patch = json!({"compatibility":{(field): bad}});
+            assert_eq!(
+                rt.put(patch.clone()).await.unwrap_err().status,
+                400,
+                "{bad}"
+            );
+            assert!(rt.persist_patch(&patch).await.is_err(), "{bad}");
+        }
+        for (preset, enabled) in [("official_full", true), ("zero", false)] {
+            let saved = rt
+                .put(json!({"compatibility":{(field):{(preset):enabled}}}))
+                .await
+                .unwrap();
+            assert_eq!(saved["compatibility"][field][preset], enabled);
+            assert!(saved["kernel_persona"].is_null());
+        }
+        let doc = rt.view().await;
+        let compat = &doc["data"]["compatibility"];
+        assert_eq!(compat[field], json!({"official_full":true,"zero":false}));
+        assert_eq!(compat["usage_passthrough_presets"], json!({"zero":true}));
+        assert!(hooks.broadcasts.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn craggemini_custom_agent_profile_validates_normalizes_presents_and_broadcasts() {
         let dir = std::env::temp_dir().join(format!(
             "vm2-panel-routing-agent-test-{}",
@@ -1571,6 +1645,168 @@ mod tests {
             .put(json!({ "compatibility": { "count_tokens_mode": 123 } }))
             .await;
         assert!(bad.is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn global_pool_and_gemini_strategy_validation_override_and_reset_to_null() {
+        let dir = std::env::temp_dir().join(format!("vm2-pool-strat-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("routing.json");
+        let rt = RoutingRuntime::new(path.clone(), json!({}), Arc::new(NoRoutingHooks));
+
+        // Initial defaults: global pool.strategy is "balanced", gemini.pool.strategy is null (inherit).
+        let init_view = rt.view().await;
+        assert_eq!(init_view["data"]["pool"]["strategy"], json!("balanced"));
+        assert_eq!(init_view["data"]["gemini"]["pool"]["strategy"], Value::Null);
+
+        // Reject malformed routing.pool and unknown routing.pool.strategy with 400 invalid_pool.
+        for bad_body in [
+            json!({ "pool": "not-an-object" }),
+            json!({ "pool": null }),
+            json!({ "pool": { "strategy": "turbo" } }),
+            json!({ "pool": { "strategy": "inherit" } }),
+            json!({ "pool": { "strategy": 42 } }),
+            json!({ "pool": { "strategy": "   " } }),
+        ] {
+            let err = rt.put(bad_body.clone()).await.unwrap_err();
+            assert_eq!(err.status, 400, "body={bad_body}");
+            assert_eq!(err.body["error"]["code"], "invalid_pool", "body={bad_body}");
+        }
+        assert_eq!(rt.current().get("pool"), None);
+
+        // Accept valid global strategies (including case-insensitive + aliases + null/empty reset).
+        for (sent, expected) in [
+            (json!("CACHE_FIRST"), json!("cache_first")),
+            (json!("fill"), json!("fill")),
+            (json!("round_robin"), json!("balanced")),
+            (json!("least_inflight_swrr"), json!("balanced")),
+            (json!(null), json!("balanced")),
+            (json!(""), json!("balanced")),
+        ] {
+            let res = rt
+                .put(json!({ "pool": { "strategy": sent } }))
+                .await
+                .expect("valid pool.strategy must save");
+            assert_eq!(res["pool"]["strategy"], expected, "sent={sent}");
+            assert_eq!(rt.current()["pool"]["strategy"], expected, "sent={sent}");
+        }
+
+        // Reject invalid gemini.pool.strategy with 400 invalid_gemini_pool without clobbering disk.
+        rt.put(json!({ "gemini": { "pool": { "strategy": "FILL" } } }))
+            .await
+            .expect("gemini FILL must succeed");
+        assert_eq!(rt.current()["gemini"]["pool"]["strategy"], json!("fill"));
+        let before = std::fs::read(&path).unwrap();
+        for bad_gem in [json!("bogus"), json!("inherit"), json!(123), json!("   ")] {
+            let err = rt
+                .put(json!({ "gemini": { "pool": { "strategy": bad_gem } } }))
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, 400, "bad_gem={bad_gem}");
+            assert_eq!(
+                err.body["error"]["code"], "invalid_gemini_pool",
+                "bad_gem={bad_gem}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+
+        // Clear gemini.pool.strategy back to null (inherit global).
+        let cleared = rt
+            .put(json!({ "gemini": { "pool": { "strategy": null } } }))
+            .await
+            .expect("clearing gemini.pool.strategy to null must succeed");
+        assert_eq!(cleared["gemini"]["pool"]["strategy"], Value::Null);
+        assert_eq!(rt.current()["gemini"]["pool"]["strategy"], Value::Null);
+        let view_after = rt.view().await;
+        assert_eq!(
+            view_after["data"]["gemini"]["pool"]["strategy"],
+            Value::Null
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct GeminiPolicyCaptureHooks {
+        applies: StdMutex<Vec<Value>>,
+        broadcasts: StdMutex<Vec<Value>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RoutingHooks for GeminiPolicyCaptureHooks {
+        async fn gemini_apply(&self, policy: &Value) -> Result<(f64, f64), String> {
+            self.applies.lock().unwrap().push(policy.clone());
+            Ok((1.0, 1.0))
+        }
+
+        fn gemini_default_prompt_mode_changed(&self, _mode: &str, gemini_policy: &Value) {
+            self.broadcasts.lock().unwrap().push(gemini_policy.clone());
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_apply_and_global_inherit_resolve_effective_strategy_without_null() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-panel-gemini-apply-strat-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("routing.json");
+        let hooks = Arc::new(GeminiPolicyCaptureHooks {
+            applies: StdMutex::new(Vec::new()),
+            broadcasts: StdMutex::new(Vec::new()),
+        });
+        let rt = RoutingRuntime::new(
+            path,
+            json!({
+                "pool": { "strategy": "balanced" },
+                "gemini": { "pool": { "strategy": null } }
+            }),
+            hooks.clone(),
+        );
+
+        // 1. Explicit Gemini override sends "fill".
+        rt.put(json!({ "gemini": { "pool": { "strategy": "fill" } } }))
+            .await
+            .unwrap();
+        assert_eq!(
+            hooks.applies.lock().unwrap().last().unwrap()["pool"]["strategy"],
+            json!("fill")
+        );
+
+        // 2. Reverting gemini.pool.strategy to null resolves global "balanced" (never null) for gemini-host.
+        rt.put(json!({ "gemini": { "pool": { "strategy": null } } }))
+            .await
+            .unwrap();
+        assert_eq!(rt.current()["gemini"]["pool"]["strategy"], Value::Null);
+        assert_eq!(
+            hooks.applies.lock().unwrap().last().unwrap()["pool"]["strategy"],
+            json!("balanced")
+        );
+
+        // 3. Updating global pool.strategy while gemini.pool.strategy is null broadcasts "cache_first".
+        rt.put(json!({ "pool": { "strategy": "cache_first" } }))
+            .await
+            .unwrap();
+        assert_eq!(
+            hooks.broadcasts.lock().unwrap().last().unwrap()["pool"]["strategy"],
+            json!("cache_first")
+        );
+
+        // 4. Reverting gemini.pool.strategy to null while global is "cache_first" resolves "cache_first".
+        rt.put(json!({ "gemini": { "pool": { "strategy": "balanced" } } }))
+            .await
+            .unwrap();
+        rt.put(json!({ "gemini": { "pool": { "strategy": null } } }))
+            .await
+            .unwrap();
+        assert_eq!(
+            hooks.applies.lock().unwrap().last().unwrap()["pool"]["strategy"],
+            json!("cache_first")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

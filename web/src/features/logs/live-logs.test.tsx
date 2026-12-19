@@ -1,4 +1,8 @@
-import { QueryClient, type InfiniteData } from '@tanstack/react-query'
+import {
+  QueryClient,
+  keepPreviousData,
+  type InfiniteData,
+} from '@tanstack/react-query'
 import type {
   ActiveSession,
   ActiveSessionsData,
@@ -51,8 +55,15 @@ const mockState = vi.hoisted(() => ({
   capturedRowHeight: null as number | null,
   infiniteResult: null as null | Record<string, unknown>,
   activeSessionsResult: {
-    data: undefined as ActiveSessionsData | undefined,
+    data: undefined,
     isLoading: false,
+    isError: false,
+    error: null,
+  } as {
+    data: ActiveSessionsData | undefined
+    isLoading: boolean
+    isError?: boolean
+    error?: Error | null
   },
   lastUseQueryOptions: null as null | Record<string, unknown>,
   capturedItemKeys: [] as Array<string | number>,
@@ -766,10 +777,49 @@ describe('polling guards, multi-page anti-amplification, and summary decoupling'
     expect(reset.pages[0].logs.map((r) => r.requestId)).toEqual(['req_new_1'])
   })
 
-  it('keeps summary statistics query decoupled from 5s list polling', () => {
+  it('keeps summary statistics query decoupled from 5s list polling and enables keepPreviousData', () => {
     const summaryOpts = usageLogsSummaryQueryOptions({ model: 'claude' })
     expect(summaryOpts.refetchInterval).toBe(false)
     expect(summaryOpts.refetchOnWindowFocus).toBe(false)
+    expect(summaryOpts.placeholderData).toBe(keepPreviousData)
+
+    const batchOpts = usageLogsBatchQueryOptions({
+      filters: { model: 'claude' },
+      pollMs: 5000,
+      shouldPoll: () => false,
+    })
+    expect(batchOpts.placeholderData).toBe(keepPreviousData)
+
+    mockState.infiniteResult = {
+      data: {
+        pages: [
+          {
+            logs: [makeLogRow({ id: 'log_prev', requestId: 'req_prev' })],
+            nextCursor: null,
+            hasMore: false,
+          },
+        ],
+      },
+      error: null,
+      isLoading: false,
+      isPlaceholderData: true,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{ model: 'claude' }}
+        autoRefreshEnabled
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(html).toContain('data-placeholder="true"')
+    expect(html).toContain('opacity-60')
+    expect(html).toContain('motion-reduce:transition-none')
+    expect(html).toContain('更新中...')
+    expect(html).not.toContain('animate-spin')
+    expect(html).toContain('data-logs-header=""')
   })
 })
 
@@ -924,50 +974,70 @@ describe('ActiveSessionsList auto-refresh control and in_progress rendering', ()
     expect(html).toContain('carol')
     expect(html).toContain('dave')
   })
+
+  it('renders error state instead of empty state when active sessions load fails without stale data', () => {
+    mockState.activeSessionsResult = {
+      data: undefined,
+      isLoading: false,
+      isError: true,
+      error: new Error('network down'),
+    }
+    const collapsedError = renderToStaticMarkup(
+      <ActiveSessionsList autoRefreshEnabled onSelectSession={() => {}} />
+    )
+    expect(collapsedError).toContain('活跃 Session 加载失败')
+    expect(collapsedError).not.toContain('0 个 Session')
+
+    const expandedError = renderToStaticMarkup(
+      <ActiveSessionsList
+        autoRefreshEnabled
+        defaultOpen
+        onSelectSession={() => {}}
+      />
+    )
+    expect(expandedError).toContain('活跃 Session 加载失败：network down')
+    expect(expandedError).not.toContain('暂无活跃 Session')
+
+    mockState.activeSessionsResult = {
+      data: {
+        minutes: 5,
+        total: 1,
+        oneOffTotal: 0,
+        sessions: [makeSession({ sessionId: 'sess-ok', userName: 'alice' })],
+      },
+      isLoading: false,
+      isError: true,
+      error: new Error('transient refresh error'),
+    }
+    const staleHtml = renderToStaticMarkup(
+      <ActiveSessionsList
+        autoRefreshEnabled
+        defaultOpen
+        onSelectSession={() => {}}
+      />
+    )
+    expect(staleHtml).toContain('alice')
+    expect(staleHtml).not.toContain('活跃 Session 加载失败')
+  })
 })
 
-describe('request log detail parallel fetch, log stats key, and batch-only reset refresh', () => {
-  it('fetches request-log item and attempts in parallel and tolerates attempts failure', async () => {
-    let resolveItem!: (value: unknown) => void
-    let resolveAttempts!: (value: unknown) => void
+describe('request log detail fetch, log stats key, and batch-only reset refresh', () => {
+  it('fetches request-log item only without unused /attempts request', async () => {
     const calls: string[] = []
     const apiSpy = vi.spyOn(apiModule, 'api').mockImplementation((path) => {
       calls.push(path)
-      if (path.endsWith('/attempts')) {
-        return new Promise((resolve) => {
-          resolveAttempts = resolve
-        })
-      }
-      return new Promise((resolve) => {
-        resolveItem = resolve
-      })
+      return Promise.resolve({ item: { id: 'req/1' } })
     })
     try {
       const opts = requestLogQueryOptions('req/1')
-      const pending = (opts.queryFn as () => Promise<unknown>)()
-      // Both requests must be dispatched before either settles.
-      expect(calls).toEqual([
-        '/api/panel/request-logs/req%2F1',
-        '/api/panel/request-logs/req%2F1/attempts',
-      ])
-      resolveItem({ item: { id: 'req/1' } })
-      resolveAttempts({ attempts: [{ attempt: 1 }] })
-      await expect(pending).resolves.toEqual({
-        item: { id: 'req/1' },
-        attempts: [{ attempt: 1 }],
-      })
+      const result = await (opts.queryFn as () => Promise<unknown>)()
+      expect(calls).toEqual(['/api/panel/request-logs/req%2F1'])
+      expect(result).toEqual({ item: { id: 'req/1' } })
 
-      apiSpy.mockImplementation((path) =>
-        path.endsWith('/attempts')
-          ? Promise.reject(new Error('attempts failed'))
-          : Promise.resolve({ item: { id: 'req_2' } })
-      )
+      apiSpy.mockRejectedValueOnce(new Error('not found'))
       await expect(
         (requestLogQueryOptions('req_2').queryFn as () => Promise<unknown>)()
-      ).resolves.toEqual({
-        item: { id: 'req_2' },
-        attempts: [],
-      })
+      ).rejects.toThrow('not found')
     } finally {
       apiSpy.mockRestore()
     }
@@ -1054,13 +1124,24 @@ describe('request log detail parallel fetch, log stats key, and batch-only reset
       cacheCreationInputTokens: null,
       cacheReadInputTokens: 0,
       in_flight: true,
-      _live: { phase: 'streaming', started_at: Date.now() - 1000 },
+      _live: {
+        phase: 'streaming',
+        started_at: Date.now() - 1000,
+        attempt_count: 2,
+      },
+    })
+    const errDesktopRow = makeLogRow({
+      id: 'log_desktop_err',
+      requestId: 'req_desktop_err',
+      statusCode: 429,
+      errorCode: 'rate_limit_error',
+      errorLabel: '触发限流',
     })
     mockState.infiniteResult = {
       data: {
         pages: [
           {
-            logs: [codexRow, geminiWriteRow, inFlightRow],
+            logs: [codexRow, geminiWriteRow, inFlightRow, errDesktopRow],
             nextCursor: null,
             hasMore: false,
           },
@@ -1088,6 +1169,9 @@ describe('request log detail parallel fetch, log stats key, and batch-only reset
     // Tokens column displays actual total loaded input tokens (uncached + cache write + cache read).
     expect(html).toContain('↑</span>240.95K</span>')
     expect(html).toContain('↑</span>2.5K</span>')
+    // Desktop rows keep status tooltips for both in-flight (phase + attempt) and error rows.
+    expect(html).toContain('请求进行中 · 输出中（第 2 次尝试）')
+    expect(html).toContain('触发限流（rate_limit_error）')
   })
 
   it('displays actualInputTokens in Tokens column when persona prompt tokens are hidden from billed inputTokens', () => {
@@ -1129,6 +1213,7 @@ describe('request log detail parallel fetch, log stats key, and batch-only reset
       id: 'log_mobile_1',
       requestId: 'req_mobile_1',
       statusCode: 429,
+      errorCode: 'rate_limit_error',
       errorLabel: '限流',
       model: 'claude-opus-4-6',
       originalModel: 'claude-opus-4-6',
@@ -1140,8 +1225,23 @@ describe('request log detail parallel fetch, log stats key, and batch-only reset
       costUsd: 0.025,
       actualCostUsd: 0.025,
     })
+    const liveMobileRow = makeLogRow({
+      id: 'log_mobile_live',
+      requestId: 'req_mobile_live',
+      statusCode: null,
+      in_flight: true,
+      _live: {
+        phase: 'retrying',
+        started_at: Date.now() - 1000,
+        attempt_count: 3,
+      },
+    })
     mockState.infiniteResult = {
-      data: { pages: [{ logs: [errRow], nextCursor: null, hasMore: false }] },
+      data: {
+        pages: [
+          { logs: [errRow, liveMobileRow], nextCursor: null, hasMore: false },
+        ],
+      },
       error: null,
       isLoading: false,
       hasNextPage: false,
@@ -1162,6 +1262,9 @@ describe('request log detail parallel fetch, log stats key, and batch-only reset
     expect(html).not.toContain('min-w-[900px]')
     expect(html).toContain('429')
     expect(html).toContain('限流')
+    expect(html).toContain('限流（rate_limit_error）')
+    expect(html).toContain('请求进行中 · 重试中（第 3 次尝试）')
+    expect(html).not.toMatch(/<button\b[^>]*>(?:(?!<\/button>).)*<button\b/s)
     expect(html).toContain('claude-opus-4-6')
     expect(html).toContain('slot-m1')
     expect(html).toContain('1.85s')
@@ -1321,6 +1424,10 @@ describe('VirtualizedLogsTable column resize, appearance, and progressive cache-
 
     expect(mockState.capturedRowHeight).toBe(66)
     expect(claudeHtml).toContain('data-logs-table=""')
+    expect(claudeHtml).toContain('role="table"')
+    expect(claudeHtml).toContain('role="columnheader"')
+    expect(claudeHtml).toContain('role="cell"')
+    expect(claudeHtml).not.toContain('role="button"')
     expect(claudeHtml).toContain('data-logs-font-size="lg"')
     expect(claudeHtml).toContain('logs-theme-claude')
     expect(claudeHtml).toContain('data-logs-header=""')

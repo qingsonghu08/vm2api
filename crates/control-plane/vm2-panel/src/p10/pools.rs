@@ -183,12 +183,13 @@ const SYSTEM_PROMPT_MAX_BYTES: usize = 64 * 1024;
 const MAX_FALLBACK_DEPTH: usize = 3;
 const VALID_PROVIDER_SCOPES: [&str; 5] = ["anthropic", "openai", "google", "api", "mixed"];
 const VALID_POOL_ROLES: [&str; 5] = ["primary", "standard", "overflow", "downgrade", "dedicated"];
-const VALID_INTRA_TIER: [&str; 5] = [
+const VALID_INTRA_TIER: [&str; 6] = [
     "least_inflight_swrr",
     "balanced",
     "fill",
     "cache_first",
     "ordered",
+    "inherit",
 ];
 const VALID_OVERFLOW_POLICIES: [&str; 3] = ["spill_immediately", "wait_then_spill", "strict"];
 const VALID_PROMPT_MODES: [&str; 6] = [
@@ -218,7 +219,7 @@ fn default_of(k: &str) -> Value {
         "provider_scope" => json!("mixed"),
         "pool_role" => json!("standard"),
         "sort_order" | "session_busy_wait_ms" => json!(0),
-        "intra_tier_strategy" => json!("least_inflight_swrr"),
+        "intra_tier_strategy" => json!("inherit"),
         "session_queue_max" => json!(16),
         "session_queue_timeout_ms" => json!(60000),
         "queue_wait_ms" => json!(15000),
@@ -376,6 +377,52 @@ fn clamp_default_int(raw: Option<&Value>, min: f64, max: f64, fallback: f64) -> 
     }
 }
 
+/// `validateAndNormalizePoolInput` helper for `intra_tier_strategy`: new pools default to
+/// `"inherit"`, PATCH preserves existing values when omitted, and `null`/`""`/case-insensitive
+/// `"inherit"` normalize to `"inherit"`.
+fn normalize_intra_tier_strategy_input(
+    raw: Option<&Value>,
+    existing: Option<&Value>,
+) -> Result<String, PoolErr> {
+    if let Some(v) = raw {
+        if v.is_null() {
+            return Ok("inherit".to_owned());
+        }
+        let Some(raw_str) = v.as_str() else {
+            let shown = js_str(v);
+            return Err(bad(
+                "invalid_intra_tier_strategy",
+                format!("不支持的 intra_tier_strategy: {shown}"),
+            ));
+        };
+        let trimmed = js_trim(raw_str);
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("inherit") {
+            return Ok("inherit".to_owned());
+        }
+        if VALID_INTRA_TIER.contains(&trimmed) {
+            return Ok(trimmed.to_owned());
+        }
+        return Err(bad(
+            "invalid_intra_tier_strategy",
+            format!("不支持的 intra_tier_strategy: {trimmed}"),
+        ));
+    }
+    let fallback = nn(existing)
+        .map(to_js_string)
+        .unwrap_or_else(|| "inherit".to_owned());
+    let trimmed = js_trim(&fallback);
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("inherit") {
+        return Ok("inherit".to_owned());
+    }
+    if VALID_INTRA_TIER.contains(&trimmed) {
+        return Ok(trimmed.to_owned());
+    }
+    Err(bad(
+        "invalid_intra_tier_strategy",
+        format!("不支持的 intra_tier_strategy: {trimmed}"),
+    ))
+}
+
 /// `validateAndNormalizePoolInput(body, { existing, routing })` → the normalized input object.
 pub fn validate_pool_input(
     body: &Value,
@@ -459,10 +506,9 @@ pub fn validate_pool_input(
         Ok(v)
     };
     let pool_role = pick_enum("pool_role", &VALID_POOL_ROLES, "invalid_pool_role")?;
-    let intra_tier_strategy = pick_enum(
-        "intra_tier_strategy",
-        &VALID_INTRA_TIER,
-        "invalid_intra_tier_strategy",
+    let intra_tier_strategy = normalize_intra_tier_strategy_input(
+        has("intra_tier_strategy").then(|| &raw["intra_tier_strategy"]),
+        ex("intra_tier_strategy"),
     )?;
     let session_overflow_policy = pick_enum(
         "session_overflow_policy",
@@ -1225,7 +1271,19 @@ pub async fn build_live_ctx(
         .as_ref()
         .map(|r| (*r.current()).clone())
         .unwrap_or_else(|| json!({}));
-    let vms = d.slots.list().await;
+    // The slot list, endpoints, account snapshot, Gemini prefs and the two scheduler tables are
+    // independent reads: run them at once (the pools page used to pay their sum).
+    let live = &d.pool_live;
+    let pools_repo = store.scheduler_pools();
+    let endpoints_repo = store.api_endpoints();
+    let (vms, endpoints, account_snap, gemini_prefs, active_penalties, health_states) = tokio::join!(
+        d.slots.list(),
+        endpoints_repo.list_hydrated(),
+        d.accounts.snapshot(),
+        live.gemini_prefs(),
+        pools_repo.list_active_node_penalties(Some(now_ms)),
+        pools_repo.list_credential_health_states(Some(now_ms)),
+    );
     let mut vm_by_id = HashMap::new();
     for v in &vms {
         if let Some(id) = v.get("id") {
@@ -1233,7 +1291,7 @@ pub async fn build_live_ctx(
         }
     }
     let mut ep_by_id = HashMap::new();
-    if let Ok(endpoints) = store.api_endpoints().list_hydrated().await {
+    if let Ok(endpoints) = endpoints {
         for ep in endpoints {
             let id = ep.id.clone();
             if let Ok(v) = serde_json::to_value(&ep) {
@@ -1241,8 +1299,7 @@ pub async fn build_live_ctx(
             }
         }
     }
-    let account_snap = Some(d.accounts.snapshot().await).filter(|v| !v.is_null());
-    let live = &d.pool_live;
+    let account_snap = Some(account_snap).filter(|v| !v.is_null());
     let live_snap = live.live_snapshot();
     let mut live_nodes = HashMap::new();
     if let Some(Value::Array(nodes)) = live_snap.as_ref().and_then(|l| l.get("nodes")) {
@@ -1265,13 +1322,8 @@ pub async fn build_live_ctx(
             gemini_by_id.insert(id, env);
         }
     }
-    let gemini_prefs = live.gemini_prefs().await;
     let mut penalties: HashMap<String, (i64, String)> = HashMap::new();
-    for p in store
-        .scheduler_pools()
-        .list_active_node_penalties(Some(now_ms))
-        .await?
-    {
+    for p in active_penalties? {
         let k = format!("{}:{}", p.node_type, p.node_id);
         if penalties
             .get(&k)
@@ -1281,11 +1333,7 @@ pub async fn build_live_ctx(
         }
     }
     let mut credential_health: HashMap<String, Value> = HashMap::new();
-    if let Ok(states) = store
-        .scheduler_pools()
-        .list_credential_health_states(Some(now_ms))
-        .await
-    {
+    if let Ok(states) = health_states {
         for st in states {
             let key = st.node_key.clone();
             if let Ok(v) = serde_json::to_value(&st) {
@@ -2484,20 +2532,19 @@ async fn pools_baseline(
         let (store, deps) = (store.clone(), deps.clone());
         Box::pin(async move {
             let repo = store.scheduler_pools();
-            let raw: Vec<Value> = repo
-                .list()
-                .await
+            // Pools, bound keys and the live context are independent: load them together.
+            let (raw, bound, ctx) = tokio::join!(
+                repo.list(),
+                repo.list_all_bound_key_summaries(),
+                build_live_ctx(&deps, &store, now_ms),
+            );
+            let raw: Vec<Value> = raw
                 .map_err(|e| e.to_string())?
                 .iter()
                 .map(to_value)
                 .collect();
-            let bound = repo
-                .list_all_bound_key_summaries()
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut ctx = build_live_ctx(&deps, &store, now_ms)
-                .await
-                .map_err(|e| e.message)?;
+            let bound = bound.map_err(|e| e.to_string())?;
+            let mut ctx = ctx.map_err(|e| e.message)?;
             ctx.slot_identities = load_slot_identities(deps.pool_live.as_ref(), &raw).await;
             let mut by_pool: HashMap<String, Vec<Value>> = HashMap::new();
             for b in &bound {
@@ -2799,9 +2846,9 @@ async fn pool_presets_reset(State(state): State<PanelState>) -> Response {
                     .execute(
                         "INSERT INTO scheduler_pools (
                            id, slug, name, description, enabled, provider_scope, sort_order,
-                           system_prompt_mode, system_prompt_preset, system_prompt_text,
+                           intra_tier_strategy, system_prompt_mode, system_prompt_preset, system_prompt_text,
                            allowed_models_json, prompt_mask_mode, created_at, updated_at
-                         ) VALUES ($1, $2, $3, $4, 1, $5, $6, $7, $8, '', '[]', $9, $10, $11)
+                         ) VALUES ($1, $2, $3, $4, 1, $5, $6, 'inherit', $7, $8, '', '[]', $9, $10, $11)
                          ON CONFLICT (id) DO NOTHING",
                         &[
                             &p.id,
@@ -3192,5 +3239,77 @@ mod saturation_attribute_tests {
             attribute_saturation(Some(&reasons), Some(&node)),
             vec!["kernel_busy", "rpm_full"]
         );
+    }
+
+    #[test]
+    fn pool_input_intra_tier_strategy_defaults_to_inherit_preserves_existing_and_validates() {
+        use super::validate_pool_input;
+
+        assert_eq!(
+            vm2_store::repos::scheduler_pools::DEFAULT_INTRA_TIER_STRATEGY,
+            "inherit"
+        );
+        let created =
+            validate_pool_input(&json!({ "name": "New Pool" }), None, &json!({})).unwrap();
+        assert_eq!(created.get("intra_tier_strategy"), Some(&json!("inherit")));
+
+        for raw in [json!(null), json!(""), json!("inherit"), json!(" InHeRiT ")] {
+            let out = validate_pool_input(
+                &json!({ "name": "Inherit Pool", "intra_tier_strategy": raw }),
+                None,
+                &json!({}),
+            )
+            .unwrap();
+            assert_eq!(
+                out.get("intra_tier_strategy"),
+                Some(&json!("inherit")),
+                "raw={raw}"
+            );
+        }
+
+        for explicit in [
+            "least_inflight_swrr",
+            "balanced",
+            "fill",
+            "cache_first",
+            "ordered",
+        ] {
+            let existing = json!({
+                "name": "Existing",
+                "slug": "existing",
+                "provider_scope": "anthropic",
+                "system_prompt_mode": "inherit_global",
+                "intra_tier_strategy": explicit,
+            });
+            let patched = validate_pool_input(
+                &json!({ "name": "Existing 2" }),
+                Some(&existing),
+                &json!({}),
+            )
+            .unwrap();
+            assert_eq!(
+                patched.get("intra_tier_strategy"),
+                Some(&json!(explicit)),
+                "must preserve {explicit} when omitted on PATCH"
+            );
+
+            let reset = validate_pool_input(
+                &json!({ "intra_tier_strategy": null }),
+                Some(&existing),
+                &json!({}),
+            )
+            .unwrap();
+            assert_eq!(reset.get("intra_tier_strategy"), Some(&json!("inherit")));
+        }
+
+        for invalid in [json!("bogus"), json!(123), json!(true)] {
+            let err = validate_pool_input(
+                &json!({ "name": "Bad Pool", "intra_tier_strategy": invalid }),
+                None,
+                &json!({}),
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "invalid_intra_tier_strategy", "invalid={invalid}");
+        }
     }
 }

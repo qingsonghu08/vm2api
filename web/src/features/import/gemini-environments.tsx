@@ -1,10 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import {
-  keepPreviousData,
-  queryOptions,
-  useQuery,
-  useQueryClient,
-} from '@tanstack/react-query'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
   AutoStopSummary,
@@ -44,6 +39,7 @@ import {
 import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { isGeminiHostIssue } from '@/lib/gemini-recovery'
 import { loginAuthCode } from '@/lib/login-terminal'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
 import { useNow } from '@/hooks/use-now'
@@ -53,6 +49,7 @@ import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   type LoginTerminalHandle,
   WsTerminal,
@@ -97,6 +94,7 @@ import {
   ensureGeminiOAuthImport,
   fetchGeminiCredentialJson,
   geminiBatchProxyIds,
+  geminiInventoryOptions,
   geminiProxyHasSeat,
   geminiProxyOptionLabel,
   geminiProxyOptions,
@@ -966,7 +964,7 @@ function EnvironmentData({
   const account = environment.account
   const perms = useVmPerms()
   const [subDialogOpen, setSubDialogOpen] = useState(false)
-  const envVm = geminiSlot(environment)
+  const envVm = useMemo(() => geminiSlot(environment), [environment])
   const subExpiry = resolveSubscriptionExpiry(envVm, now)
   return (
     <dl className='grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-3'>
@@ -1124,11 +1122,13 @@ function EnvironmentData({
               >
                 {subExpiry ? '修改' : '设置'}
               </Button>
-              <SubscriptionExpiryDialog
-                vm={envVm}
-                open={subDialogOpen}
-                onOpenChange={setSubDialogOpen}
-              />
+              {subDialogOpen ? (
+                <SubscriptionExpiryDialog
+                  vm={envVm}
+                  open={subDialogOpen}
+                  onOpenChange={setSubDialogOpen}
+                />
+              ) : null}
             </>
           ) : null}
         </dd>
@@ -1156,126 +1156,200 @@ function EnvironmentData({
           <GeminiOnboardingNotice environment={environment} />
         </div>
       ) : null}
-      {environment.unschedulable ? (
-        <div className='space-y-1 rounded-md border border-destructive/40 bg-destructive/10 p-3 sm:col-span-2 lg:col-span-3'>
-          <dt className='font-medium text-destructive'>
-            不可调度 ·{' '}
-            {geminiUnschedulableLabel(
-              environment.unschedulable.reason,
-              environment.unschedulable.detail
-            )}
-          </dt>
-          {environment.unschedulable.detail ? (
-            <dd className='text-xs text-muted-foreground'>
-              {environment.unschedulable.detail}
-            </dd>
-          ) : null}
-          <dd className='text-xs text-muted-foreground'>
-            触发时间：{localTime(environment.unschedulable.at)} ·
-            可在账号操作菜单点击「恢复状态」或点击「刷新」恢复调度。
-          </dd>
-        </div>
-      ) : null}
-      {environment.auto_stop?.state === 'pending' ||
-      environment.auto_stop?.state === 'completed' ? (
-        <div className='sm:col-span-2 lg:col-span-3'>
-          <AutoStopBadge
-            vmId={environment.id}
-            isGemini
-            autoStop={environment.auto_stop}
-            canCancel={Boolean(perms.power || perms.admin)}
-          />
-        </div>
-      ) : null}
       {(() => {
         const notice = geminiEligibilityNotice(
           account,
           environment.last_inference
         )
-        if (!notice) return null
+        const fallbackAppealUrl = !notice
+          ? safeGoogleAppealUrl(
+              environment.appeal_url ?? environment.unschedulable?.appeal_url
+            )
+          : null
+        const fallbackValidationUrl =
+          !notice && !fallbackAppealUrl
+            ? safeGoogleValidationUrl(
+                environment.validation_url ??
+                  environment.unschedulable?.validation_url
+              )
+            : null
         return (
-          <div
-            className={
-              notice.advisory
-                ? 'space-y-1.5 rounded-md border border-border bg-muted/40 p-3 sm:col-span-2 lg:col-span-3'
-                : 'space-y-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 sm:col-span-2 lg:col-span-3'
-            }
-          >
-            <dt
-              className={
-                notice.advisory
-                  ? 'font-medium text-foreground'
-                  : 'font-medium text-amber-700 dark:text-amber-300'
-              }
-            >
-              {notice.advisory
-                ? notice.label
-                : `上游资格状态 · ${notice.label}`}
-            </dt>
-            <dd className='text-xs text-muted-foreground'>{notice.action}</dd>
-            {notice.detail ? (
-              <dd className='rounded border border-border/60 bg-background/60 px-2 py-1 font-mono text-xs [overflow-wrap:anywhere] text-foreground/90'>
-                {notice.detail}
-              </dd>
+          <>
+            {environment.unschedulable ? (
+              <div className='space-y-1 rounded-md border border-destructive/40 bg-destructive/10 p-3 sm:col-span-2 lg:col-span-3'>
+                <dt className='font-medium text-destructive'>
+                  不可调度 ·{' '}
+                  {geminiUnschedulableLabel(
+                    environment.unschedulable.reason,
+                    environment.unschedulable.detail
+                  )}
+                </dt>
+                {environment.unschedulable.detail ? (
+                  <dd className='text-xs text-muted-foreground'>
+                    {environment.unschedulable.detail}
+                  </dd>
+                ) : null}
+                {fallbackAppealUrl ? (
+                  <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
+                    <a
+                      href={fallbackAppealUrl}
+                      target='_blank'
+                      rel='noopener noreferrer'
+                      className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+                    >
+                      打开 Google 申诉页
+                      <ExternalLink className='size-3' />
+                    </a>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      className='h-6 px-2 text-xs'
+                      onClick={async () => {
+                        if (await copyText(fallbackAppealUrl)) {
+                          toast.success('已复制 Google 申诉链接')
+                        } else {
+                          toast.error('复制失败，请点击链接直接打开')
+                        }
+                      }}
+                    >
+                      <Copy className='mr-1 size-3' />
+                      复制申诉链接
+                    </Button>
+                  </dd>
+                ) : fallbackValidationUrl ? (
+                  <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
+                    <a
+                      href={fallbackValidationUrl}
+                      target='_blank'
+                      rel='noopener noreferrer'
+                      className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+                    >
+                      打开 Google 验证页
+                      <ExternalLink className='size-3' />
+                    </a>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      className='h-6 px-2 text-xs'
+                      onClick={async () => {
+                        if (await copyText(fallbackValidationUrl)) {
+                          toast.success('已复制 Google 验证链接')
+                        } else {
+                          toast.error('复制失败，请点击链接直接打开')
+                        }
+                      }}
+                    >
+                      <Copy className='mr-1 size-3' />
+                      复制验证链接
+                    </Button>
+                  </dd>
+                ) : null}
+                <dd className='text-xs text-muted-foreground'>
+                  触发时间：{localTime(environment.unschedulable.at)} ·
+                  可在账号操作菜单点击「恢复状态」或点击「刷新」恢复调度。
+                </dd>
+              </div>
             ) : null}
-            {notice.appealUrl ? (
-              <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
-                <a
-                  href={notice.appealUrl}
-                  target='_blank'
-                  rel='noopener noreferrer'
-                  className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
-                >
-                  打开 Google 申诉页
-                  <ExternalLink className='size-3' />
-                </a>
-                <Button
-                  type='button'
-                  variant='outline'
-                  size='sm'
-                  className='h-6 px-2 text-xs'
-                  onClick={async () => {
-                    if (await copyText(notice.appealUrl!)) {
-                      toast.success('已复制 Google 申诉链接')
-                    } else {
-                      toast.error('复制失败，请点击链接直接打开')
-                    }
-                  }}
-                >
-                  <Copy className='mr-1 size-3' />
-                  复制申诉链接
-                </Button>
-              </dd>
-            ) : notice.validationUrl ? (
-              <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
-                <a
-                  href={notice.validationUrl}
-                  target='_blank'
-                  rel='noopener noreferrer'
-                  className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
-                >
-                  打开 Google 验证页
-                  <ExternalLink className='size-3' />
-                </a>
-                <Button
-                  type='button'
-                  variant='outline'
-                  size='sm'
-                  className='h-6 px-2 text-xs'
-                  onClick={async () => {
-                    if (await copyText(notice.validationUrl!)) {
-                      toast.success('已复制 Google 验证链接')
-                    } else {
-                      toast.error('复制失败，请点击链接直接打开')
-                    }
-                  }}
-                >
-                  <Copy className='mr-1 size-3' />
-                  复制验证链接
-                </Button>
-              </dd>
+            {environment.auto_stop?.state === 'pending' ||
+            environment.auto_stop?.state === 'completed' ? (
+              <div className='sm:col-span-2 lg:col-span-3'>
+                <AutoStopBadge
+                  vmId={environment.id}
+                  isGemini
+                  autoStop={environment.auto_stop}
+                  canCancel={Boolean(perms.power || perms.admin)}
+                />
+              </div>
             ) : null}
-          </div>
+            {notice ? (
+              <div
+                className={
+                  notice.advisory
+                    ? 'space-y-1.5 rounded-md border border-border bg-muted/40 p-3 sm:col-span-2 lg:col-span-3'
+                    : 'space-y-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-3 sm:col-span-2 lg:col-span-3'
+                }
+              >
+                <dt
+                  className={
+                    notice.advisory
+                      ? 'font-medium text-foreground'
+                      : 'font-medium text-amber-700 dark:text-amber-300'
+                  }
+                >
+                  {notice.advisory
+                    ? notice.label
+                    : `上游资格状态 · ${notice.label}`}
+                </dt>
+                <dd className='text-xs text-muted-foreground'>
+                  {notice.action}
+                </dd>
+                {notice.detail ? (
+                  <dd className='rounded border border-border/60 bg-background/60 px-2 py-1 font-mono text-xs [overflow-wrap:anywhere] text-foreground/90'>
+                    {notice.detail}
+                  </dd>
+                ) : null}
+                {notice.appealUrl ? (
+                  <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
+                    <a
+                      href={notice.appealUrl}
+                      target='_blank'
+                      rel='noopener noreferrer'
+                      className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+                    >
+                      打开 Google 申诉页
+                      <ExternalLink className='size-3' />
+                    </a>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      className='h-6 px-2 text-xs'
+                      onClick={async () => {
+                        if (await copyText(notice.appealUrl!)) {
+                          toast.success('已复制 Google 申诉链接')
+                        } else {
+                          toast.error('复制失败，请点击链接直接打开')
+                        }
+                      }}
+                    >
+                      <Copy className='mr-1 size-3' />
+                      复制申诉链接
+                    </Button>
+                  </dd>
+                ) : notice.validationUrl ? (
+                  <dd className='flex flex-wrap items-center gap-2 pt-0.5'>
+                    <a
+                      href={notice.validationUrl}
+                      target='_blank'
+                      rel='noopener noreferrer'
+                      className='inline-flex items-center gap-1 text-xs font-medium text-primary underline underline-offset-4'
+                    >
+                      打开 Google 验证页
+                      <ExternalLink className='size-3' />
+                    </a>
+                    <Button
+                      type='button'
+                      variant='outline'
+                      size='sm'
+                      className='h-6 px-2 text-xs'
+                      onClick={async () => {
+                        if (await copyText(notice.validationUrl!)) {
+                          toast.success('已复制 Google 验证链接')
+                        } else {
+                          toast.error('复制失败，请点击链接直接打开')
+                        }
+                      }}
+                    >
+                      <Copy className='mr-1 size-3' />
+                      复制验证链接
+                    </Button>
+                  </dd>
+                ) : null}
+              </div>
+            ) : null}
+          </>
         )
       })()}
       <div className='sm:col-span-2 lg:col-span-3'>
@@ -1373,37 +1447,7 @@ function GeminiTerminal({
   )
 }
 
-const TRANSIENT_GEMINI_INVENTORY_ERRORS = new Set([
-  'gemini_host_timeout',
-  'gemini_host_socket_refused',
-  'gemini_host_socket_missing',
-])
-
-export function geminiInventoryOptions() {
-  return queryOptions({
-    queryKey: QUERY_KEY,
-    queryFn: ({ signal }) => api<GeminiInventory>(ROOT, { signal }),
-    placeholderData: keepPreviousData,
-    retry: false,
-    refetchInterval: (query) => {
-      const inventory = query.state.data
-      if (query.state.status === 'error') return 5000
-      if (!inventory?.available) {
-        return inventory?.host_error &&
-          TRANSIENT_GEMINI_INVENTORY_ERRORS.has(inventory.host_error)
-          ? 5000
-          : false
-      }
-      return inventory.environments.some(
-        (environment) =>
-          environment.auth_state === 'authorizing' ||
-          environment.last_inference?.state === 'running'
-      )
-        ? 1500
-        : 5000
-    },
-  })
-}
+export { geminiInventoryOptions }
 
 function GeminiDetails({
   environment,
@@ -2047,16 +2091,26 @@ export function GeminiEnvironments({
     ...geminiProxyOptions,
     enabled: inventory.data?.available === true,
   })
-  const proxyPool = proxies.data?.proxies ?? []
-  const exits = proxyPool.filter((proxy) => isGeminiProxy(proxy))
+  const proxyPool = useMemo(
+    () => proxies.data?.proxies ?? [],
+    [proxies.data?.proxies]
+  )
+  const exits = useMemo(
+    () => proxyPool.filter((proxy) => isGeminiProxy(proxy)),
+    [proxyPool]
+  )
   // Gemini seats per row (`bind_limit_gemini`), counted from this inventory.
   // A new environment is only offered rows with a free seat.
-  const seats = geminiSeats(
-    proxies.data?.config?.bind_limit_gemini,
-    inventory.data?.environments
+  const seats = useMemo(
+    () =>
+      geminiSeats(
+        proxies.data?.config?.bind_limit_gemini,
+        inventory.data?.environments
+      ),
+    [proxies.data?.config?.bind_limit_gemini, inventory.data?.environments]
   )
   const busy = useGeminiBusy()
-  const now = useNow(60_000)
+  const now = useNow(60_000, !isImport)
   const [proxyId, setProxyId] = useState('')
   const [proxyPasteText, setProxyPasteText] = useState('')
   const [authMethod, setAuthMethod] = useState<'oauth' | 'oauth_file'>('oauth')
@@ -2078,6 +2132,8 @@ export function GeminiEnvironments({
   // Environment whose agy CLI login terminal is open inside the import flow.
   const [loginEnvId, setLoginEnvId] = useState<string | null>(null)
   const [deleteId, setDeleteId] = useState<string | null>(null)
+  const [deleteInput, setDeleteInput] = useState('')
+  const deleteInputId = useId()
   const [createdId, setCreatedId] = useState<string | null>(null)
   const [createdDraft, setCreatedDraft] = useState<GeminiOAuthDraft | null>(
     null
@@ -2095,14 +2151,25 @@ export function GeminiEnvironments({
   const environment = inventory.data?.environments.find(
     (item) => item.id === selectedId
   )
+  const boundProxy = useMemo(
+    () =>
+      environment
+        ? (proxyPool.find((item) => item.id === environment.proxy_id) ?? null)
+        : null,
+    [environment, proxyPool]
+  )
   // While an OAuth import is mid-flight/retrying, keep its own seat selectable so
   // retrying with the same proxy or switching to another free proxy both work.
   const retrySeatEnvId =
     isImport && createdDraft && environment?.auth_state !== 'authorized'
       ? createdDraft.id
       : null
-  const openExits = exits.filter((proxy) =>
-    geminiProxyHasSeat(proxy.id, seats, retrySeatEnvId)
+  const openExits = useMemo(
+    () =>
+      exits.filter((proxy) =>
+        geminiProxyHasSeat(proxy.id, seats, retrySeatEnvId)
+      ),
+    [exits, seats, retrySeatEnvId]
   )
 
   // Accounts a batch import would skip for want of a free Gemini seat.
@@ -2410,8 +2477,12 @@ export function GeminiEnvironments({
         await api(`${resource}/crag-license/release`, { method: 'POST' })
       if (action.type === 'sync_subscription')
         await api(`${ROOT}/crag-subscription/sync`, { method: 'POST' })
-      if (action.type === 'delete') await api(resource, { method: 'DELETE' })
+      if (action.type === 'delete') {
+        await api(resource, { method: 'DELETE' })
+        toast.success('已删除 Gemini 环境')
+      }
       setDeleteId(null)
+      setDeleteInput('')
     },
     onSettled: () => client.invalidateQueries({ queryKey: QUERY_KEY }),
   })
@@ -2447,6 +2518,21 @@ export function GeminiEnvironments({
         ) : null}
       </div>
     )
+  const deletingEnvironment = Boolean(
+    deleteId &&
+    operation.isPending &&
+    operation.variables?.type === 'delete' &&
+    operation.variables?.id === deleteId
+  )
+  const deleteTarget = deleteId
+    ? (inventory.data.environments.find((item) => item.id === deleteId) ?? null)
+    : null
+  const deleteIdMatched = Boolean(deleteId) && deleteInput.trim() === deleteId
+  const submitDeleteEnvironment = () => {
+    if (deleteId && deleteIdMatched && !deletingEnvironment) {
+      operation.mutate({ type: 'delete', id: deleteId })
+    }
+  }
   const awaitingRedemption =
     inventory.data.payload_state === 'awaiting_redemption'
   const isCragSubscription = inventory.data.payload_mode === 'crag_subscription'
@@ -2467,17 +2553,14 @@ export function GeminiEnvironments({
             ? '请先兑换 CRAGGemini 内核。'
             : null)
 
-  const boundProxy = environment
-    ? (proxyPool.find((item) => item.id === environment.proxy_id) ?? null)
-    : null
-
   const isOAuthInProgress =
     isImport &&
     authMethod === 'oauth' &&
     Boolean(createdId) &&
     (loginEnvId === createdId ||
       environment?.auth_state !== 'authorized' ||
-      (environment.onboarding != null && environment.onboarding.status !== 'completed'))
+      (environment.onboarding != null &&
+        environment.onboarding.status !== 'completed'))
   const importCompleted =
     isImport &&
     (Boolean(batchImportSummary) || (Boolean(createdId) && !isOAuthInProgress))
@@ -2494,11 +2577,17 @@ export function GeminiEnvironments({
   // Keep the login terminal mounted until the authorized environment is in the
   // cache, so the import summary replaces it without flashing the start form.
   const handleLoggedIn = (updated?: GeminiEnvironment | null) => {
-    if (updated?.onboarding?.status !== 'completed' || updated.id !== loginEnvId) return
+    if (
+      updated?.onboarding?.status !== 'completed' ||
+      updated.id !== loginEnvId
+    )
+      return
     const synced = updated
       ? syncGeminiEnvironment(client, updated)
       : client.invalidateQueries({ queryKey: QUERY_KEY })
-    void synced.finally(() => setLoginEnvId((id) => id === updated.id ? null : id))
+    void synced.finally(() =>
+      setLoginEnvId((id) => (id === updated.id ? null : id))
+    )
   }
 
   const detailAccount =
@@ -2558,14 +2647,16 @@ export function GeminiEnvironments({
                 <Download className='size-4' aria-hidden='true' />
                 导出完整包
               </Button>
-              <VmPackageDialog
-                kind='gemini'
-                vmId={environment.id}
-                open={exportPackId === environment.id}
-                onOpenChange={(open) => {
-                  if (!open) setExportPackId(null)
-                }}
-              />
+              {exportPackId === environment.id ? (
+                <VmPackageDialog
+                  kind='gemini'
+                  vmId={environment.id}
+                  open
+                  onOpenChange={(open) => {
+                    if (!open) setExportPackId(null)
+                  }}
+                />
+              ) : null}
             </>
           ) : null}
           {environment.auth_method === 'oauth' &&
@@ -2698,29 +2789,18 @@ export function GeminiEnvironments({
           >
             停用
           </Button>
-          {deleteId === environment.id ? (
-            <Button
-              type='button'
-              size='sm'
-              variant='destructive'
-              disabled={busy}
-              onClick={() =>
-                operation.mutate({ type: 'delete', id: environment.id })
-              }
-            >
-              确认删除
-            </Button>
-          ) : (
-            <Button
-              type='button'
-              size='sm'
-              variant='outline'
-              disabled={busy}
-              onClick={() => setDeleteId(environment.id)}
-            >
-              删除
-            </Button>
-          )}
+          <Button
+            type='button'
+            size='sm'
+            variant='outline'
+            disabled={busy}
+            onClick={() => {
+              setDeleteId(environment.id)
+              setDeleteInput('')
+            }}
+          >
+            删除
+          </Button>
         </div>
         {environment.auth_method !== 'api_key' && reauthOpen ? (
           <GeminiReauthPanel
@@ -2889,7 +2969,8 @@ export function GeminiEnvironments({
             ) : null}
             {environment &&
             environment.auth_method !== 'api_key' &&
-            (loginEnvId === environment.id || environment.auth_state !== 'authorized') ? (
+            (loginEnvId === environment.id ||
+              environment.auth_state !== 'authorized') ? (
               <div className='space-y-2 border-t pt-3'>
                 {loginEnvId === environment.id ? (
                   <GeminiLogin
@@ -3269,6 +3350,68 @@ export function GeminiEnvironments({
           {detailAccount}
         </GeminiDetails>
       ) : null}
+      <ConfirmDialog
+        open={Boolean(deleteId)}
+        onOpenChange={(open) => {
+          if (!open && !deletingEnvironment) {
+            setDeleteId(null)
+            setDeleteInput('')
+            if (operation.isError && operation.variables?.type === 'delete') {
+              operation.reset()
+            }
+          }
+        }}
+        title={
+          deleteId ? `删除 Gemini 环境 ${deleteTarget?.name || deleteId}` : ''
+        }
+        desc={
+          deleteId
+            ? `将移除环境 ${deleteId}${deleteTarget?.name ? `（${deleteTarget.name}）` : ''} 及其本地 OAuth 凭证、代理座位与调度绑定，操作不可撤销。`
+            : ''
+        }
+        confirmText='删除环境'
+        cancelBtnText='取消'
+        destructive
+        disabled={!deleteIdMatched}
+        isLoading={deletingEnvironment}
+        handleConfirm={submitDeleteEnvironment}
+      >
+        {deleteId ? (
+          <>
+            {operation.isError && operation.variables?.type === 'delete' ? (
+              <GeminiOperationError error={operation.error} />
+            ) : null}
+            <div className='space-y-1.5'>
+              <Label
+                htmlFor={deleteInputId}
+                className='text-xs text-muted-foreground'
+              >
+                输入环境 ID{' '}
+                <code className='font-mono text-foreground'>{deleteId}</code>{' '}
+                确认删除
+              </Label>
+              <Input
+                id={deleteInputId}
+                autoComplete='off'
+                spellCheck={false}
+                placeholder={deleteId}
+                aria-label='确认 ID'
+                value={deleteInput}
+                onChange={(e) => setDeleteInput(e.target.value)}
+                onKeyDown={(event) => {
+                  if (
+                    deleteIdMatched &&
+                    !deletingEnvironment &&
+                    consumeSubmitEnter(event)
+                  ) {
+                    submitDeleteEnvironment()
+                  }
+                }}
+              />
+            </div>
+          </>
+        ) : null}
+      </ConfirmDialog>
     </section>
   )
 }

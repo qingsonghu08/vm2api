@@ -118,23 +118,95 @@ fn num(v: Option<&Value>) -> f64 {
 
 static RE_URL_AUTH: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)([a-z][A-Za-z0-9_+.\-]*://)[^/@\s]+@").expect("re"));
-static RE_BEARER: LazyLock<regex::Regex> =
-    LazyLock::new(|| regex::Regex::new(r"(?i)(bearer\s+)[A-Za-z0-9_.~+/=\-]+").expect("re"));
+static RE_AUTH: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)((?:bearer|basic)\s+)[A-Za-z0-9_.~+/=\-]+").expect("re")
+});
+// A Cookie header is a `;`-separated list of `name=value` pairs, and a pair's value may itself
+// be quoted (RFC 6265 `name="value"`): the whole header value is masked, not just up to the
+// first pair or the first quote (#4635 review P2-3). The key, then [`cookie_value_span`].
+static RE_COOKIE_KEY: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"(?i)\\?["']?(?:set-)?cookie\\?["']?\s*[:=]\s*"#).expect("re")
+});
+// A cookie value without an enclosing quote: plain octets and quoted pair values (`="…"`, or
+// `=\"…\"` inside an escaped JSON string). An apostrophe is a valid cookie octet.
+static RE_COOKIE_BARE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r#"^(?:=\\*"[^"\\\r\n]*\\*"|[^"\r\n\\])+"#).expect("re"));
+// `\\?` before each quote: kernel and upstream errors often embed a body as an escaped JSON
+// string (`\"refresh_token\":\"…\"`); the value stops at the escaping backslash.
 static RE_SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r#"(?i)(["']?(?:[a-z_]*token|api[_-]?key|secret|password|passwd|authorization|cookie|session[_-]?key)["']?\s*[:=]\s*["']?)[^"'\s,;&}]+"#,
+        r#"(?i)(\\?["']?(?:[a-z_]*token|\brt|api[_-]?key|secret|password|passwd|authorization|cookie|session[_-]?key)\\?["']?\s*[:=]\s*\\?["']?)[^"'\s,;&}\\]+"#,
+    )
+    .expect("re")
+});
+// JSON strings may contain whitespace, delimiters and escaped quotes. Process them before
+// the unquoted key/value matcher, including a JSON object embedded in an error string.
+static RE_JSON_PASSWORD: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r#"(?i)(\\?"(?:password|passwd)\\?"\s*:\s*)(?:"(?:[^"\\]|\\.)*"|\\"[^\r\n]*?\\")"#,
     )
     .expect("re")
 });
 static RE_SK: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)(?-u:\b)sk-[A-Za-z0-9_\-]{6,}").expect("re"));
 
-/// `redactSecrets(text)` (slot-recovery.mjs:51).
+/// `redactSecrets(text)` (slot-recovery.mjs:51), masking more than Node: values inside escaped
+/// JSON and every pair of a Cookie header.
 pub fn redact_secrets(text: &str) -> String {
     let t = RE_URL_AUTH.replace_all(text, "${1}***@");
-    let t = RE_BEARER.replace_all(&t, "${1}***");
+    let t = RE_AUTH.replace_all(&t, "${1}***");
+    let t = RE_JSON_PASSWORD.replace_all(&t, "${1}***");
+    let t = redact_cookie_values(&t);
     let t = RE_SECRET.replace_all(&t, "${1}***");
     RE_SK.replace_all(&t, "sk-***").into_owned()
+}
+
+/// Mask the value of every Cookie / Set-Cookie header or field in `text`, keeping the quote it
+/// opens with.
+fn redact_cookie_values(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(m) = RE_COOKIE_KEY.find(rest) {
+        out.push_str(&rest[..m.end()]);
+        let value = &rest[m.end()..];
+        let (open, len) = cookie_value_span(value);
+        out.push_str(open);
+        if len > 0 {
+            out.push_str("***");
+        }
+        rest = &value[open.len() + len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The quote a cookie value opens with (`"`, `'`, or one of them escaped once, as in an escaped
+/// JSON string) and the length of the value after it. A quoted value ends at the same quote not
+/// escaped any further (a quote inside it, around a pair value, is escaped one level deeper) or
+/// at the end of the line; a bare value is [`RE_COOKIE_BARE`].
+fn cookie_value_span(value: &str) -> (&str, usize) {
+    // An apostrophe may start the cookie name and occur again inside its value. There is no
+    // unambiguous closing apostrophe in a raw HTTP header, so mask through the line break.
+    if value.starts_with('\'') {
+        return ("", value.find(['\r', '\n']).unwrap_or(value.len()));
+    }
+    let Some(quote) = ["\\\"", "\\'", "\"", "'"]
+        .into_iter()
+        .find(|q| value.starts_with(q))
+    else {
+        return ("", RE_COOKIE_BARE.find(value).map_or(0, |m| m.end()));
+    };
+    let body = &value[quote.len()..];
+    let line_end = body.find(['\r', '\n']).unwrap_or(body.len());
+    let mut from = 0;
+    while let Some(i) = body[from..line_end].find(quote) {
+        let at = from + i;
+        if !body[..at].ends_with('\\') {
+            return (&value[..quote.len()], at);
+        }
+        from = at + quote.len();
+    }
+    (&value[..quote.len()], line_end)
 }
 
 /// `recordCheck(vm)`.
@@ -544,6 +616,24 @@ pub fn kernel_check(engine: &str, has_credential: bool, health: &Value, internal
             if let Some(st) = health.get("status") {
                 detail.insert("status".into(), st.clone());
             }
+            // #4550: the shared daemon does not know the account, but a live per-slot kernel
+            // serves the slot. Not a failure; show the real mode and the missing registration.
+            if let Some(missing) = health.get("shared_account").and_then(Value::as_str) {
+                let configured = health
+                    .get("configured_mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("shared");
+                detail.insert("configured_mode".into(), json!(configured));
+                detail.insert("shared_account".into(), json!(missing));
+                return check(
+                    "kernel",
+                    LABEL,
+                    "warn",
+                    Some("codex_kernel_per_slot_fallback"),
+                    "Codex 独立内核在线（共享内核中未注册该槽位账号，当前由独立内核服务）".into(),
+                    Some(detail),
+                );
+            }
             return check(
                 "kernel",
                 LABEL,
@@ -561,6 +651,30 @@ pub fn kernel_check(engine: &str, has_credential: bool, health: &Value, internal
                 None,
                 "未导入凭证，Codex 内核按设计暂未激活账号".into(),
                 None,
+            );
+        }
+        if health.get("idle") == Some(&Value::Bool(true)) {
+            let mode = health
+                .get("mode")
+                .and_then(Value::as_str)
+                .unwrap_or("shared");
+            let mut detail = Map::new();
+            detail.insert("mode".into(), json!(mode));
+            if let Some(missing) = health.get("shared_account").and_then(Value::as_str) {
+                detail.insert("shared_account".into(), json!(missing));
+            }
+            let msg = if mode == "shared" {
+                "Codex 槽位尚未注册到共享内核，下一次请求会自动拉起"
+            } else {
+                "Codex 内核当前未运行，下一次请求会自动拉起"
+            };
+            return check(
+                "kernel",
+                LABEL,
+                "warn",
+                Some("codex_kernel_idle"),
+                msg.into(),
+                Some(detail),
             );
         }
         let reason = health
@@ -907,6 +1021,79 @@ fn check_local_egress_helper(project_root: &str, proxy: &Value, ipv6_enabled: bo
     json!({ "ok": true })
 }
 
+/// The Codex kernel fact for [`kernel_check`]: health of the kernel actually serving the slot
+/// ([`crate::codex_supervisor::CodexKernelSupervisor::diagnose_kernel`], read-only). `mode` is the
+/// serving kernel's mode; `configured_mode` / `shared_account` are set when a shared-mode slot the
+/// shared daemon does not know (`404`) is served by a per-slot kernel (#4550).
+pub async fn codex_kernel_health(
+    sup: &crate::codex_supervisor::CodexKernelSupervisor,
+    vm_id: &str,
+) -> Value {
+    codex_kernel_health_with_runtime_socket(sup, vm_id, None).await
+}
+
+/// Like [`codex_kernel_health`], resolving the slot's explicit socket in the same precedence as
+/// inference (`vm.kernel_socket` -> `vm.runtime.codex_kernel_socket`) so an aliased shared socket
+/// is rejected as a per-slot fallback and custom per-slot sockets are probed directly.
+pub async fn codex_kernel_health_for_vm(
+    sup: &crate::codex_supervisor::CodexKernelSupervisor,
+    vm: &Value,
+) -> Value {
+    let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    let runtime_socket = vm
+        .get("kernel_socket")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            vm.pointer("/runtime/codex_kernel_socket")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(Path::new);
+    codex_kernel_health_with_runtime_socket(sup, vm_id, runtime_socket).await
+}
+
+async fn codex_kernel_health_with_runtime_socket(
+    sup: &crate::codex_supervisor::CodexKernelSupervisor,
+    vm_id: &str,
+    runtime_socket: Option<&Path>,
+) -> Value {
+    let d = sup
+        .diagnose_kernel_with_runtime_socket(vm_id, runtime_socket)
+        .await;
+    let h = d.health;
+    let ok = d.healthy
+        && crate::codex_supervisor::is_healthy_health_response(&h)
+        && (d.serving_mode != crate::codex_supervisor::CodexKernelMode::PerSlot
+            || crate::codex_supervisor::is_healthy_per_slot_response(&h, vm_id));
+    let err_msg = h.error.clone().or_else(|| {
+        crate::codex_supervisor::kernel_error_code(&h).or_else(|| {
+            h.json
+                .as_ref()
+                .and_then(|j| j.get("error").and_then(Value::as_str).map(str::to_owned))
+        })
+    });
+    let mut out = json!({
+        "ok": ok,
+        "mode": d.serving_mode.as_str(),
+        "status": h.status,
+        "error": err_msg,
+    });
+    if d.idle {
+        out["idle"] = json!(true);
+    }
+    if let Some(owner) = d.tracked_owner {
+        out["tracked_owner"] = json!(owner.as_str());
+    }
+    if let Some(missing) = d.shared_account_missing {
+        out["configured_mode"] = json!(sup.mode().as_str());
+        out["shared_account"] = json!(missing);
+    }
+    out
+}
+
 /// Gather live container, egress, kernel, and watchdog facts from [`SlotPlane`] and [`HostPlane`]
 /// and produce the full Node-parity diagnosis document (with `checked_at`).
 pub async fn diagnose_slot(
@@ -953,19 +1140,7 @@ pub async fn diagnose_slot(
             .map_or(0, |wd| wd.restarts_in_window(&id));
     }
     if host_codex {
-        let h = host.codex_supervisor.account_health(&id).await;
-        let ok = h.ok && h.json.as_ref().and_then(|j| j.get("ok")) != Some(&Value::Bool(false));
-        let err_msg = h.error.or_else(|| {
-            h.json
-                .as_ref()
-                .and_then(|j| j.get("error").and_then(Value::as_str).map(str::to_owned))
-        });
-        f.kernel_health = json!({
-            "ok": ok,
-            "mode": host.codex_supervisor.mode().as_str(),
-            "status": h.status,
-            "error": err_msg,
-        });
+        f.kernel_health = codex_kernel_health_for_vm(&host.codex_supervisor, vm).await;
     } else if vm2_hostports::host::node_id(vm).is_some() {
         let vm_obj = match &js_vm {
             JsValue::Object(o) => o.clone(),
@@ -1043,19 +1218,7 @@ pub async fn diagnose_slot(
     }
     if !host_codex {
         if engine == "codex" {
-            let h = host.codex_supervisor.account_health(&id).await;
-            let ok = h.ok && h.json.as_ref().and_then(|j| j.get("ok")) != Some(&Value::Bool(false));
-            let err_msg = h.error.or_else(|| {
-                h.json
-                    .as_ref()
-                    .and_then(|j| j.get("error").and_then(Value::as_str).map(str::to_owned))
-            });
-            f.kernel_health = json!({
-                "ok": ok,
-                "mode": host.codex_supervisor.mode().as_str(),
-                "status": h.status,
-                "error": err_msg,
-            });
+            f.kernel_health = codex_kernel_health_for_vm(&host.codex_supervisor, vm).await;
         } else {
             f.kernel_health = host.supervisor.health(vm, 1500).await;
         }
@@ -1091,6 +1254,21 @@ pub async fn diagnose_slot(
 
 #[cfg(test)]
 mod tests {
+
+    /// P2-3 (#4649 review): a single quote is a legal cookie octet (RFC 6265 `cookie-octet`);
+    /// the mask must not stop at it and leave the rest of the value in the clear.
+    #[test]
+    fn redact_secrets_masks_a_cookie_value_past_a_single_quote() {
+        for text in [
+            "Cookie: session=fake-cookie'value-0301; next=fake-cookie-value-0302",
+            "cookie=fake-cookie'value-0301",
+        ] {
+            let shown = redact_secrets(text);
+            for secret in ["value-0301", "fake-cookie-value-0302"] {
+                assert!(!shown.contains(secret), "{text} -> {shown}");
+            }
+        }
+    }
     use super::*;
 
     fn find_check<'a>(doc: &'a Value, id: &str) -> &'a Value {
@@ -1100,6 +1278,163 @@ mod tests {
             .iter()
             .find(|c| c["id"] == id)
             .unwrap()
+    }
+
+    /// P2-3 (#4635 review): Cookie values in quoted form are masked pair by pair, including each
+    /// value quoted on its own (`name="value"`, RFC 6265 `cookie-value = DQUOTE *cookie-octet
+    /// DQUOTE`), where the mask used to stop at the first quote and leak every value.
+    #[test]
+    fn redact_secrets_masks_every_pair_of_a_quoted_cookie() {
+        for text in [
+            r#"Cookie: session="fake-cookie-value-0101"; __Secure-next="fake-cookie-value-0102""#,
+            r#"set-cookie: session="fake-cookie-value-0101"; __Secure-next="fake-cookie-value-0102""#,
+            r#"{\"cookie\":\"session=\\\"fake-cookie-value-0101\\\"; next=\\\"fake-cookie-value-0102\\\"\"}"#,
+            r#"Cookie: "session=fake-cookie-value-0101; __Secure-next=fake-cookie-value-0102""#,
+            r#"cookie="session=fake-cookie-value-0101; __Secure-next=fake-cookie-value-0102""#,
+            r#"{"cookie":"session=fake-cookie-value-0101; __Secure-next=fake-cookie-value-0102"}"#,
+            r#"{\"Cookie\":\"session=fake-cookie-value-0101; __Secure-next=fake-cookie-value-0102\"}"#,
+            r#"Cookie: 'session=fake-cookie-value-0101; __Secure-next=fake-cookie-value-0102'"#,
+        ] {
+            let shown = redact_secrets(text);
+            for secret in ["fake-cookie-value-0101", "fake-cookie-value-0102"] {
+                assert!(!shown.contains(secret), "{text} -> {shown}");
+            }
+        }
+    }
+
+    /// #4550: the five Codex kernel states `kernel_check` must keep apart.
+    #[test]
+    fn codex_kernel_check_tells_per_slot_fallback_from_a_down_kernel() {
+        // 1. Shared account registered and healthy.
+        let c = kernel_check(
+            "codex",
+            true,
+            &json!({ "ok": true, "mode": "shared", "status": 200 }),
+            false,
+        );
+        assert_eq!(c["status"], "ok");
+        assert_eq!(c["code"], Value::Null);
+        assert_eq!(c["detail"]["mode"], "shared");
+
+        // 2. Shared account registered but unhealthy.
+        let c = kernel_check(
+            "codex",
+            true,
+            &json!({ "ok": false, "mode": "shared", "status": 200 }),
+            false,
+        );
+        assert_eq!(c["status"], "error");
+        assert_eq!(c["code"], "codex_kernel_unhealthy");
+
+        // 3. Shared account 404, a live per-slot kernel serves the slot: warn, real mode shown.
+        let c = kernel_check(
+            "codex",
+            true,
+            &json!({
+                "ok": true,
+                "mode": "per-slot",
+                "status": 200,
+                "configured_mode": "shared",
+                "shared_account": "account_unknown",
+            }),
+            false,
+        );
+        assert_eq!(c["status"], "warn");
+        assert_eq!(c["code"], "codex_kernel_per_slot_fallback");
+        assert_eq!(c["detail"]["mode"], "per-slot");
+        assert_eq!(c["detail"]["configured_mode"], "shared");
+        assert_eq!(c["detail"]["shared_account"], "account_unknown");
+        assert!(c["message"].as_str().unwrap().contains("独立内核"));
+
+        // 4. Shared account 404 and no live per-slot kernel: still a failure.
+        let c = kernel_check(
+            "codex",
+            true,
+            &json!({
+                "ok": false,
+                "mode": "shared",
+                "status": 404,
+                "configured_mode": "shared",
+                "shared_account": "account_unknown",
+            }),
+            false,
+        );
+        assert_eq!(c["status"], "error");
+        assert_eq!(c["code"], "codex_kernel_unhealthy");
+
+        // 5. Credentialed, untracked slot with shared 404 and no live per-slot listener -> idle warn.
+        let c = kernel_check(
+            "codex",
+            true,
+            &json!({
+                "ok": false,
+                "idle": true,
+                "mode": "shared",
+                "status": 404,
+                "configured_mode": "shared",
+                "shared_account": "account_unknown",
+            }),
+            false,
+        );
+        assert_eq!(c["status"], "warn");
+        assert_eq!(c["code"], "codex_kernel_idle");
+        assert_eq!(c["detail"]["mode"], "shared");
+        assert_eq!(c["detail"]["shared_account"], "account_unknown");
+
+        // 6. No credential imported: the kernel is not expected to hold the account (skip, never idle).
+        let c = kernel_check(
+            "codex",
+            false,
+            &json!({ "ok": false, "idle": true, "mode": "shared", "status": 404 }),
+            false,
+        );
+        assert_eq!(c["status"], "skip");
+    }
+
+    /// The full document: a per-slot fallback is not the first failure (#4550 repro).
+    #[test]
+    fn codex_per_slot_fallback_does_not_fail_the_diagnosis() {
+        let vm = json!({
+            "id": "vm-example",
+            "status": "running",
+            "platform": "openai",
+            "family": "codex",
+            "codex_kernel": true,
+            "runtime": { "type": "host" },
+            "codex": { "has_access": true, "has_refresh": true, "installation_id": "fixture" },
+            "proxy": { "id": "px-example", "url": "socks5://203.0.113.7:1080" },
+        });
+        let mut f = Facts {
+            engine: "codex".into(),
+            has_credential: true,
+            host_codex: true,
+            egress: json!({ "ok": true }),
+            kernel_health: json!({
+                "ok": true,
+                "mode": "per-slot",
+                "status": 200,
+                "configured_mode": "shared",
+                "shared_account": "account_unknown",
+            }),
+            ..Default::default()
+        };
+        let d = diagnose(&vm, &f, false);
+        let k = find_check(&d, "kernel");
+        assert_eq!(k["code"], "codex_kernel_per_slot_fallback");
+        assert_eq!(d["first_failure"], Value::Null, "{d}");
+        assert_eq!(d["ok"], true);
+
+        f.kernel_health = json!({
+            "ok": false,
+            "mode": "shared",
+            "status": 404,
+            "error": "account_unknown",
+            "configured_mode": "shared",
+            "shared_account": "account_unknown",
+        });
+        let d = diagnose(&vm, &f, false);
+        assert_eq!(find_check(&d, "kernel")["code"], "codex_kernel_unhealthy");
+        assert_eq!(d["first_failure"], "kernel");
     }
 
     #[test]

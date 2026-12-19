@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useId, useState, type ReactNode } from 'react'
 import {
   useMutation,
   useQuery,
@@ -44,6 +44,7 @@ import {
   COMPUTER_SOURCE_OPTIONS,
   claudeComputerFields,
   computerSourceBlockedReason,
+  createLocaleField,
   databaseCountForOs,
 } from '@/features/specs/custom-spec-model'
 import {
@@ -396,20 +397,24 @@ export function useCreateVmDraft({
   const optionsSettled =
     !createOptions.isPending && !placement.preflight.isFetching
   // 仅当用户手动覆盖后又切到明确不支持的目标时清除手动覆盖，不覆盖默认规格继承。
-  if (
-    optionsSettled &&
-    kernelOverride !== null &&
-    kernelOverride !== effectiveKernel
-  ) {
-    setKernelOverride(effectiveKernel)
-  }
-  if (
-    optionsSettled &&
-    dataplaneOverride !== null &&
-    dataplaneOverride !== dataplane
-  ) {
-    setDataplaneOverride(dataplane)
-  }
+  useEffect(() => {
+    if (
+      optionsSettled &&
+      kernelOverride !== null &&
+      kernelOverride !== effectiveKernel
+    ) {
+      setKernelOverride(effectiveKernel)
+    }
+  }, [optionsSettled, kernelOverride, effectiveKernel])
+  useEffect(() => {
+    if (
+      optionsSettled &&
+      dataplaneOverride !== null &&
+      dataplaneOverride !== dataplane
+    ) {
+      setDataplaneOverride(dataplane)
+    }
+  }, [optionsSettled, dataplaneOverride, dataplane])
   const kvmAvail: KvmAvailability = placement.nodeId
     ? kvmAvailabilityFromPreflight({
         fetching: placement.preflight.isFetching,
@@ -489,7 +494,12 @@ export function useCreateVmDraft({
             id,
             ...(typedName ? { name: typedName } : {}),
             kernel: effectiveKernel,
-            locale,
+            // 自定义规格且没手选语言：不发，让规格预设生效（后端：手选 > 预设 > 默认）。
+            ...createLocaleField({
+              source: platform === 'anthropic' ? computerSource : 'builtin',
+              localeOverride,
+              locale,
+            }),
             // 「自动」是纯 UI 哨兵值，不发给后端。
             region: region === VM_REGION_AUTO ? undefined : region,
             // 并发、权重不在创建时定：后端按设置里的全局默认（Claude / OpenAI 各自）填。
@@ -852,8 +862,18 @@ export function CreateVmForm({
       ? 'CRAG Debian 13 仅支持 Claude / CRAG 槽位'
       : (d.cragDisabledReason ?? null))
 
+  const formId = useId()
+  const desktopCheckboxId = `${formId}-desktop`
+
   return (
-    <div className='space-y-5'>
+    <form
+      autoComplete='off'
+      className='space-y-5'
+      onSubmit={(e) => {
+        e.preventDefault()
+        if (!d.create.isPending && !d.blocked) d.create.mutate()
+      }}
+    >
       <Section title='平台' hint='决定槽里跑哪种账号，创建后不能改。'>
         <ChoiceTiles
           label='槽位平台'
@@ -952,8 +972,12 @@ export function CreateVmForm({
           hint='容器轻、快；虚拟机给每个槽一台独立的机器。勾选浏览器桌面会为 Claude 槽创建伴生容器，共享本槽出口；创建后也可在槽位「桌面」页签随时开启或关闭。'
           action={
             d.desktopAllowed ? (
-              <label className='flex cursor-pointer items-center gap-2 text-sm font-normal'>
+              <label
+                htmlFor={desktopCheckboxId}
+                className='flex cursor-pointer items-center gap-2 text-sm font-normal'
+              >
                 <Checkbox
+                  id={desktopCheckboxId}
                   checked={d.desktop}
                   onCheckedChange={(v) => d.setDesktop(v === true)}
                   aria-label='创建时启用浏览器桌面'
@@ -1200,9 +1224,9 @@ export function CreateVmForm({
 
       {variant === 'dialog' && !d.pinnedAfter ? (
         <Section title='创建后'>
-          <Field label='接着做'>
+          <Field label='接着做' htmlFor={`${formId}-after`}>
             <Select value={d.after} onValueChange={d.setAfter}>
-              <SelectTrigger aria-label='创建后'>
+              <SelectTrigger id={`${formId}-after`} aria-label='接着做'>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -1214,7 +1238,7 @@ export function CreateVmForm({
               </SelectContent>
             </Select>
           </Field>
-          {d.wantsExit ? (
+          {d.wantsExit && d.exit.visible ? (
             <CreateExitField exit={d.exit} remote={remote} />
           ) : null}
         </Section>
@@ -1247,19 +1271,19 @@ export function CreateVmForm({
           </p>
         ) : null}
         {onCancel ? (
-          <Button variant='outline' onClick={onCancel}>
+          <Button type='button' variant='outline' onClick={onCancel}>
             取消
           </Button>
         ) : null}
         <Button
-          onClick={() => d.create.mutate()}
+          type='submit'
           disabled={d.create.isPending || d.blocked}
           loading={d.create.isPending}
         >
           {variant === 'flow' ? '创建空槽' : '创建'}
         </Button>
       </div>
-    </div>
+    </form>
   )
 }
 
@@ -1358,10 +1382,18 @@ export function ComputerSourceSection({ d }: { d: CreateVmDraft }) {
   )
 }
 
-function Field({ label, children }: { label: string; children: ReactNode }) {
+function Field({
+  label,
+  htmlFor,
+  children,
+}: {
+  label: string
+  htmlFor?: string
+  children: ReactNode
+}) {
   return (
     <div className='space-y-1.5'>
-      <Label>{label}</Label>
+      <Label htmlFor={htmlFor}>{label}</Label>
       {children}
     </div>
   )

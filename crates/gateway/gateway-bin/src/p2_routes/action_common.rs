@@ -100,11 +100,9 @@ pub(crate) async fn read_decompressed_request_parts(
         match tokio::time::timeout_at(deadline, axum::body::to_bytes(body, body_limit)).await {
             Ok(Ok(b)) => b,
             Ok(Err(e)) => {
-                return Err(localized_error_response(
+                return Err(crate::proxy::body_read_error_response(
                     WireProtocol::OpenAiResponses,
-                    413,
-                    "payload_too_large",
-                    format!("request body error: {e}"),
+                    e,
                 ));
             }
             Err(_) => {
@@ -333,9 +331,14 @@ async fn run_pre_dispatch_gate(
     };
     match dp.pre_dispatch.evaluate(&pre_input).await {
         Ok(PreDispatchDecision::Allow) => Ok((None, None)),
-        Ok(PreDispatchDecision::Downgrade { pool_id, reason }) => {
-            Ok((Some(pool_id.as_pool_id().clone()), Some(reason.to_string())))
-        }
+        Ok(PreDispatchDecision::Downgrade {
+            pool_id,
+            model: _,
+            reason,
+        }) => Ok((
+            pool_id.map(|p| p.as_pool_id().clone()),
+            Some(reason.to_string()),
+        )),
         Ok(PreDispatchDecision::Block {
             http_status,
             code,

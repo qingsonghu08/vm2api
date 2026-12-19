@@ -8,6 +8,8 @@ import {
   mergeProxyVm,
   mergeSeatVm,
   parseSseFrames,
+  patchDashboardVms,
+  patchVmList,
   isLiveSeatQueryKey,
 } from './use-pool-seat-stream'
 
@@ -161,6 +163,71 @@ describe('seat snapshot merge', () => {
       )
       expect(next.seat_sessions).toEqual([updated])
     }
+  })
+
+  it('merges Codex inflight and session_active from snap.codex_seats without clobbering seats_*', () => {
+    const codexVm = {
+      id: 'vm-c1',
+      platform: 'openai',
+      seats_max: null,
+      seats_used: null,
+      seat_sessions: null,
+      inflight: 0,
+      queue_depth: 0,
+      session_active: 0,
+      sessions: { active: 0, max: 6 },
+      schedule_rank: null,
+      schedule_rank_reason: null,
+    } as Vm
+    const codexSnap: PoolSeatSnapshot = {
+      seats: {},
+      codex_seats: {
+        'vm-c1': {
+          seats_used: 3,
+          seats_max: 6,
+          queue_depth: 1,
+          inflight: 4,
+          schedule_rank: 1,
+          schedule_rank_reason: 'eligible',
+          availability_state: 'available',
+          restricted: true,
+          restrict_reasons: ['concurrency_full'],
+        },
+      },
+      global_queue_depth: 1,
+      queue_max: 50,
+      ts: 2,
+    }
+    const next = mergeSeatVm(codexVm, codexSnap)
+    expect(next).toMatchObject({
+      inflight: 4,
+      queue_depth: 1,
+      session_active: 3,
+      sessions: { active: 3, max: 6 },
+      schedule_rank: 1,
+      schedule_rank_reason: 'eligible',
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons: ['concurrency_full'],
+      seats_max: null,
+      seats_used: null,
+      seat_sessions: null,
+    })
+    // Same snapshot keeps object identity.
+    expect(mergeSeatVm(next, codexSnap)).toBe(next)
+    // Legacy snapshot without codex_seats does not wipe Codex counts.
+    expect(mergeSeatVm(next, snap({}))).toBe(next)
+    // Empty codex_seats snapshot resets active counts to 0 while keeping seats_* null.
+    const idle = mergeSeatVm(next, { ...codexSnap, codex_seats: {} })
+    expect(idle).toMatchObject({
+      inflight: 0,
+      queue_depth: 0,
+      session_active: 0,
+      sessions: { active: 0, max: 6 },
+      seats_max: null,
+      seats_used: null,
+      seat_sessions: null,
+    })
   })
 })
 
@@ -342,4 +409,137 @@ it('merges live gemini_seats SSE updates onto GeminiEnvironment and preserves id
   expect(updated.restricted).toBe(true)
   expect(updated.restrict_reasons).toEqual(['seats_full'])
   expect(mergeGeminiEnvironmentSeat(updated, frame)).toBe(updated)
+})
+
+describe('patchVmList & patchDashboardVms reference stability', () => {
+  it('returns the exact previous list and dashboard objects when an SSE frame changes nothing', () => {
+    const vms = Array.from({ length: 80 }, (_, idx) => ({
+      id: `vm-${idx + 1}`,
+      seats_max: 4,
+      seats_used: 1,
+      queue_depth: 0,
+      inflight: 1,
+      schedule_rank: idx,
+      schedule_rank_reason: 'eligible',
+      seat_sessions: [],
+    })) as Vm[]
+    const seats: PoolSeatSnapshot['seats'] = Object.fromEntries(
+      vms.map((vm, idx) => [
+        vm.id,
+        {
+          seats_used: 1,
+          seats_max: 4,
+          queue_depth: 0,
+          inflight: 1,
+          schedule_rank: idx,
+          schedule_rank_reason: 'eligible',
+          sessions: [],
+        },
+      ])
+    )
+    const mainPools = {
+      anthropic: {
+        main_pool: 'anthropic' as const,
+        pool_id: 'pool-a',
+        strategy: 'balanced' as const,
+        available_count: 80,
+        unrestricted_count: 80,
+        restricted_count: 0,
+        unavailable_count: 0,
+        queue_depth: 0,
+        queue_max: 50,
+      },
+    }
+    const prevList = {
+      items: vms,
+      pool_queue: { global_queue_depth: 0, queue_max: 50 },
+      main_pools: mainPools,
+    }
+    const prevDashboard = { vms }
+    const sameFrame: PoolSeatSnapshot = {
+      seats,
+      global_queue_depth: 0,
+      queue_max: 50,
+      main_pools: {
+        anthropic: { ...mainPools.anthropic },
+      },
+      ts: 100,
+    }
+
+    const nextList = patchVmList(
+      prevList,
+      (vm) => mergeSeatVm(vm, sameFrame),
+      sameFrame
+    )
+    const nextDashboard = patchDashboardVms(prevDashboard, (vm) =>
+      mergeSeatVm(vm, sameFrame)
+    )
+
+    expect(nextList).toBe(prevList)
+    expect(nextList?.items).toBe(prevList.items)
+    expect(nextDashboard).toBe(prevDashboard)
+  })
+
+  it('replaces only changed VM items while keeping unchanged item references intact', () => {
+    const vm1 = {
+      id: 'vm-1',
+      seats_max: 4,
+      seats_used: 1,
+      queue_depth: 0,
+      inflight: 1,
+      schedule_rank: 0,
+      schedule_rank_reason: 'eligible',
+      seat_sessions: [],
+    } as Vm
+    const vm2 = {
+      id: 'vm-2',
+      seats_max: 4,
+      seats_used: 0,
+      queue_depth: 0,
+      inflight: 0,
+      schedule_rank: 1,
+      schedule_rank_reason: 'eligible',
+      seat_sessions: [],
+    } as Vm
+    const prevList = {
+      items: [vm1, vm2],
+      pool_queue: { global_queue_depth: 0, queue_max: 50 },
+    }
+    const changedFrame: PoolSeatSnapshot = {
+      seats: {
+        'vm-1': {
+          seats_used: 1,
+          seats_max: 4,
+          queue_depth: 0,
+          inflight: 1,
+          schedule_rank: 0,
+          schedule_rank_reason: 'eligible',
+          sessions: [],
+        },
+        'vm-2': {
+          seats_used: 2,
+          seats_max: 4,
+          queue_depth: 1,
+          inflight: 2,
+          schedule_rank: 1,
+          schedule_rank_reason: 'eligible',
+          sessions: [],
+        },
+      },
+      global_queue_depth: 0,
+      queue_max: 50,
+      ts: 101,
+    }
+
+    const nextList = patchVmList(
+      prevList,
+      (vm) => mergeSeatVm(vm, changedFrame),
+      changedFrame
+    )
+    expect(nextList).not.toBe(prevList)
+    expect(nextList?.items[0]).toBe(vm1)
+    expect(nextList?.items[1]).not.toBe(vm2)
+    expect(nextList?.items[1].seats_used).toBe(2)
+    expect(nextList?.pool_queue).toBe(prevList.pool_queue)
+  })
 })

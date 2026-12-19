@@ -6,7 +6,9 @@ import { describe, expect, it, vi } from 'vitest'
 import { LogsPane } from './logs-pane'
 import { SETTINGS_NAV_GROUPS, settingsTabId } from './navigation'
 import { OpenaiPane } from './openai-pane'
+import { PersonaTemplateEditor, VarsHint } from './persona-editors'
 import { PoolLivePanel } from './pool-live-panel'
+import { PoolPane } from './pool-pane'
 import { ProtocolPane } from './protocol-pane'
 import { PlatformAccountList } from './quota-controls'
 import { QuotaTierPane, RequestSizePane } from './quota-tier-pane'
@@ -39,6 +41,12 @@ import {
   validateLoggingDraft,
   validateRedactionDraft,
 } from './routing-draft'
+import {
+  ChipGroup,
+  DraftIntInput,
+  SliderSetting,
+  handleRovingKeyDown,
+} from './scheduler-controls'
 import { SettingsNav } from './settings-nav'
 import { StickyPane } from './sticky-pane'
 import { ThinkingSignaturesPane } from './thinking-signatures-pane'
@@ -90,9 +98,6 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
     expect(
       defaultHtml.match(/role="switch"[^>]*aria-checked="false"/g)
     ).toHaveLength(3)
-    expect(
-      defaultHtml.match(/role="radio"[^>]*aria-checked="true"/g)
-    ).toHaveLength(1)
     expect(defaultHtml).toContain('实时示范：当前设置下思考签名是否存在')
     expect(defaultHtml).toContain('已移除 signature')
     expect(defaultHtml).toContain('已移除 thoughtSignature')
@@ -101,7 +106,7 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
       compatibility: {
         preserve_thinking_signatures: false,
         craggemini_preserve_thought_signatures: true,
-        crag_drop_foreign_thinking: 'off',
+        crag_drop_foreign_thinking: 'foreign_only',
         count_tokens: true,
       },
       failover: { signature_repair: true, max_same_account_retries: 2 },
@@ -119,11 +124,10 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
     expect(html).toMatch(
       /data-state="checked"[^>]*aria-label="思考签名自动修复"/
     )
-    expect(html).toContain('旧版 Node：CRAG 丢弃外来 thinking')
+    expect(html).not.toContain('旧版 Node：CRAG 丢弃外来 thinking')
     for (const patch of [
       { preserve_thinking_signatures: true },
       { craggemini_preserve_thought_signatures: false },
-      { crag_drop_foreign_thinking: 'foreign_only' },
     ]) {
       const draft = {
         ...server,
@@ -149,6 +153,7 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
     const saved = buildRoutingSavePayload(protocol, server).body.compatibility
     expect(saved).not.toHaveProperty('preserve_thinking_signatures')
     expect(saved).not.toHaveProperty('craggemini_preserve_thought_signatures')
+    expect(saved).toHaveProperty('crag_drop_foreign_thinking', 'foreign_only')
   })
 
   it('derives the visible navigation from the route and reports changes across scopes', () => {
@@ -974,6 +979,9 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
         rpm: false,
         sessions: false,
       },
+      gemini: {
+        strategy: false,
+      },
     })
 
     // Editing only codex.quota.max_sessions must ONLY flip openai.sessions
@@ -998,6 +1006,9 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
         concurrency: false,
         rpm: false,
         sessions: true,
+      },
+      gemini: {
+        strategy: false,
       },
     })
 
@@ -1035,6 +1046,9 @@ describe('P3-02: per-card pending badges reflect only the edited card slice', ()
         concurrency: false,
         rpm: false,
         sessions: false,
+      },
+      gemini: {
+        strategy: false,
       },
     })
 
@@ -1455,6 +1469,63 @@ describe('3-pool scheduling strategies (balanced | fill | cache_first) & live ma
       ).strategy
     ).toBe('balanced')
 
+    // Clearing Gemini strategy back to inherit emits explicit null, flips gemini.strategy pending, and marks Gemini tab dirty
+    const geminiOverrideServer = {
+      ...server,
+      gemini: { pool: { strategy: 'cache_first', accounts_per_daemon: 50 } },
+    }
+    const geminiResetDraft = {
+      ...geminiOverrideServer,
+      gemini: { pool: { strategy: null, accounts_per_daemon: 50 } },
+    }
+    expect(
+      computePendingCards(geminiResetDraft, geminiOverrideServer).gemini
+        .strategy
+    ).toBe(true)
+    expect(
+      dirtySettingsTabLabels(geminiResetDraft, geminiOverrideServer)
+    ).toContain('Gemini')
+    const { body: geminiResetBody } = buildRoutingSavePayload(
+      geminiResetDraft,
+      geminiOverrideServer
+    )
+    expect(
+      (
+        (geminiResetBody.gemini as Record<string, unknown>).pool as Record<
+          string,
+          unknown
+        >
+      ).strategy
+    ).toBeNull()
+
+    // Inheriting on both draft (null / '' / 'inherit') and server (null / omitted) keeps gemini.strategy clean
+    const geminiBothInherit = computePendingCards(
+      { ...server, gemini: { pool: { strategy: 'inherit' } } },
+      { ...server, gemini: { pool: { strategy: null } } }
+    )
+    expect(geminiBothInherit.gemini.strategy).toBe(false)
+
+    // Setting explicit override from null server marks gemini.strategy dirty and preserves value
+    const geminiSetDraft = {
+      ...server,
+      gemini: { pool: { strategy: 'fill', accounts_per_daemon: 50 } },
+    }
+    const geminiNullServer = {
+      ...server,
+      gemini: { pool: { strategy: null, accounts_per_daemon: 50 } },
+    }
+    expect(
+      computePendingCards(geminiSetDraft, geminiNullServer).gemini.strategy
+    ).toBe(true)
+    expect(
+      (
+        (
+          buildRoutingSavePayload(geminiSetDraft, geminiNullServer).body
+            .gemini as Record<string, unknown>
+        ).pool as Record<string, unknown>
+      ).strategy
+    ).toBe('fill')
+
     const openaiHtml = renderToStaticMarkup(
       <QueryClientProvider client={new QueryClient()}>
         <OpenaiPane
@@ -1603,5 +1674,177 @@ describe('3-pool scheduling strategies (balanced | fill | cache_first) & live ma
     expect(html).toContain('不可用 2')
     expect(html).toContain('可用 3')
     expect(html).toContain('可用 2（含受限 1）')
+  })
+
+  it('wires all four LogsPane SettingRow labels to their SelectTrigger and BoundedLogIntInput controls', () => {
+    const html = renderToStaticMarkup(
+      <LogsPane
+        value={{
+          mode: 'normal',
+          retain_days: 7,
+          debug_retain_days: 3,
+          max_mb: 2048,
+        }}
+        onChange={() => undefined}
+      />
+    )
+    const labels = [
+      ...html.matchAll(/<label[^>]*for="([^"]+)"[^>]*>([^<]+)<\/label>/g),
+    ]
+    expect(labels.map((m) => m[2])).toEqual([
+      '记录模式',
+      '保留天数',
+      'Debug 保留天数',
+      'Debug 载荷上限 (MiB)',
+    ])
+    for (const [, targetId] of labels) {
+      expect(html).toContain(`id="${targetId}"`)
+    }
+  })
+
+  it('wires SliderSetting thumb id/labelledby, ChipGroup roving tabIndex, and handleRovingKeyDown arrows', () => {
+    const sliderHtml = renderToStaticMarkup(
+      <SliderSetting
+        id='slider-test'
+        label='测试阈值'
+        value={30}
+        min={10}
+        max={60}
+        format={(v) => `${v}s`}
+        onChange={() => {}}
+      />
+    )
+    expect(sliderHtml).toContain('id="slider-test-label"')
+    expect(sliderHtml).toMatch(
+      /data-slot="slider-thumb"[^>]*id="slider-test"[^>]*aria-labelledby="slider-test-label"/
+    )
+
+    const chipHtml = renderToStaticMarkup(
+      <ChipGroup
+        label='模式选择'
+        value='b'
+        options={[
+          ['a', '选项 A'],
+          ['b', '选项 B'],
+          ['c', '选项 C'],
+        ]}
+        onChange={() => {}}
+      />
+    )
+    expect(chipHtml).toContain('role="radiogroup"')
+    expect(chipHtml).toMatch(
+      /aria-checked="true"[^>]*tabindex="0"|tabindex="0"[^>]*aria-checked="true"/
+    )
+    expect(chipHtml).toMatch(
+      /aria-checked="false"[^>]*tabindex="-1"|tabindex="-1"[^>]*aria-checked="false"/
+    )
+
+    const selected: string[] = []
+    const focusFirst = vi.fn()
+    const focusLast = vi.fn()
+    const mkEvent = (key: string) =>
+      ({
+        key,
+        preventDefault: vi.fn(),
+        currentTarget: {
+          closest: () => ({
+            querySelectorAll: () => [
+              { focus: focusFirst },
+              { focus: vi.fn() },
+              { focus: focusLast },
+            ],
+          }),
+        },
+      }) as unknown as React.KeyboardEvent<HTMLElement>
+
+    const evRight = mkEvent('ArrowRight')
+    handleRovingKeyDown(evRight, ['a', 'b', 'c'], 1, (v) => selected.push(v))
+    expect(evRight.preventDefault).toHaveBeenCalled()
+    expect(selected[0]).toBe('c')
+    expect(focusLast).toHaveBeenCalled()
+
+    const evWrap = mkEvent('ArrowLeft')
+    handleRovingKeyDown(evWrap, ['a', 'b', 'c'], 0, (v) => selected.push(v))
+    expect(selected[1]).toBe('c')
+  })
+
+  it('renders VarsHint as a definition list, binds PersonaBlockCard switches, and secures QuotaTierPane & PoolPane controls', () => {
+    const varsHtml = renderToStaticMarkup(
+      <VarsHint vars={[['billing', '账单占位']]} />
+    )
+    expect(varsHtml).toContain('<dl')
+    expect(varsHtml).toContain('{{billing}}')
+    expect(varsHtml).toContain('账单占位')
+    expect(varsHtml).not.toContain('title="账单占位"')
+
+    const editorHtml = renderToStaticMarkup(
+      <PersonaTemplateEditor
+        text='[{"id":"b1","type":"text","text":"hi"}]'
+        blocks={[{ id: 'b1', type: 'text', text: 'hi' }]}
+        hasErrors={false}
+        onTextChange={() => {}}
+        onBlocksChange={() => {}}
+      />
+    )
+    expect(editorHtml).toContain('border-destructive/45')
+    expect(editorHtml).toMatch(/<label[^>]*for="[^"]+-hide"[^>]*>遮罩<\/label>/)
+    expect(editorHtml).toMatch(/<label[^>]*for="[^"]+-drop"[^>]*>空丢<\/label>/)
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const poolHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <PoolPane
+          pool={{ strategy: 'balanced', idle_first_window_seconds: 15 }}
+          failover={{}}
+          inference={{}}
+          onPoolChange={() => {}}
+          onFailoverChange={() => {}}
+          onInferenceChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    const quotaHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <QuotaTierPane
+          tiers={{}}
+          quota={{}}
+          onChange={() => {}}
+          onQuotaChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    qc.clear()
+    expect(poolHtml).toContain('会话占位容量')
+    expect(poolHtml).toContain('排队等待')
+    expect(poolHtml).toContain('min-h-11')
+
+    const draftInputHtml = renderToStaticMarkup(
+      <DraftIntInput
+        id='pool-idle-first-window'
+        min={0}
+        max={86400}
+        fallback={0}
+        value={15}
+        onCommit={() => {}}
+      />
+    )
+    expect(draftInputHtml).toContain('id="pool-idle-first-window"')
+    expect(draftInputHtml).toContain('value="15"')
+
+    expect(quotaHtml).toContain('每日新会话闸门')
+    expect(quotaHtml).toContain('min-h-11')
+
+    const reqSizeHtml = renderToStaticMarkup(
+      <RequestSizePane
+        failover={{}}
+        maxBodyMib={16}
+        onFailoverChange={() => {}}
+      />
+    )
+    expect(reqSizeHtml).toContain(
+      '<legend class="sr-only">请求体上限设置</legend>'
+    )
   })
 })

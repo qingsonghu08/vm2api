@@ -1,5 +1,60 @@
 # Changelog
 
+## 2.0.232 — 2026-12-19
+
+- **修复风控重复请求对多步工具循环的误拦**（#4659）：重复请求检测改为对完整规范化会话状态（含工具调用/结果、`previous_response_id` 与附件）计算指纹，正常 Agent 多步工具循环和多轮对话不再被误拦，同时保留对真实高频刷请求与死循环重试的拦截并豁免主密钥与白名单密钥。
+- **对齐 CRAGGemini 0.6.49 与原版 AGY 1.6.0，一键安装/升级自动联动升级 AGY**（#4646）：改为原版免补丁钉选官方 `agy 1.6.0` 并保留 `1.5.x` 回退项；一键安装、一键升级与宿主维护脚本会自动读取 CRAGGemini 载荷清单，宿主机旧版 `agy` 低于载荷要求时自动校验并原子升级。
+- **CRAG 升级到 6.0.36，网关 Claude Code 协议上限提至 2.1.348**（#4653、#4658）：CRAG 6.0.36 引入纯内存 SHM 通道与 `count_tokens` 对齐（零密钥轮换，内嵌 Claude Code 仍为 `2.1.337`）；网关放行并兼容至 Claude Code `2.1.348` 协议能力。
+- **VM 与 Google 列表大数据量前后端提速**（#4650、#4662）：新增账单与惩罚并发索引、重写计费分桶查询，并消除前端超 50 条槽位时的整页频繁重渲与冗余轮询。
+- **Google 系统提示词支持按档遮罩并扣减计费用量**（#4654）：`zero` 与 `official_full` 档位可独立配置遮罩网关注入的系统提示词正文，并同步扣减响应、计费与用量日志中的对应 Token（默认关闭，改开关热生效）。
+- **Codex 额度读数按账号/窗口/字段统一合并**（#4660、#4661）：补齐并发写入保护、锁内合并与错误脱敏，修复重启与多路径探测下的额度串写与旧值覆盖。
+- **Codex 额度同毫秒排序、换号隔离与未来积分高水位持久化**（#4663）：重启与批写路径按字段保留同毫秒已提交的被动读数，换号写入时按账号校验并清除旧限制元数据，同时持久化恢复未来 credits 高水位。
+- **Web 面板全站交互统一与加载瘦身**（#4640、#4641、#4642、#4644、#4656、#4657）：补齐槽位、设置、日志、总览及公共组件的按钮层级、危险操作二次确认与键盘可达性，模型厂商图标改为按需加载，并优化产物分包减少碎片请求。
+- **升级说明**：本次新增 1 个并发建索引数据库迁移（`041_billing_split_and_penalty_indexes_notx.sql`），启动时自动平滑执行、无锁表风险；CRAG 默认载荷升级至 `payload-2026.12.19-crag-6.0.36`；CRAGGemini 已对齐 `payload-2026.12.19-gemini-0.6.49` 与原版 `agy 1.6.0`，升级 Gemini 载荷时可由新版脚本自动联动升级 `agy`。
+
+## 2.0.231 — 2026-12-19
+
+- **CRAG 升级到 6.0.35**（#4643）：清单能力与客户端工作目录对齐，补齐 `# Memory` 路径映射，配合上一版网关修复让跨系统 Claude Code 记忆目录彻底对得上客户端。Claude Code 仍钉选 `2.1.337`，密钥未轮换。
+- **三级风控闭环与动态规则自动回填**（#4625）：完善前置硬规则、语义审查与封禁阶梯，上游策略拦截可快慢双通道自动提炼并热回填动态规则，风控控制台升级为三视图管理。
+- **新增插件系统与 OpenAI 降级自动检测**（#4627）：控制面支持插件管理与定时巡检，内置 OpenAI 降级探测插件（默认关闭，开启后连续降级可自动切换健康代理、重置调度等级并刷新额度），VM 列表和详情页同步显示降级徽章。
+- **总览、设置与 VM 页首屏提速减请求**（#4604、#4611、#4612）：设置页首屏 JS 体积大降约 44%，总览页修掉超级管理员反复 403 弹窗和高频轮询，VM 详情页去掉隐藏页签的 4 个冗余首屏请求并消除切时间窗闪烁。
+- **面板操作规范与无障碍体验统一**（#4614、#4616）：模型、密钥、API 渠道、用户、系统设置、风控审计、内核、账号生命周期与登录页统一按钮层级、危险操作二次确认和键盘/读屏可达性。
+- **重启槽位不再卡在「不可调度」**（#4629）：运行中的槽位重启后会自动恢复可调度，不再永久残留停机标记；重启前原本手动关闭调度的槽位会继续保持关闭。
+- **Codex 额度排序、积分同步与并发刷新更稳**（#4635、#4639、#4649）：按真实采样时间比较新旧读数，重启恢复和并发刷新不再用旧样本盖掉新额度或旧积分，新配槽位也能及时写入调度器。
+- **Rust 数据面严格执行 GPT 生图模型禁用策略**（#4632）：在面板禁用某个 GPT 生图模型后，不仅列表隐藏，所有生图/编辑接口和快照别名也会同步拦截，不再被绕过调用。
+- **升级说明**：本次包含 2 个增量数据库迁移（插件表与动态风控规则表），升级时自动执行、兼容平滑升级；CRAG 已更新至 `payload-2026.12.19-crag-6.0.35`（按需滚动更新 CRAG 槽位内核）；CRAGGemini 维持 `0.6.48`（AGY `1.5.x`）。
+
+## 2.0.230 — 2026-12-19
+
+- **KVM 槽位能造出真正的 macOS 电脑**（#4630）：kin-computer 升级后，KVM + macOS 槽会拿到完整的 Mac 身份（机型、序列号、固件，以及 `sw_vers`、`sysctl`、`ioreg` 等命令的输出），不再悄悄退回 Linux。Docker 的 macOS 槽也可以选 Apple 芯片或 Intel，并支持自定义电脑规格和真机库。现有 Linux、Windows 槽的身份完全不变。
+- **调度策略真正生效**（#4626）：平衡、填充、缓存优先三种策略不再被「剩余额度最多」抢先，新会话不会再挤到同一个账号上。Gemini 和新建的命名池默认「跟随全局」，改全局策略对它们也生效。
+- **新增 Gemini Helium 模型**（#4628）：Gemini 账号可以用 `gemini-helium`（别名 `gemini-4-helium`），支持五档思考强度，自带计价。已有部署会自动补上这个模型，不覆盖自定义修改。
+- **冷启动的 Claude 槽不再一直卡在「额度用尽」**（#4623）：上游拒绝 5H 却没给重置时间时，等待结束后槽位会自动回到调度，不用再手动刷新。
+- **CRAG 槽的工作目录和记忆目录对得上客户端**（#4622）：网关能及时识别 CRAG 健康检查上报的新能力，不再因读到旧清单而丢掉调用方工作目录；跨系统的 Claude Code 槽会把槽内路径映射回客户端路径，不再把槽内路径漏给客户端。
+- **Codex 槽诊断不会被别的内核蒙混过关**（#4624）：没有共享 socket 时也会校验内核确实属于本槽；诊断和推理用同一套规则找内核地址，配错的槽不会再被当成健康。
+- **自定义电脑规格校验更严**（#4617）：模板没写最低 macOS 版本时，按机型的真实下限检查；字段名和值一样过敏感信息筛查；建槽中途取消或失败会干净回滚；规格库损坏时不能再被读取或清空。
+- **号池、代理、集群、计费、统计、规格页操作统一**（#4615、#4618）：按钮层级一致，危险操作要二次确认，键盘和读屏都能操作，正在编辑的内容不会被刷新冲掉。
+- **升级说明**：槽位载荷换成 `payload-2026.12.19-kin-computer-3`，只换了 kin-computer，镜像启动时会自动刷新 `bin/kin-computer`。已建好的槽保持原身份；想让已有的 KVM macOS 槽变成真 Mac，需要重建它的电脑。CRAG 仍为 `6.0.34`，CRAGGemini 仍为 `0.6.48`。无数据库迁移，无破坏性变更。
+
+## 2.0.229 — 2026-12-19
+
+- **Gemini accounts flagged for Google verification now show the verification link** (#4594): when Google returns 403 `VALIDATION_REQUIRED`, the verification or appeal link comes all the way through to the panel and the error response, so you no longer see only a generic error or a stale "available" status.
+- **Bare refresh tokens from AGY unified login import correctly** (#4600, Fixes #4392): a refresh token with no account-type fields is no longer misidentified as a GCP account and rejected by AGY with "not logged in". The panel no longer insists the cause is always `invalid_grant`.
+- **wrap Claude slots update 5H/7D quota automatically** (#4602, Fixes #4590): quota headers reported inside the stream are now read in, so the panel no longer shows "pending refresh" after a reset with the default config. Kernels already deployed need no upgrade.
+- **Codex slot in-flight counts and status are accurate** (#4585, #4586, #4601): the account card's live in-flight count no longer reads 0. After re-importing credentials, refreshing, or a successful request, the old `oauth_revoked` red box clears. In shared mode, falling back to a healthy standalone kernel is no longer misreported as `codex_kernel_down`.
+- **Stopped Codex slots no longer join scheduling** (#4466): this avoids repeated `account_unknown` failures and pointless failover. Wait times in the logs are split into queueing and scheduling, with no double counting.
+- **Panel device-ban list and "safely passed" counts are accurate** (#4580): permanent bans no longer drop out of the list after 60 minutes. JEV pass decisions are recorded, so "safely passed" no longer stays at 0. Requests that were downgraded and let through are no longer counted as blocked.
+- **Clearer 400 messages** (#4596, #4587): when the upstream returns 400 and the session is not blocked, the message no longer says "the session has been blocked", including with commercial notices enabled. Oversized request bodies return 413 `invalid_request_error`, and a client disconnecting mid-request returns 400 instead of being misreported as 413.
+- **More reliable Responses WebSocket conversations** (#4587): frames over 16 MiB no longer silently drop the connection. Previous history is not concatenated twice. After a reconnect you can continue with `previous_response_id` and the first turn's context is not lost.
+- **Codex short overloads retry on the same slot** (#4587): when the upstream returns `server_is_overloaded`, the gateway switches to a backup slot if one exists. On a single-slot or small pool it retries the same slot up to 2 times, and no longer triggers a 30-second ban. TTFT in scheduling stats counts only the first byte of the current hop.
+- **Gateway memory no longer keeps growing** (#4584): `previous_response_id` long-conversation caches and pending observability buffers now have total and per-entry size caps. Frequent Codex quota write-backs no longer cause a topology refresh storm, and in the container the glibc allocator returns free memory regularly. In load tests, peak memory dropped from near OOM to about 300 MiB.
+- **Custom computer specs and the shared computer database are more robust** (#4591, #4606, #4603): imports validate field completeness and reject keys, MACs and UUIDs. If slot creation or reset fails partway it rolls back cleanly, and a slot whose container is already destroyed is marked stopped and unschedulable instead of staying `running`. Pinned copies follow the slot through the trash and restore.
+- **Codex quota readings are not overwritten by stale values** (#4598): a probe reading no longer overwrites a newer passive one, windows are classified correctly, readings recover after restart or promotion, and kernel error messages are redacted.
+- **Panel experience and safety** (#4605, #4607, #4609, #4610, #4608): dangerous actions now all require a second confirmation and can't be submitted twice. Drafts are no longer lost and number inputs can be cleared and retyped. The subscription page no longer goes blank. The logs page loads its first screen faster. Static pages use 304 negotiation and serve precompressed files. Buttons and focus states have more consistent accessibility.
+- **Other fixes** (#4595, #4597): CJK text and emoji in `/v1/completions` streaming output are no longer garbled. During tier bulk-apply, slots that fail to write are counted as skipped and no longer overwrite their linked accounts.
+- **Gateway and test code split up** (#4583, #4588, #4589, #4581): oversized files were split into smaller modules by responsibility; behaviour is unchanged.
+- **Upgrade notes**: CRAG stays on `payload-2026.12.18-crag-6.0.34` and CRAGGemini stays on `0.6.48`. No new database migrations and no breaking changes. Standard seamless upgrade.
+
 ## 2.0.228 — 2026-12-18
 
 - **CRAG 升级到 6.0.34**（#4571）：macOS 槽位里常驻的 Claude Code 和遥测会按 macOS 呈现，不再露出 Linux 痕迹；不会再导出镜像里没有的语言环境。Claude Code 仍为 2.1.337，密钥未轮换。

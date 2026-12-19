@@ -1075,6 +1075,7 @@ pub struct GatewaySlotCredRuntime {
     pub gateway_store: Arc<gateway_store::GatewayStore>,
     pub resync_wake: Option<Arc<Notify>>,
     pub supplier_tags: Arc<SupplierTagStore>,
+    codex_per_slot_refresher: Option<Arc<crate::wiring::CodexPerSlotRefresher>>,
     pkce_sessions: Mutex<HashMap<String, CodexPkceSession>>,
     #[cfg(test)]
     token_url_override: Mutex<Option<String>>,
@@ -1101,10 +1102,19 @@ impl GatewaySlotCredRuntime {
             gateway_store,
             resync_wake,
             supplier_tags,
+            codex_per_slot_refresher: None,
             pkce_sessions: Mutex::new(HashMap::new()),
             #[cfg(test)]
             token_url_override: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn with_codex_per_slot_refresher(
+        mut self,
+        refresher: Arc<crate::wiring::CodexPerSlotRefresher>,
+    ) -> Self {
+        self.codex_per_slot_refresher = Some(refresher);
+        self
     }
 
     #[cfg(test)]
@@ -1299,7 +1309,7 @@ impl GatewaySlotCredRuntime {
     /// resync so the revoked slot is removed from scheduling immediately.
     fn mark_codex_grant_dead(&self, vm_id: &str, detail_msg: &str, upstream_status: Option<u16>) {
         let now_ms = CpRoutesState::now_ms();
-        let now_iso = CpRoutesState::now_iso();
+        let now_iso = vm2_store::jscompat_local::iso_from_ms(now_ms);
         let truncated = vm2_slot::schedule_state::js_slice_prefix(
             if detail_msg.trim().is_empty() {
                 "oauth_revoked"
@@ -1380,6 +1390,30 @@ impl GatewaySlotCredRuntime {
             rec.set("updated_at", JsValue::String(now_iso.clone()));
             Patch::Mutated
         });
+
+        let store = Vm2Store::from_gateway(&self.gateway_store);
+        let vm_id_owned = vm_id.to_owned();
+        let now_iso_owned = now_iso.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                match store
+                    .codex_slot_runtime()
+                    .set_refresh_error(&vm_id_owned, "oauth_revoked", &now_iso_owned)
+                    .await
+                {
+                    Ok(c) => {
+                        let _ = c.publish(store.cache().as_ref());
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            vm_id = %vm_id_owned,
+                            error = %e,
+                            "codex_slot_runtime.set_refresh_error failed after grant revocation"
+                        );
+                    }
+                }
+            });
+        }
 
         let _ = self.engine.observe_health(HealthObserveRequest {
             node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
@@ -1525,6 +1559,8 @@ impl GatewaySlotCredRuntime {
                 CodexCredError::new(500, "vm_patch_failed", format!("更新槽位记录失败: {e}"))
             })?
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
+        self.sync_codex_slot_runtime_after_commit(vm_id, false, &now_iso)
+            .await;
         let _ = self.engine.unrest(UnrestRequest {
             node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
             model_scope: None,
@@ -1549,6 +1585,34 @@ impl GatewaySlotCredRuntime {
             "credential_generation": ack.credential_generation,
             "vm": summarize_vm_with_routing(&updated_val, CpRoutesState::now_ms() as f64, Some(&routing_cur)),
         }))
+    }
+
+    async fn sync_codex_slot_runtime_after_commit(
+        &self,
+        vm_id: &str,
+        replace_credentials: bool,
+        at_iso: &str,
+    ) {
+        let store = Vm2Store::from_gateway(&self.gateway_store);
+        let repo = store.codex_slot_runtime();
+        let res = if replace_credentials {
+            repo.delete(vm_id).await
+        } else {
+            repo.clear_refresh_error(vm_id, at_iso).await
+        };
+        match res {
+            Ok(committed) => {
+                let _ = committed.publish(store.cache().as_ref());
+            }
+            Err(e) => {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    replace_credentials,
+                    error = %e,
+                    "failed to clear stale codex_slot_runtime after credential update"
+                );
+            }
+        }
     }
 
     async fn commit_codex_tokens(
@@ -1741,6 +1805,7 @@ impl GatewaySlotCredRuntime {
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
 
+        let commit_iso = CpRoutesState::now_iso();
         let updated = self
             .vm_store
             .patch(vm_id, |rec| {
@@ -1917,7 +1982,7 @@ impl GatewaySlotCredRuntime {
                     );
                 }
                 vm2_slot::schedule_state::derive_schedule_fields(rec, true);
-                rec.set("updated_at", JsValue::String(now_iso.clone()));
+                rec.set("updated_at", JsValue::String(commit_iso.clone()));
                 Patch::Mutated
             })
             .map_err(|e| {
@@ -1926,6 +1991,8 @@ impl GatewaySlotCredRuntime {
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
 
         let updated_val = to_serde(&JsValue::Object(updated));
+        self.sync_codex_slot_runtime_after_commit(vm_id, replace_credentials, &commit_iso)
+            .await;
 
         // Unrest `codex_vm:<id>` and reset credential-health state in SchedulerEngine.
         let node_key = NodeKey::from(format!("codex_vm:{vm_id}"));
@@ -2606,6 +2673,14 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
 
 impl GatewaySlotCredRuntime {
     async fn refresh_per_slot(&self, vm_id: &str, vm: &Value) -> Result<Value, CodexCredError> {
+        let slot_lock = self
+            .codex_per_slot_refresher
+            .as_ref()
+            .map(|r| r.slot_lock(vm_id));
+        let _guard = match slot_lock.as_ref() {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
         let accounts = read_codex_accounts(&self.project_root, vm_id);
         let refresh_tok = accounts
             .first()
@@ -2653,6 +2728,9 @@ impl GatewaySlotCredRuntime {
         let mut out = self
             .commit_codex_tokens(vm_id, &tokens, "codex-refresh", false)
             .await?;
+        if let Some(ref refresher) = self.codex_per_slot_refresher {
+            refresher.record_rotation(vm_id, &tokens.access_token);
+        }
         let _ = self.engine.observe_health(HealthObserveRequest {
             node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
             channel: None,
@@ -3632,6 +3710,154 @@ mod tests {
         }
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manual_per_slot_refresh_serializes_with_dataplane_refresher_on_shared_lock() {
+        use axum::{Router, routing::post};
+        use gateway_store::{FleetSnapshotStore, StoreError};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct EmptyFleet;
+        impl FleetSnapshotStore for EmptyFleet {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                Vec::new()
+            }
+            fn get_api_endpoint(&self, _id: &str) -> Option<Arc<gateway_store::ApiEndpointRecord>> {
+                None
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<gateway_store::ApiEndpointRecord>> {
+                Vec::new()
+            }
+            fn read_token_cached(&self, _path: &std::path::Path) -> Result<Arc<str>, StoreError> {
+                Err(StoreError::NotFound("none".into()))
+            }
+        }
+
+        let (dir, base_rt, _wake) = build_test_runtime(json!({})).await;
+
+        // Single-use rotating OAuth mock: each refresh token may only be redeemed once.
+        let spent = Arc::new(Mutex::new(std::collections::HashSet::<String>::new()));
+        let seq = Arc::new(AtomicUsize::new(1));
+        let spent_srv = Arc::clone(&spent);
+        let seq_srv = Arc::clone(&seq);
+        let app = Router::new().route(
+            "/oauth/token",
+            post(move |body: String| {
+                let spent = Arc::clone(&spent_srv);
+                let seq = Arc::clone(&seq_srv);
+                async move {
+                    let rt = body
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix("refresh_token="))
+                        .unwrap_or("")
+                        .to_owned();
+                    let already_spent = !spent.lock().insert(rt);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if already_spent {
+                        return (
+                            axum::http::StatusCode::UNAUTHORIZED,
+                            axum::Json(json!({
+                                "error": "invalid_grant",
+                                "error_description": "refresh_token_reused",
+                            })),
+                        );
+                    }
+                    let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let access = make_jwt(&json!({
+                        "https://api.openai.com/auth": {
+                            "chatgpt_account_id": "acct-manual-race",
+                            "chatgpt_plan_type": "pro"
+                        },
+                        "https://api.openai.com/profile": {
+                            "email": "race@example.invalid"
+                        },
+                        "exp": 4_102_444_800i64,
+                    }));
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(json!({
+                            "access_token": format!("{access}.{n}"),
+                            "refresh_token": format!("rt-v{n}"),
+                            "expires_in": 3600,
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token_url = format!("http://{addr}/oauth/token");
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let refresher = Arc::new(
+            crate::wiring::CodexPerSlotRefresher::new(dir.clone(), Arc::new(EmptyFleet), None)
+                .with_token_url(token_url.clone()),
+        );
+        let rt = Arc::new(
+            GatewaySlotCredRuntime::new(
+                base_rt.project_root.clone(),
+                Arc::clone(&base_rt.vm_store),
+                Arc::clone(&base_rt.routing),
+                Arc::clone(&base_rt.engine),
+                Arc::clone(&base_rt.codex_supervisor),
+                Arc::clone(&base_rt.gateway_store),
+                base_rt.resync_wake.clone(),
+                Arc::clone(&base_rt.supplier_tags),
+            )
+            .with_codex_per_slot_refresher(Arc::clone(&refresher)),
+        );
+        rt.set_token_url_override(token_url);
+
+        let vm = json!({
+            "id": "vm-manual-race",
+            "platform": "openai",
+            "status": "running",
+            "schedulable": true,
+            "proxy": { "id": "local" },
+            "codex": { "chatgpt_account_id": "acct-manual-race" },
+        });
+        seed_codex_vm(&rt, "vm-manual-race", vm.clone());
+        write_codex_accounts(
+            &dir,
+            "vm-manual-race",
+            &[json!({
+                "access_token": "at-v1",
+                "refresh_token": "rt-v1",
+                "chatgpt_account_id": "acct-manual-race",
+            })],
+        )
+        .unwrap();
+
+        let (dp_res, manual_res) = tokio::join!(
+            refresher.refresh_per_slot("vm-manual-race"),
+            rt.refresh_per_slot("vm-manual-race", &vm),
+        );
+        assert_eq!(
+            dp_res,
+            gateway_upstream::CodexAccessRefreshOutcome::Rotated,
+            "data-plane refresh must not observe refresh_token_reused"
+        );
+        let manual_out = manual_res.expect("manual per-slot refresh must succeed");
+        assert_eq!(manual_out["refreshed"], json!(true));
+
+        let persisted = read_codex_accounts(&dir, "vm-manual-race");
+        assert_ne!(
+            persisted[0]["refresh_token"],
+            json!("rt-v1"),
+            "refresh token must have rotated cleanly"
+        );
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

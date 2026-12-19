@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import { VIEW_DESCRIPTIONS, VIEW_TITLES } from '@/config/nav'
@@ -22,6 +30,11 @@ import {
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
 import { Switch } from '@/components/ui/switch'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { PageHeader } from '@/components/page-header'
 import { meQueryOptions } from '@/features/auth/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
@@ -34,13 +47,10 @@ import {
 } from './column-visibility'
 import { ColumnVisibilityDropdown } from './column-visibility-dropdown'
 import { ErrorCollectionPanel } from './error-collection-panel'
-import { ExportDialog, type ExportOptions } from './export-dialog'
+import type { ExportOptions } from './export-dialog'
 import { exportQuery } from './export-query'
 import { UsageLogsFilters } from './filters/usage-logs-filters'
-import {
-  LogDetailDialog,
-  type DetailState,
-} from './log-detail/log-detail-dialog'
+import type { DetailState } from './log-detail/log-detail-dialog'
 import { LogsAppearancePopover } from './logs-appearance-popover'
 import {
   DEFAULT_LOGS_APPEARANCE,
@@ -52,12 +62,7 @@ import {
   type LogsColumnId,
   type LogsColumnWidths,
 } from './logs-display-prefs'
-import { LogsFullscreen } from './logs-fullscreen'
-import {
-  LOGS_QUERY_KEY,
-  logStatsQueryOptions,
-  refreshUsageLogsQueries,
-} from './queries'
+import { logStatsQueryOptions, refreshUsageLogsQueries } from './queries'
 import {
   activeFilterCount,
   filtersToApi,
@@ -68,7 +73,65 @@ import {
 import { UsageLogsStatsPanel } from './usage-logs-stats-panel'
 import { VirtualizedLogsTable, type OpenDetail } from './virtualized-logs-table'
 
+const LogDetailDialog = lazy(() =>
+  import('./log-detail/log-detail-dialog').then((m) => ({
+    default: m.LogDetailDialog,
+  }))
+)
+const ExportDialog = lazy(() =>
+  import('./export-dialog').then((m) => ({
+    default: m.ExportDialog,
+  }))
+)
+const LogsFullscreen = lazy(() =>
+  import('./logs-fullscreen').then((m) => ({
+    default: m.LogsFullscreen,
+  }))
+)
+
 const route = getRouteApi('/_authenticated/logs')
+
+const LAZY_FALLBACK = (
+  <div
+    role='status'
+    className='fixed inset-0 z-[90] flex items-center justify-center bg-background/90 text-xs text-muted-foreground'
+  >
+    正在加载…
+  </div>
+)
+
+function ToolbarIconButton({
+  ref,
+  label,
+  disabled,
+  onClick,
+  children,
+}: {
+  ref?: React.Ref<HTMLButtonElement>
+  label: string
+  disabled?: boolean
+  onClick: () => void
+  children: React.ReactNode
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          ref={ref}
+          variant='ghost'
+          size='icon'
+          onClick={onClick}
+          disabled={disabled}
+          className='h-8 w-8'
+          aria-label={label}
+        >
+          {children}
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  )
+}
 
 export function LogsPage() {
   const qc = useQueryClient()
@@ -88,11 +151,24 @@ export function LogsPage() {
   const [isFilterOpen, setIsFilterOpen] = useState(
     () => activeFilterCount(filters) > 0
   )
+  const [filterOpened, setFilterOpened] = useState(isFilterOpen)
+  if (isFilterOpen && !filterOpened) setFilterOpened(true)
+  const handleFilterOpenChange = useCallback((next: boolean) => {
+    setIsFilterOpen(next)
+    if (next) setFilterOpened(true)
+  }, [])
   const [isAutoRefresh, setIsAutoRefresh] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
+  const [fullscreenOpened, setFullscreenOpened] = useState(false)
+  if (isFullscreen && !fullscreenOpened) setFullscreenOpened(true)
+  const fullscreenTriggerRef = useRef<HTMLButtonElement>(null)
   const [exportOpen, setExportOpen] = useState(false)
+  const [exportOpened, setExportOpened] = useState(false)
+  if (exportOpen && !exportOpened) setExportOpened(true)
   const [detail, setDetail] = useState<DetailState | null>(null)
+  const [detailOpened, setDetailOpened] = useState(false)
+  if (detail && !detailOpened) setDetailOpened(true)
   const [mutedOverride, setMutedOverride] = useState<string[] | null>(null)
   const [hiddenColumns, setHiddenColumns] = useState<LogsTableColumn[]>(
     () => DEFAULT_HIDDEN_COLUMNS
@@ -153,8 +229,11 @@ export function LogsPage() {
   // 屏蔽集来自 stats 响应而非 `GET /routing`：后者只对 admin 放行。
   const since = opsSince('1h')
   const stats = useQuery(logStatsQueryOptions(since))
-  const muted =
-    mutedOverride ?? resolveMutedClasses(stats.data?.muted_error_classes)
+  const serverMutedClasses = stats.data?.muted_error_classes
+  const muted = useMemo(
+    () => mutedOverride ?? resolveMutedClasses(serverMutedClasses),
+    [mutedOverride, serverMutedClasses]
+  )
   const errorCollection = stats.data?.window?.error_collection as
     ErrorCollection | undefined
 
@@ -195,7 +274,6 @@ export function LogsPage() {
     // 非 admin 只存本地，不触发 PUT（后端 ACL 只放行 GET）。
     if (role === 'admin') saveMuted.mutate(next)
     void refreshUsageLogsQueries(qc)
-    void qc.invalidateQueries({ queryKey: LOGS_QUERY_KEY })
   }
 
   async function handleRefresh() {
@@ -334,7 +412,7 @@ export function LogsPage() {
           />
         ) : null}
         {filterCount > 0 ? <UsageLogsStatsPanel filters={apiFilters} /> : null}
-        <Collapsible open={isFilterOpen} onOpenChange={setIsFilterOpen}>
+        <Collapsible open={isFilterOpen} onOpenChange={handleFilterOpenChange}>
           <div className='flex flex-wrap items-center justify-between gap-2 sm:gap-3'>
             <CollapsibleTrigger asChild>
               <button
@@ -384,31 +462,30 @@ export function LogsPage() {
                 hasCustomWidths={hasCustomWidths}
                 onResetWidths={handleResetAllColumnWidths}
               />
-              <Button
-                variant='ghost'
-                size='icon'
+              <ToolbarIconButton
+                ref={fullscreenTriggerRef}
+                label='全屏显示'
                 onClick={() => void enterFullscreen()}
-                className='h-8 w-8'
-                aria-label='全屏显示'
               >
-                <Expand className='h-3.5 w-3.5' />
-              </Button>
-              <Button
-                variant='ghost'
-                size='icon'
-                onClick={() => void handleRefresh()}
-                className='h-8 w-8'
+                <Expand className='h-3.5 w-3.5' aria-hidden='true' />
+              </ToolbarIconButton>
+              <ToolbarIconButton
+                label='刷新日志'
                 disabled={isFullscreen}
-                aria-label='刷新'
+                onClick={() => void handleRefresh()}
               >
                 <RefreshCw
-                  className={cn('h-3.5 w-3.5', isRefreshing && 'animate-spin')}
+                  aria-hidden='true'
+                  className={cn(
+                    'h-3.5 w-3.5',
+                    isRefreshing && 'animate-spin motion-reduce:animate-none'
+                  )}
                 />
-              </Button>
+              </ToolbarIconButton>
               <div className='ml-1 flex items-center gap-1.5 border-l border-border/40 pl-2'>
                 {isAutoRefresh ? (
                   <span className='relative flex h-1.5 w-1.5'>
-                    <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75' />
+                    <span className='absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75 motion-reduce:animate-none' />
                     <span className='relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-500' />
                   </span>
                 ) : null}
@@ -422,17 +499,19 @@ export function LogsPage() {
             </div>
           </div>
           <CollapsibleContent
-            forceMount
+            forceMount={filterOpened || undefined}
             className={cn(!isFilterOpen && 'hidden')}
           >
-            <div className='mt-3 rounded-lg border border-border/60 bg-card p-3 sm:p-4'>
-              <UsageLogsFilters
-                isAdmin={isAdmin}
-                filters={filters}
-                onApply={applyFilters}
-                onReset={() => void navigate({ search: {} })}
-              />
-            </div>
+            {filterOpened ? (
+              <div className='mt-3 rounded-lg border border-border/60 bg-card p-3 sm:p-4'>
+                <UsageLogsFilters
+                  isAdmin={isAdmin}
+                  filters={filters}
+                  onApply={applyFilters}
+                  onReset={() => void navigate({ search: {} })}
+                />
+              </div>
+            ) : null}
           </CollapsibleContent>
         </Collapsible>
         <div className='overflow-hidden rounded-lg border border-border/60'>
@@ -448,28 +527,40 @@ export function LogsPage() {
           />
         </div>
       </div>
-      <LogDetailDialog state={detail} onClose={() => setDetail(null)} />
-      <ExportDialog
-        open={exportOpen}
-        onOpenChange={setExportOpen}
-        currentSummary={currentSummary}
-        currentErrorClass={errorClass}
-        onExport={handleExport}
-      />
-      {isFullscreen ? (
-        <LogsFullscreen
-          title={VIEW_TITLES.logs}
-          filters={apiFilters}
-          columnWidths={columnWidths}
-          onColumnWidthChange={handleColumnWidthChange}
-          onResetColumnWidth={handleResetColumnWidth}
-          hasCustomWidths={hasCustomWidths}
-          onResetAllColumnWidths={handleResetAllColumnWidths}
-          appearance={appearance}
-          onAppearanceChange={handleAppearanceChange}
-          onOpenDetail={openDetail}
-          onExit={exitFullscreen}
-        />
+      {detailOpened ? (
+        <Suspense fallback={LAZY_FALLBACK}>
+          <LogDetailDialog state={detail} onClose={() => setDetail(null)} />
+        </Suspense>
+      ) : null}
+      {exportOpened ? (
+        <Suspense fallback={LAZY_FALLBACK}>
+          <ExportDialog
+            open={exportOpen}
+            onOpenChange={setExportOpen}
+            currentSummary={currentSummary}
+            currentErrorClass={errorClass}
+            onExport={handleExport}
+          />
+        </Suspense>
+      ) : null}
+      {fullscreenOpened ? (
+        <Suspense fallback={LAZY_FALLBACK}>
+          <LogsFullscreen
+            open={isFullscreen}
+            returnFocusRef={fullscreenTriggerRef}
+            title={VIEW_TITLES.logs}
+            filters={apiFilters}
+            columnWidths={columnWidths}
+            onColumnWidthChange={handleColumnWidthChange}
+            onResetColumnWidth={handleResetColumnWidth}
+            hasCustomWidths={hasCustomWidths}
+            onResetAllColumnWidths={handleResetAllColumnWidths}
+            appearance={appearance}
+            onAppearanceChange={handleAppearanceChange}
+            onOpenDetail={openDetail}
+            onExit={exitFullscreen}
+          />
+        </Suspense>
       ) : null}
     </PageHeader>
   )

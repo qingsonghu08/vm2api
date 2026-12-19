@@ -58,6 +58,8 @@ pub struct ListInputs {
     /// Sanitized `data/computers/<id>/computer-profile.json` of Codex slots
     /// (`readSanitizedCodexComputerProfile`) by vm id.
     pub codex_computer_profiles: HashMap<String, Value>,
+    /// Persisted `openai-degraded` plugin state per OpenAI/Codex slot id (`plugin_slot_states`).
+    pub openai_degradation: HashMap<String, Value>,
     /// `clusterManager.list()`.
     pub cluster_nodes: Vec<Value>,
     /// `supplierTagStore.mapFor('vm')`.
@@ -79,6 +81,9 @@ pub struct ListInputs {
     /// PANELPERF: how long each input took to gather (`(phase, ms)` in gathering order), for the
     /// slow-build log only; never part of a response.
     pub phase_ms: Vec<(&'static str, u64)>,
+    /// [`AccountIndex`] over `account_snapshot.accounts`, built on the first lookup of a build so
+    /// every slot's `find_account` is a hash probe instead of a scan of all accounts.
+    pub account_index: std::sync::OnceLock<AccountIndex>,
 }
 
 fn accounts(i: &ListInputs) -> &[Value] {
@@ -158,6 +163,95 @@ pub fn find_account<'a>(accs: &'a [Value], vm: &Value) -> Option<&'a Value> {
                 && !is_seed_account_row(a)
         })
         .or_else(|| uuid.and_then(|u| accs.iter().find(|a| a.get("account_id") == Some(u))))
+}
+
+/// Positions of the accounts by their string `account_id` / `vm_id`, ascending, so
+/// [`AccountIndex::find`] answers exactly what [`find_account`] answers (first match in snapshot
+/// order) without scanning every account per slot. Keys that are not strings, or a slice that no
+/// longer has the indexed length, take the [`find_account`] scan.
+#[derive(Clone, Debug, Default)]
+pub struct AccountIndex {
+    len: usize,
+    by_account: HashMap<String, Vec<usize>>,
+    by_vm: HashMap<String, Vec<usize>>,
+}
+
+impl AccountIndex {
+    pub fn new(accs: &[Value]) -> Self {
+        let mut ix = Self {
+            len: accs.len(),
+            ..Self::default()
+        };
+        for (n, a) in accs.iter().enumerate() {
+            if let Some(Value::String(id)) = a.get("account_id") {
+                ix.by_account.entry(id.clone()).or_default().push(n);
+            }
+            if let Some(Value::String(id)) = a.get("vm_id") {
+                ix.by_vm.entry(id.clone()).or_default().push(n);
+            }
+        }
+        ix
+    }
+
+    fn first_account<'a>(&self, accs: &'a [Value], id: &str) -> Option<&'a Value> {
+        self.by_account
+            .get(id)
+            .and_then(|v| v.first())
+            .map(|&n| &accs[n])
+    }
+
+    /// [`find_account`] through the index.
+    pub fn find<'a>(&self, accs: &'a [Value], vm: &Value) -> Option<&'a Value> {
+        let uuid = or(&[
+            vm.get("account_uuid"),
+            path(Some(vm), &["claude", "account_uuid"]),
+        ]);
+        let uuid = if truthy(uuid) { uuid } else { None };
+        let (Some(Value::String(id)), None | Some(Value::String(_))) = (vm.get("id"), uuid) else {
+            return find_account(accs, vm);
+        };
+        if accs.len() != self.len {
+            return find_account(accs, vm);
+        }
+        let uuid_s = uuid.and_then(Value::as_str);
+        if let Some(a) = uuid_s.and_then(|u| self.first_account(accs, u)) {
+            if !is_seed_account_row(a) {
+                return Some(a);
+            }
+        }
+        let empty = Vec::new();
+        let by_vm = self.by_vm.get(id.as_str()).unwrap_or(&empty);
+        let by_acc = self.by_account.get(id.as_str()).unwrap_or(&empty);
+        // Walk both ascending position lists merged, i.e. in snapshot order.
+        let (mut x, mut y) = (0, 0);
+        while x < by_vm.len() || y < by_acc.len() {
+            let n = match (by_vm.get(x), by_acc.get(y)) {
+                (Some(&p), Some(&q)) if p == q => {
+                    x += 1;
+                    y += 1;
+                    p
+                }
+                (Some(&p), Some(&q)) if p < q => {
+                    x += 1;
+                    p
+                }
+                (Some(&p), None) => {
+                    x += 1;
+                    p
+                }
+                (_, Some(&q)) => {
+                    y += 1;
+                    q
+                }
+                (None, None) => break,
+            };
+            let a = &accs[n];
+            if !is_leftover_vm_keyed_account(a, vm) && !is_seed_account_row(a) {
+                return Some(a);
+            }
+        }
+        uuid_s.and_then(|u| self.first_account(accs, u))
+    }
 }
 
 static LEFTOVER_KEY_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -1332,7 +1426,10 @@ pub fn enrich_vm_with(
         None
     };
     let accs = accounts(i);
-    let acc = find_account(accs, &v);
+    let acc = i
+        .account_index
+        .get_or_init(|| AccountIndex::new(accs))
+        .find(accs, &v);
     let runtime = find_runtime(i, &v, acc, now);
     let rt = runtime.as_ref();
     let live_owned = live_credential(i, &vid, now);
@@ -1433,7 +1530,16 @@ pub fn enrich_vm_with(
             .or(Some(&json!(0.8))),
     );
     let quota_gate = quota_gate_of(Some(&policy));
-    let seat_row = path(Some(&i.pool), &["seats", &vid]).filter(|x| truthy(Some(x)));
+    let seat_row = if is_codex {
+        None
+    } else {
+        path(Some(&i.pool), &["seats", &vid]).filter(|x| truthy(Some(x)))
+    };
+    let codex_seat_row = if is_codex {
+        path(Some(&i.pool), &["codex_seats", &vid]).filter(|x| truthy(Some(x)))
+    } else {
+        None
+    };
     let hard_block = hard_block_of(rt, now);
     let has_refresh = truthy(v.get("has_refresh")) || truthy(at(worker_cred, "has_refresh"));
     let worker_last_error = or(&[
@@ -1529,12 +1635,34 @@ pub fn enrich_vm_with(
         penalty_reason.as_ref(),
         availability.get("reason"),
     ]);
-    let circuit = circuit_view(i, &v, node_penalty, now);
-    let (lim_primary, lim_sub, _phys, inh_primary, inh_sub) = family_limits(&v, routing);
-    let seats_max = if lim_sub.is_none() {
-        resolve_session_slots(&v, routing)
+    let circuit = if is_codex {
+        Value::Null
     } else {
-        lim_primary.unwrap_or(0.0)
+        circuit_view(i, &v, node_penalty, now)
+    };
+    let (lim_primary, lim_sub, _phys, inh_primary, inh_sub) = family_limits(&v, routing);
+    let codex_session_cap = if is_codex {
+        open_ai_eff
+            .as_ref()
+            .and_then(|eff| eff.get("max_sessions"))
+            .map(|x| number_or0(Some(x)))
+            .filter(|n| *n > 0.0)
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let codex_active = number_or0(at(codex_seat_row, "seats_used"));
+    let seats_max: Option<f64> = if is_codex {
+        None
+    } else if lim_sub.is_none() {
+        let from_seat = number_or0(at(seat_row, "seats_max"));
+        Some(if from_seat > 0.0 {
+            from_seat
+        } else {
+            resolve_session_slots(&v, routing)
+        })
+    } else {
+        Some(lim_primary.unwrap_or(0.0))
     };
     let is_anthropic = is_anthropic_session_vm(&v);
     let mut daily_vm = v.clone();
@@ -1559,16 +1687,24 @@ pub fn enrich_vm_with(
     } else {
         Value::Null
     };
-    let seats_used = number_or0(at(seat_row, "seats_used"));
+    let seats_used: Option<f64> = if is_codex {
+        None
+    } else {
+        Some(number_or0(at(seat_row, "seats_used")))
+    };
     let triad = resolve_slot_state(&SlotStateIn {
         vm: &v,
         availability: &availability,
         restriction_until: Some(&restriction_until),
         restriction_reason: Some(&restriction_reason),
         kernel_faulted: kernel_fault.is_some(),
-        circuit: Some(&circuit),
-        seats: Some((seats_used, seats_max)),
-        sessions: None,
+        circuit: if is_codex { None } else { Some(&circuit) },
+        seats: seats_used.zip(seats_max),
+        sessions: if is_codex {
+            Some((codex_active, codex_session_cap))
+        } else {
+            None
+        },
         daily_sessions: Some(&daily_sessions),
         now,
     });
@@ -1577,7 +1713,8 @@ pub fn enrich_vm_with(
     } else {
         format!("{expected_node_type}:{}", trim(&vid))
     };
-    let live_node = i.live_nodes.get(&node_key).or(seat_row);
+    let active_seat_row = if is_codex { codex_seat_row } else { seat_row };
+    let live_node = i.live_nodes.get(&node_key).or(active_seat_row);
     let two = project_two_state_status(&triad, live_node);
     let kernel_ready_slots = at(live_node, "kernel_ready_slots").and_then(Value::as_u64);
     let only_new_kernel_sessions =
@@ -2386,34 +2523,55 @@ pub fn enrich_vm_with(
         "revoked_at",
         or_null(&[v.get("revoked_at"), v.get("invalid_at")]),
     )
-    .set("seats_used", num(seats_used))
-    .set("seats_max", num(seats_max))
+    .set("seats_used", seats_used.map(num).unwrap_or(Value::Null))
+    .set("seats_max", seats_max.map(num).unwrap_or(Value::Null))
+    .opt(
+        "sessions",
+        is_codex.then(|| {
+            json!({
+                "active": num(codex_active),
+                "max": num(codex_session_cap),
+                "idle_min": 5,
+            })
+        }),
+    )
+    .opt("session_active", is_codex.then(|| num(codex_active)))
+    .opt("session_max", is_codex.then(|| num(codex_session_cap)))
     .set("kernel_ready_slots", json!(kernel_ready_slots))
     .set(
         "seat_sessions",
-        match at(seat_row, "sessions") {
-            Some(a @ Value::Array(_)) => a.clone(),
-            _ => json!([]),
+        if is_codex {
+            Value::Null
+        } else {
+            match at(seat_row, "sessions") {
+                Some(a @ Value::Array(_)) => a.clone(),
+                _ => json!([]),
+            }
         },
     )
-    .set("queue_depth", num(number_or0(at(seat_row, "queue_depth"))))
+    .set(
+        "queue_depth",
+        num(number_or0(at(active_seat_row, "queue_depth"))),
+    )
     .set(
         "schedule_rank",
-        coalesce(&[at(seat_row, "schedule_rank")])
+        coalesce(&[at(active_seat_row, "schedule_rank")])
             .cloned()
             .unwrap_or(Value::Null),
     )
     .set(
         "schedule_rank_reason",
-        coalesce(&[at(seat_row, "schedule_rank_reason")])
+        coalesce(&[at(active_seat_row, "schedule_rank_reason")])
             .cloned()
             .unwrap_or(Value::Null),
     )
     .set(
         "inflight",
-        num(number(
-            coalesce(&[at(seat_row, "inflight"), at(acc, "inflight")]).or(Some(&json!(0))),
-        )),
+        num(number_or0(if is_codex {
+            coalesce(&[at(codex_seat_row, "inflight"), at(live_node, "in_flight")])
+        } else {
+            coalesce(&[at(seat_row, "inflight"), at(acc, "inflight")])
+        })),
     )
     .set(
         "requests",
@@ -2457,6 +2615,18 @@ pub fn enrich_vm_with(
             .and_then(|id| i.codex_computer_profiles.get(id))
             .cloned()
             .unwrap_or(Value::Null),
+    )
+    .set(
+        "openai_degradation",
+        if is_codex {
+            v.get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| i.openai_degradation.get(id))
+                .cloned()
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
     )
     .set("runtime", or_null(&[v.get("runtime")]))
     .set(
@@ -2646,5 +2816,159 @@ mod codex_computer_profile_tests {
             enrich_vm(&claude, &i, "admin", 0.0)["computer_profile"],
             Value::Null
         );
+    }
+
+    #[test]
+    fn codex_slot_reads_codex_seats_and_keeps_claude_seat_fields_null() {
+        let i = ListInputs {
+            pool: json!({
+                "seats": {},
+                "codex_seats": {
+                    "vm-c1": {
+                        "inflight": 3,
+                        "seats_used": 2,
+                        "queue_depth": 1,
+                        "schedule_rank": 1,
+                        "schedule_rank_reason": "eligible"
+                    }
+                }
+            }),
+            ..Default::default()
+        };
+        let codex = json!({
+            "id": "vm-c1",
+            "platform": "openai",
+            "codex": {},
+            "policy": { "maxSessions": 6, "sessionsOverride": true }
+        });
+        let out = enrich_vm(&codex, &i, "admin", 0.0);
+        assert_eq!(out["inflight"], json!(3));
+        assert_eq!(out["seats_max"], Value::Null);
+        assert_eq!(out["seats_used"], Value::Null);
+        assert_eq!(out["seat_sessions"], Value::Null);
+        assert_eq!(out["queue_depth"], json!(1));
+        assert_eq!(out["schedule_rank"], json!(1));
+        assert_eq!(out["schedule_rank_reason"], json!("eligible"));
+        assert_eq!(out["session_active"], json!(2));
+        assert_eq!(out["session_max"], json!(6));
+        assert_eq!(out["sessions"]["active"], json!(2));
+        assert_eq!(out["sessions"]["max"], json!(6));
+        assert_eq!(out["circuit"], Value::Null);
+    }
+
+    #[test]
+    fn codex_slot_falls_back_to_live_node_inflight_when_codex_seats_absent() {
+        let mut i = ListInputs::default();
+        i.live_nodes.insert(
+            "codex_vm:vm-c2".into(),
+            json!({ "in_flight": 4, "availability_state": "available" }),
+        );
+        let codex = json!({ "id": "vm-c2", "platform": "openai", "codex": {} });
+        let out = enrich_vm(&codex, &i, "admin", 0.0);
+        assert_eq!(out["inflight"], json!(4));
+        assert_eq!(out["seats_max"], Value::Null);
+        assert_eq!(out["seat_sessions"], Value::Null);
+    }
+
+    #[test]
+    fn codex_slot_carries_openai_degradation_and_claude_slot_stays_null() {
+        let mut i = ListInputs::default();
+        let deg = json!({
+            "status": "degraded",
+            "consecutive_degraded": 2,
+            "last_probe_at": "2026-12-18T12:00:00Z",
+            "last_probe_detail": "400/AUDIO_REJECT (120ms)"
+        });
+        i.openai_degradation.insert("vm-c1".into(), deg.clone());
+        i.openai_degradation.insert("vm-a1".into(), deg.clone());
+        let codex = json!({ "id": "vm-c1", "platform": "openai", "codex": {} });
+        assert_eq!(
+            enrich_vm(&codex, &i, "admin", 0.0)["openai_degradation"],
+            deg
+        );
+        let unprobed = json!({ "id": "vm-c9", "platform": "openai", "codex": {} });
+        assert_eq!(
+            enrich_vm(&unprobed, &i, "admin", 0.0)["openai_degradation"],
+            Value::Null
+        );
+        let claude = json!({ "id": "vm-a1", "platform": "anthropic" });
+        assert_eq!(
+            enrich_vm(&claude, &i, "admin", 0.0)["openai_degradation"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn account_index_answers_exactly_what_the_account_scan_answers() {
+        let probed = json!({ "last_probe": { "ok": true } });
+        let seed = json!({});
+        let row = |id: Value, vm: Value, email: Option<&str>, probe: &Value| {
+            let mut a = json!({ "account_id": id, "vm_id": vm, "unified": probe });
+            if let Some(e) = email {
+                a["email"] = json!(e);
+            }
+            a
+        };
+        let accs = vec![
+            // vm-1: a seed row first, then a leftover vm-keyed row, then the real account.
+            row(json!("acct-seed"), json!("vm-1"), None, &seed),
+            row(json!("vm-1"), Value::Null, None, &probed),
+            row(json!("acct-1"), json!("vm-1"), Some("a@x"), &probed),
+            row(json!("acct-1"), json!("vm-9"), Some("dup@x"), &probed),
+            // vm-2 only matches by account_id == vm id.
+            row(json!("vm-2"), json!("vm-x"), Some("b@x"), &probed),
+            // A seed row reachable only through the uuid fallback.
+            row(json!("acct-3"), Value::Null, None, &seed),
+            // Non-string keys take the scan.
+            row(json!(7), json!(7), Some("n@x"), &probed),
+            row(json!("acct-4"), json!("vm-4"), Some("c@x"), &seed),
+            row(json!("vm-4"), json!("vm-4"), Some("d@x"), &probed),
+            // vm-5: a vm_id match ahead of an account_id match, both usable.
+            row(json!("acct-5"), json!("vm-5"), Some("e@x"), &probed),
+            row(json!("vm-5"), Value::Null, Some("f@x"), &probed),
+        ];
+        let vms = [
+            json!({ "id": "vm-1" }),
+            json!({ "id": "vm-1", "account_uuid": "acct-1" }),
+            json!({ "id": "vm-1", "claude": { "account_uuid": "acct-1" } }),
+            json!({ "id": "vm-1", "account_uuid": "acct-other" }),
+            json!({ "id": "vm-2" }),
+            json!({ "id": "vm-3", "account_uuid": "acct-3" }),
+            json!({ "id": "vm-4" }),
+            json!({ "id": "vm-4", "account_uuid": "acct-4" }),
+            json!({ "id": "vm-5" }),
+            json!({ "id": "vm-none", "account_uuid": "" }),
+            json!({ "id": 7 }),
+            json!({ "id": "vm-1", "account_uuid": 7 }),
+            json!({}),
+        ];
+        let ix = AccountIndex::new(&accs);
+        for vm in &vms {
+            let scan = find_account(&accs, vm).map(|a| a as *const Value);
+            let hit = ix.find(&accs, vm).map(|a| a as *const Value);
+            assert_eq!(hit, scan, "vm {vm}");
+        }
+        // With an unknown uuid the real account wins over the seed and leftover rows ahead of it.
+        assert_eq!(ix.find(&accs, &vms[3]), Some(&accs[2]));
+        // Without a uuid the vm-keyed row is not a leftover and is the first match.
+        assert_eq!(ix.find(&accs, &vms[0]), Some(&accs[1]));
+        // A slice that is not the indexed one falls back to the scan.
+        assert_eq!(
+            ix.find(&accs[..2], &vms[0]),
+            find_account(&accs[..2], &vms[0])
+        );
+        // The list build memoizes the index over the snapshot.
+        let i = ListInputs {
+            account_snapshot: Some(json!({ "accounts": accs.clone() })),
+            ..Default::default()
+        };
+        let out = enrich_vm(
+            &json!({ "id": "vm-2", "platform": "anthropic" }),
+            &i,
+            "admin",
+            0.0,
+        );
+        assert!(i.account_index.get().is_some());
+        assert_eq!(out["id"], "vm-2");
     }
 }

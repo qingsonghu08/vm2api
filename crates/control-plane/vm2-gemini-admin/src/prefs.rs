@@ -61,15 +61,273 @@ fn origin_of(u: &url::Url) -> String {
     u.origin().ascii_serialization()
 }
 
-fn safe_action_url(s: &str) -> Option<url::Url> {
-    static ACTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^https://(?:accounts\.google\.com|support\.google\.com|forms\.gle)/[A-Za-z0-9._~/-]+(?:\?(?:plt|sarp|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+(?:&(?:plt|sarp|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+)*)?$").expect("Google action URL")
+fn safe_url_secret_re() -> &'static Regex {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)bearer\s+\S+|(?:ya29\.|1//|4/0|AIza|eyJ[\w-]+\.)[^\s"'<>]*|postgres(?:ql)?://[^\s"'<>]+|[a-z][a-z0-9+.-]*://[^\s/"'<>]*@[^\s"'<>]*"#,
+        )
+        .expect("url secret regex")
     });
-    let s = trim(s);
-    if !ACTION.is_match(s) || crate::onboarding::redact(s) != s {
+    &RE
+}
+
+fn percent_decode_once_strict(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let h1 = bytes[i + 1];
+            let h2 = bytes[i + 2];
+            let d1 = (h1 as char).to_digit(16)?;
+            let d2 = (h2 as char).to_digit(16)?;
+            let val = ((d1 << 4) | d2) as u8;
+            if val <= 0x1F || val == 0x7F {
+                return None;
+            }
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.chars().any(|c| c.is_control()) {
         return None;
     }
-    whatwg(s)
+    Some(decoded)
+}
+
+fn has_url_secret_or_bad_encoding(value: &str) -> bool {
+    let re = safe_url_secret_re();
+    let mut cur = value.to_owned();
+    for _ in 0..3 {
+        if re.is_match(&cur) {
+            return true;
+        }
+        let Some(nxt) = percent_decode_once_strict(&cur) else {
+            return true;
+        };
+        if nxt == cur {
+            break;
+        }
+        cur = nxt;
+    }
+    re.is_match(&cur)
+}
+
+fn has_unicode_escape(s: &str) -> bool {
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\\u[0-9a-fA-F]{4}").expect("unicode escape regex"));
+    RE.is_match(s)
+}
+
+fn has_explicit_authority_port_or_cred(raw_https_url: &str) -> bool {
+    let Some(rest) = raw_https_url.strip_prefix("https://") else {
+        return true;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth = &rest[..end];
+    auth.is_empty() || auth.contains('@') || auth.contains(':')
+}
+
+fn is_forbidden_action_query_key(lower_key: &str) -> bool {
+    matches!(
+        lower_key,
+        "code"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "client_secret"
+            | "password"
+            | "token"
+            | "oauth_token"
+            | "redirect_uri"
+            | "redirect"
+            | "redirect_url"
+            | "return_to"
+            | "next"
+            | "dest"
+            | "destination"
+            | "url"
+            | "target"
+            | "callback"
+            | "post_logout_redirect_uri"
+    )
+}
+
+fn is_google_continue_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "google.com" || h.ends_with(".google.com") || h.ends_with(".google")
+}
+
+fn validate_action_path(path: &str, allow_empty: bool) -> bool {
+    static PATH_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^/[A-Za-z0-9._~/-]+$").expect("path regex"));
+    static CONTINUE_PATH_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^/[A-Za-z0-9._~/-]*$").expect("continue path regex"));
+    if path.is_empty() {
+        return allow_empty;
+    }
+    let matches_re = if allow_empty {
+        CONTINUE_PATH_RE.is_match(path)
+    } else {
+        PATH_RE.is_match(path)
+    };
+    matches_re
+        && !path.contains("//")
+        && !path.contains('\\')
+        && !path.split('/').any(|seg| seg == "..")
+}
+
+fn validate_google_action_query(query: &str, depth: u8) -> bool {
+    static RAW_KEY_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._~+%-]+$").expect("raw key regex"));
+    static RAW_VAL_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._~:/?@!$'()*+,;=%-]+$").expect("raw val regex"));
+    static DECODED_KEY_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$").expect("decoded key regex"));
+    if query.is_empty() {
+        return true;
+    }
+    for segment in query.split('&') {
+        let (raw_key, raw_val) = match segment.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => {
+                if segment.eq_ignore_ascii_case("authuser") {
+                    continue;
+                }
+                return false;
+            }
+        };
+        if raw_val.is_empty() {
+            if raw_key.eq_ignore_ascii_case("authuser") {
+                continue;
+            }
+            return false;
+        }
+        if raw_key.is_empty() || !RAW_KEY_RE.is_match(raw_key) || !RAW_VAL_RE.is_match(raw_val) {
+            return false;
+        }
+        let mut decoded_key = raw_key.to_owned();
+        for _ in 0..3 {
+            let Some(nxt) = percent_decode_once_strict(&decoded_key) else {
+                return false;
+            };
+            if nxt == decoded_key {
+                break;
+            }
+            decoded_key = nxt;
+        }
+        if !DECODED_KEY_RE.is_match(&decoded_key) {
+            return false;
+        }
+        let lower_key = decoded_key.to_ascii_lowercase();
+        if is_forbidden_action_query_key(&lower_key) {
+            return false;
+        }
+        if lower_key == "continue" || lower_key == "followup" {
+            if depth >= 2 {
+                return false;
+            }
+            let Some(target) = percent_decode_once_strict(raw_val) else {
+                return false;
+            };
+            if target.is_empty()
+                || target.contains('#')
+                || target.chars().any(|c| c.is_whitespace() || c.is_control())
+                || has_unicode_escape(&target)
+                || !target.starts_with("https://")
+                || has_explicit_authority_port_or_cred(&target)
+            {
+                return false;
+            }
+            let Some(sub) = whatwg(&target) else {
+                return false;
+            };
+            if sub.scheme() != "https"
+                || has_credentials_or_hash(&sub)
+                || sub.port().is_some()
+                || !sub.host_str().is_some_and(is_google_continue_host)
+                || !validate_action_path(sub.path(), true)
+                || has_url_secret_or_bad_encoding(&target)
+            {
+                return false;
+            }
+            if let Some(sub_q) = sub.query()
+                && !validate_google_action_query(sub_q, depth + 1)
+            {
+                return false;
+            }
+        } else {
+            let mut rounds = Vec::with_capacity(4);
+            rounds.push(raw_val.to_owned());
+            let mut cur = raw_val.to_owned();
+            for _ in 0..3 {
+                let Some(nxt) = percent_decode_once_strict(&cur) else {
+                    return false;
+                };
+                rounds.push(nxt.clone());
+                if nxt == cur {
+                    break;
+                }
+                cur = nxt;
+            }
+            let sec_re = safe_url_secret_re();
+            for item in &rounds {
+                let lower = item.to_ascii_lowercase();
+                if lower.contains("http://")
+                    || lower.contains("https://")
+                    || lower.contains("//")
+                    || lower.contains("javascript:")
+                    || lower.contains("data:")
+                    || sec_re.is_match(item)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn safe_action_url(s: &str) -> Option<url::Url> {
+    let s = trim(s);
+    if s.is_empty()
+        || jsv::len16(s) > 2048
+        || s.contains('#')
+        || s.chars().any(|c| c.is_whitespace() || c.is_control())
+        || has_unicode_escape(s)
+        || !s.starts_with("https://")
+        || has_explicit_authority_port_or_cred(s)
+    {
+        return None;
+    }
+    let u = whatwg(s)?;
+    if u.scheme() != "https" || has_credentials_or_hash(&u) || u.port().is_some() {
+        return None;
+    }
+    let origin = origin_of(&u);
+    if !matches!(
+        origin.as_str(),
+        "https://accounts.google.com" | "https://support.google.com" | "https://forms.gle"
+    ) {
+        return None;
+    }
+    if !validate_action_path(u.path(), false) || has_url_secret_or_bad_encoding(s) {
+        return None;
+    }
+    if let Some(q) = u.query()
+        && !validate_google_action_query(q, 0)
+    {
+        return None;
+    }
+    Some(u)
 }
 
 /// `safeGoogleValidationUrl`.
@@ -777,113 +1035,48 @@ impl SlotPrefs {
 
     /// `get(envId)`.
     pub fn get(&self, env_id: &str) -> Value {
-        let mut m = Map::new();
         if env_id.is_empty() {
-            m.insert("schedulable".into(), Value::Bool(true));
-            for k in [
-                "schedule_level",
-                "weight",
-                "display_name",
-                "slot_code",
-                "slot_seq",
-                "telemetry_enabled",
-                "unschedulable",
-                "auto_stop",
-                "subscription_expires_at",
-                "subscription_expires_account",
-            ] {
-                m.insert(k.into(), Value::Null);
-            }
-            return Value::Object(m);
+            return empty_raw();
         }
-        let raw = self.prune_expired(env_id);
-        m.insert(
-            "schedulable".into(),
-            Value::Bool(raw.get("schedulable") != Some(&Value::Bool(false))),
-        );
-        for k in [
-            "schedule_level",
-            "weight",
-            "display_name",
-            "slot_code",
-            "slot_seq",
-        ] {
-            m.insert(k.into(), or_null(&raw, k));
-        }
-        m.insert(
-            "telemetry_enabled".into(),
-            match raw.get("telemetry_enabled") {
-                Some(Value::Bool(b)) => Value::Bool(*b),
-                _ => Value::Null,
-            },
-        );
-        for k in [
-            "unschedulable",
-            "auto_stop",
-            "subscription_expires_at",
-            "subscription_expires_account",
-        ] {
-            m.insert(k.into(), or_null(&raw, k));
-        }
-        Value::Object(m)
+        format_raw(&self.prune_expired(env_id))
     }
 
     /// `resolved(envId)`.
     pub fn resolved(&self, env_id: &str) -> Value {
-        let raw = self.get(env_id);
-        let global = self.get_config();
-        let u = raw.get("unschedulable").filter(|v| !v.is_null());
-        let uf = |k: &str| u.and_then(|u| u.get(k)).cloned().unwrap_or(Value::Null);
-        let level = raw["schedule_level"].clone();
-        let mut m = Map::new();
-        m.insert("schedulable".into(), raw["schedulable"].clone());
-        m.insert(
-            "schedule_level".into(),
-            if level.is_null() {
-                Value::from(DEFAULT_GEMINI_SCHEDULE_LEVEL)
+        format_resolved(&self.get(env_id), &self.get_config())
+    }
+
+    /// `snapshot()`: the prefs map and global config read once for a batch projection (the
+    /// inventory poll), pruning transient marks the way per-id [`SlotPrefs::get`] does.
+    pub fn snapshot(&self) -> PrefsSnapshot {
+        // Read-only: transient marks are pruned on this copy only. Writing the whole map back
+        // here would race a concurrent `patch` of another environment (read-modify-write of the
+        // one settings key) and persist the stale copy over it. The per-id `get` and the write
+        // paths still prune persistently.
+        let mut store = self.read_all();
+        let now = self.now();
+        let ids: Vec<String> = store.keys().cloned().collect();
+        for id in ids {
+            let had_transient = store
+                .get(&id)
+                .and_then(|r| object(Some(r)))
+                .is_some_and(|r| transient_mark(r.get("unschedulable")));
+            if !had_transient {
+                continue;
+            }
+            let mut entry = sanitize_entry(store.get(&id), now);
+            entry.shift_remove("unschedulable");
+            if entry.is_empty() {
+                store.shift_remove(&id);
             } else {
-                level.clone()
-            },
-        );
-        m.insert(
-            "schedule_level_mode".into(),
-            Value::from(if level.is_null() { "auto" } else { "manual" }),
-        );
-        m.insert(
-            "weight".into(),
-            if raw["weight"].is_null() {
-                Value::from(DEFAULT_GEMINI_WEIGHT)
-            } else {
-                raw["weight"].clone()
-            },
-        );
-        for k in ["display_name", "slot_code", "slot_seq", "telemetry_enabled"] {
-            m.insert(k.into(), raw[k].clone());
+                store.insert(id, Value::Object(entry));
+            }
         }
-        m.insert(
-            "effective_telemetry_enabled".into(),
-            Value::Bool(resolve_effective_telemetry(
-                raw["telemetry_enabled"].as_bool(),
-                Some(&global),
-            )),
-        );
-        m.insert("unschedulable".into(), raw["unschedulable"].clone());
-        m.insert("unschedulable_reason".into(), uf("reason"));
-        m.insert("unschedulable_detail".into(), uf("detail"));
-        m.insert("unschedulable_at".into(), uf("at"));
-        m.insert("unschedulable_pause_until".into(), uf("pause_until"));
-        m.insert(
-            "unschedulable_upstream_reason".into(),
-            uf("upstream_reason"),
-        );
-        m.insert("unschedulable_validation_url".into(), uf("validation_url"));
-        m.insert("unschedulable_appeal_url".into(), uf("appeal_url"));
-        m.insert("auto_stop".into(), raw["auto_stop"].clone());
-        m.insert(
-            "subscription_expires_at".into(),
-            raw["subscription_expires_at"].clone(),
-        );
-        Value::Object(m)
+        PrefsSnapshot {
+            store,
+            global: self.get_config(),
+            now,
+        }
     }
 
     /// `patch(envId, update)`: `update` keys present = `Object.hasOwn(update, key)`.
@@ -1153,6 +1346,141 @@ impl SlotPrefs {
     }
 }
 
+/// One read of [`SlotPrefs`] (`slotPrefs.snapshot()`): `get` / `resolved` without re-reading
+/// the settings row per environment.
+pub struct PrefsSnapshot {
+    store: Map<String, Value>,
+    global: Value,
+    now: i64,
+}
+
+impl PrefsSnapshot {
+    pub fn get_config(&self) -> &Value {
+        &self.global
+    }
+
+    pub fn get(&self, env_id: &str) -> Value {
+        if env_id.is_empty() {
+            return empty_raw();
+        }
+        format_raw(&sanitize_entry(self.store.get(env_id), self.now))
+    }
+
+    pub fn resolved(&self, env_id: &str) -> Value {
+        format_resolved(&self.get(env_id), &self.global)
+    }
+}
+
+fn empty_raw() -> Value {
+    let mut m = Map::new();
+    m.insert("schedulable".into(), Value::Bool(true));
+    for k in [
+        "schedule_level",
+        "weight",
+        "display_name",
+        "slot_code",
+        "slot_seq",
+        "telemetry_enabled",
+        "unschedulable",
+        "auto_stop",
+        "subscription_expires_at",
+        "subscription_expires_account",
+    ] {
+        m.insert(k.into(), Value::Null);
+    }
+    Value::Object(m)
+}
+
+/// `formatRawEntry(entry)`.
+fn format_raw(raw: &Map<String, Value>) -> Value {
+    let mut m = Map::new();
+    m.insert(
+        "schedulable".into(),
+        Value::Bool(raw.get("schedulable") != Some(&Value::Bool(false))),
+    );
+    for k in [
+        "schedule_level",
+        "weight",
+        "display_name",
+        "slot_code",
+        "slot_seq",
+    ] {
+        m.insert(k.into(), or_null(raw, k));
+    }
+    m.insert(
+        "telemetry_enabled".into(),
+        match raw.get("telemetry_enabled") {
+            Some(Value::Bool(b)) => Value::Bool(*b),
+            _ => Value::Null,
+        },
+    );
+    for k in [
+        "unschedulable",
+        "auto_stop",
+        "subscription_expires_at",
+        "subscription_expires_account",
+    ] {
+        m.insert(k.into(), or_null(raw, k));
+    }
+    Value::Object(m)
+}
+
+/// `formatResolvedEntry(raw, globalConfig)`.
+fn format_resolved(raw: &Value, global: &Value) -> Value {
+    let u = raw.get("unschedulable").filter(|v| !v.is_null());
+    let uf = |k: &str| u.and_then(|u| u.get(k)).cloned().unwrap_or(Value::Null);
+    let level = raw["schedule_level"].clone();
+    let mut m = Map::new();
+    m.insert("schedulable".into(), raw["schedulable"].clone());
+    m.insert(
+        "schedule_level".into(),
+        if level.is_null() {
+            Value::from(DEFAULT_GEMINI_SCHEDULE_LEVEL)
+        } else {
+            level.clone()
+        },
+    );
+    m.insert(
+        "schedule_level_mode".into(),
+        Value::from(if level.is_null() { "auto" } else { "manual" }),
+    );
+    m.insert(
+        "weight".into(),
+        if raw["weight"].is_null() {
+            Value::from(DEFAULT_GEMINI_WEIGHT)
+        } else {
+            raw["weight"].clone()
+        },
+    );
+    for k in ["display_name", "slot_code", "slot_seq", "telemetry_enabled"] {
+        m.insert(k.into(), raw[k].clone());
+    }
+    m.insert(
+        "effective_telemetry_enabled".into(),
+        Value::Bool(resolve_effective_telemetry(
+            raw["telemetry_enabled"].as_bool(),
+            Some(global),
+        )),
+    );
+    m.insert("unschedulable".into(), raw["unschedulable"].clone());
+    m.insert("unschedulable_reason".into(), uf("reason"));
+    m.insert("unschedulable_detail".into(), uf("detail"));
+    m.insert("unschedulable_at".into(), uf("at"));
+    m.insert("unschedulable_pause_until".into(), uf("pause_until"));
+    m.insert(
+        "unschedulable_upstream_reason".into(),
+        uf("upstream_reason"),
+    );
+    m.insert("unschedulable_validation_url".into(), uf("validation_url"));
+    m.insert("unschedulable_appeal_url".into(), uf("appeal_url"));
+    m.insert("auto_stop".into(), raw["auto_stop"].clone());
+    m.insert(
+        "subscription_expires_at".into(),
+        raw["subscription_expires_at"].clone(),
+    );
+    Value::Object(m)
+}
+
 /// `mergeGeminiSlotPrefsIntoEnvs(environments, slotPrefs)` (slot-prefs.mjs:483).
 pub fn merge_slot_prefs_into_envs(envs: &[Value], prefs: &SlotPrefs) -> Vec<Value> {
     if envs.is_empty() {
@@ -1189,4 +1517,79 @@ pub fn merge_slot_prefs_into_envs(envs: &[Value], prefs: &SlotPrefs) -> Vec<Valu
             Value::Object(m)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use serde_json::json;
+
+    type OnReadHook = Box<dyn Fn(&Kv) + Send + Sync>;
+
+    /// A settings table that counts writes and can inject a concurrent PATCH mid-read.
+    #[derive(Default)]
+    struct Kv {
+        map: Mutex<Map<String, Value>>,
+        writes: std::sync::atomic::AtomicUsize,
+        on_read: Mutex<Option<OnReadHook>>,
+    }
+
+    impl SettingsKv for Kv {
+        fn get(&self, key: &str) -> Option<Value> {
+            let v = self.map.lock().get(key).cloned();
+            if key == GEMINI_SLOT_PREFS_KEY {
+                let hook = self.on_read.lock().take();
+                if let Some(hook) = hook {
+                    hook(self);
+                }
+            }
+            v
+        }
+        fn set(&self, key: &str, value: &Value) {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.map.lock().insert(key.to_owned(), value.clone());
+        }
+    }
+
+    #[test]
+    fn a_snapshot_prunes_transient_marks_in_memory_and_never_writes_back() {
+        let kv = Arc::new(Kv::default());
+        kv.map.lock().insert(
+            GEMINI_SLOT_PREFS_KEY.into(),
+            json!({
+                "env-a": { "unschedulable": { "reason": "upstream_502", "detail": "x" } },
+                "env-b": { "display_name": "B" },
+            }),
+        );
+        let prefs = Arc::new(SlotPrefs::new(
+            Some(kv.clone() as Arc<dyn SettingsKv>),
+            Arc::new(|| 1_000),
+        ));
+        let snap = prefs.snapshot();
+        // The transient mark is gone from what the poll projects ...
+        assert!(
+            snap.get("env-a")["unschedulable"].is_null(),
+            "{}",
+            snap.get("env-a")
+        );
+        // ... and nothing was persisted by the read.
+        assert_eq!(kv.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Simulate a concurrent PATCH on env-b landing right after snapshot() reads the old
+        // settings map (which still holds env-a's transient mark). Because snapshot() never writes
+        // back the whole map, the concurrent PATCH is preserved.
+        let prefs_for_hook = prefs.clone();
+        *kv.on_read.lock() = Some(Box::new(move |_| {
+            let mut update = Map::new();
+            update.insert("schedulable".into(), Value::Bool(false));
+            update.insert("display_name".into(), Value::from("B-renamed"));
+            prefs_for_hook.patch("env-b", &update).expect("patch");
+        }));
+        let _ = prefs.snapshot();
+        let stored = kv.get(GEMINI_SLOT_PREFS_KEY).unwrap();
+        assert_eq!(stored["env-b"]["schedulable"], false, "{stored}");
+        assert_eq!(stored["env-b"]["display_name"], "B-renamed", "{stored}");
+        assert_eq!(kv.writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }

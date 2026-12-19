@@ -1,10 +1,13 @@
+import type { ReactNode } from 'react'
 import type {
   useMutation,
+  UseMutationOptions,
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as apiModule from '@/lib/api'
 import * as switchModule from '@/components/ui/switch'
 import {
   GEMINI_DEFAULTS,
@@ -17,19 +20,77 @@ import {
 } from './gemini-config-pane'
 import {
   DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+  formatGoogleAiPlanHeadersJson,
   formatTransportLabel,
   GoogleAiPlanAccountCard,
+  GoogleAiPlanConfigSection,
+  mergeGoogleAiPlanDraft,
   normalizeGoogleAiPlanStatus,
   resolveOAuthPollOutcome,
 } from './google-ai-plan-section'
 import { SETTINGS_NAV_GROUPS, SETTINGS_TABS, settingsTabId } from './navigation'
 import { updatePanelRouting } from './queries'
 import { buildRoutingSavePayload } from './routing-draft'
+import * as schedulerControls from './scheduler-controls'
 
 const slotFixture = vi.hoisted(() => ({
   unknown: false,
   inventoryQueryFn: null as
     ((ctx: { signal: AbortSignal }) => Promise<unknown>) | null,
+  googleAiPlanState: {
+    calls: 0,
+    isLoading: false,
+    isError: false,
+    error: null as Error | null,
+    data: undefined as Record<string, unknown> | undefined,
+    dataUpdatedAt: 1,
+  },
+  googleAiPlanStatus: null as null | Record<string, unknown>,
+  hookHarness: null as null | {
+    values: unknown[]
+    cursor: number
+    refs?: Array<{ current: unknown }>
+    refCursor?: number
+    effects?: Array<() => void | (() => void)>
+  },
+  confirmDialogs: [] as Array<{
+    open: boolean
+    title: ReactNode
+    desc: ReactNode
+    isLoading?: boolean
+    disabled?: boolean
+    onOpenChange: (open: boolean) => void
+    handleConfirm?: () => void
+  }>,
+  buttonClicks: [] as Array<{
+    label: string
+    onClick?: () => void
+    disabled?: boolean
+  }>,
+  mutations: [] as Array<{
+    options: UseMutationOptions<unknown, Error, unknown, unknown>
+    mutateSpy: ReturnType<typeof vi.fn>
+  }>,
+  inputs: [] as Array<{
+    id?: string
+    ariaLabel?: string
+    value?: unknown
+    onChange?: (e: { target: { value: string } }) => void
+    onKeyDown?: (e: {
+      key: string
+      preventDefault: () => void
+      nativeEvent: { isComposing: boolean }
+      keyCode: number
+    }) => void
+  }>,
+  textareas: [] as Array<{
+    id?: string
+    value?: unknown
+    onChange?: (e: { target: { value: string } }) => void
+  }>,
+  pendingPredicate: null as
+    | null
+    | ((opts: UseMutationOptions<unknown, Error, unknown, unknown>) => boolean),
 }))
 const configFixture = vi.hoisted(() => ({
   telemetry_enabled: true,
@@ -42,6 +103,165 @@ type ReactQuery = {
   useMutation: typeof useMutation
   useQuery: typeof useQuery
 }
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      const harness = slotFixture.hookHarness
+      if (!harness) return actual.useState(initial as never)
+      const idx = harness.cursor++
+      if (idx >= harness.values.length) {
+        harness.values[idx] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        harness.values[idx],
+        (next: unknown) => {
+          harness.values[idx] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(harness.values[idx])
+              : next
+        },
+      ]
+    },
+    useRef: (initial: unknown) => {
+      const harness = slotFixture.hookHarness
+      if (!harness?.refs) return actual.useRef(initial)
+      const idx = (harness.refCursor ??= 0)
+      harness.refCursor = idx + 1
+      harness.refs[idx] ??= { current: initial }
+      return harness.refs[idx]
+    },
+    useEffect: (
+      effect: () => void | (() => void),
+      deps?: readonly unknown[]
+    ) => {
+      const harness = slotFixture.hookHarness
+      if (harness) {
+        harness.effects?.push(effect)
+        return
+      }
+      return actual.useEffect(effect, deps)
+    },
+  }
+})
+
+vi.mock('@/components/confirm-dialog', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/confirm-dialog')>()
+  return {
+    ConfirmDialog: (props: (typeof slotFixture.confirmDialogs)[number]) => {
+      slotFixture.confirmDialogs.push(props)
+      return actual.ConfirmDialog(props as never)
+    },
+  }
+})
+
+vi.mock('@/components/ui/alert-dialog', () => ({
+  AlertDialog: ({
+    open,
+    children,
+  }: {
+    open?: boolean
+    children?: ReactNode
+  }) => (open ? <div data-slot='alert-dialog'>{children}</div> : null),
+  AlertDialogContent: ({ children }: { children?: ReactNode }) => (
+    <div data-slot='alert-dialog-content'>{children}</div>
+  ),
+  AlertDialogHeader: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogFooter: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogTitle: ({ children }: { children?: ReactNode }) => (
+    <h2>{children}</h2>
+  ),
+  AlertDialogDescription: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  AlertDialogCancel: ({
+    children,
+    disabled,
+  }: {
+    children?: ReactNode
+    disabled?: boolean
+  }) => (
+    <button type='button' disabled={disabled}>
+      {children}
+    </button>
+  ),
+}))
+
+vi.mock('@/components/ui/button', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/button')>()
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number')
+      return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && 'props' in node) {
+      return textOf(
+        (node as { props?: { children?: unknown } }).props?.children
+      )
+    }
+    return ''
+  }
+  return {
+    ...actual,
+    Button: (props: React.ComponentProps<typeof actual.Button>) => {
+      slotFixture.buttonClicks.push({
+        label: textOf(props.children).trim(),
+        onClick: props.onClick as (() => void) | undefined,
+        disabled: props.disabled,
+      })
+      return actual.Button(props)
+    },
+  }
+})
+
+vi.mock('@/components/ui/input', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/input')>()
+  return {
+    ...actual,
+    Input: (props: React.ComponentProps<typeof actual.Input>) => {
+      slotFixture.inputs.push({
+        id: props.id,
+        ariaLabel: props['aria-label'],
+        value: props.value,
+        onChange: props.onChange as unknown as (e: {
+          target: { value: string }
+        }) => void,
+        onKeyDown: props.onKeyDown as unknown as (e: {
+          key: string
+          preventDefault: () => void
+          nativeEvent: { isComposing: boolean }
+          keyCode: number
+        }) => void,
+      })
+      return actual.Input(props)
+    },
+  }
+})
+
+vi.mock('@/components/ui/textarea', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/ui/textarea')>()
+  return {
+    ...actual,
+    Textarea: (props: React.ComponentProps<typeof actual.Textarea>) => {
+      slotFixture.textareas.push({
+        id: props.id,
+        value: props.value,
+        onChange: props.onChange as unknown as (e: {
+          target: { value: string }
+        }) => void,
+      })
+      return actual.Textarea(props)
+    },
+  }
+})
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({
@@ -62,12 +282,37 @@ vi.mock('@tanstack/react-router', () => ({
 vi.mock('@tanstack/react-query', async (importOriginal) => ({
   ...((await importOriginal()) as ReactQuery),
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
-  useMutation: () => ({ isPending: false, mutate: vi.fn() }),
+  useMutation: (
+    options?: UseMutationOptions<unknown, Error, unknown, unknown>
+  ) => {
+    const mutateSpy = vi.fn((vars: unknown) => {
+      if (options?.mutationFn) {
+        return options.mutationFn(vars, {} as never)
+      }
+      return undefined
+    })
+    if (options) {
+      slotFixture.mutations.push({ options, mutateSpy })
+    }
+    return {
+      isPending: Boolean(options && slotFixture.pendingPredicate?.(options)),
+      mutate: mutateSpy,
+    }
+  },
   useQuery: (options?: {
     queryKey?: readonly unknown[]
     queryFn?: (ctx: { signal: AbortSignal }) => Promise<unknown>
   }) => {
     const key = Array.isArray(options?.queryKey) ? options.queryKey : []
+    if (key.includes('google-ai-plan') && slotFixture.googleAiPlanStatus) {
+      return {
+        data: slotFixture.googleAiPlanStatus,
+        dataUpdatedAt: slotFixture.googleAiPlanState.dataUpdatedAt,
+        isFetching: false,
+        isError: false,
+        refetch: vi.fn(),
+      }
+    }
     if (key.includes('gemini-environments')) {
       slotFixture.inventoryQueryFn = options?.queryFn ?? null
       return {
@@ -99,6 +344,24 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
         },
         isFetching: false,
         isError: false,
+        refetch: vi.fn(),
+      }
+    }
+    if (key.includes('google-ai-plan')) {
+      slotFixture.googleAiPlanState.calls += 1
+      const hasExplicitData = slotFixture.googleAiPlanState.data !== undefined
+      return {
+        data: hasExplicitData
+          ? slotFixture.googleAiPlanState.data
+          : slotFixture.googleAiPlanState.isLoading ||
+              slotFixture.googleAiPlanState.isError
+            ? undefined
+            : { ok: true, runtime: 'rust', config: {} },
+        dataUpdatedAt: slotFixture.googleAiPlanState.dataUpdatedAt,
+        isLoading: slotFixture.googleAiPlanState.isLoading,
+        isFetching: false,
+        isError: slotFixture.googleAiPlanState.isError,
+        error: slotFixture.googleAiPlanState.error,
         refetch: vi.fn(),
       }
     }
@@ -226,6 +489,7 @@ describe('settings Gemini entry & scheduling config pane', () => {
     expect(html).toContain('入口与协议准入')
     expect(html).toContain('官方 Gemini 请求体透传')
     expect(html).toContain('调度策略与粘性会话')
+    expect(html).toContain('>跟随全局<')
     expect(html).toContain('>平衡<')
     expect(html).toContain('>填充<')
     expect(html).toContain('>缓存优先<')
@@ -265,6 +529,7 @@ describe('settings Gemini entry & scheduling config pane', () => {
   })
 
   it('defaults the Gemini first-byte timeout and the Google AI Plan header timeout to 180s', () => {
+    expect(GEMINI_DEFAULTS.pool.strategy).toBeNull()
     expect(GEMINI_DEFAULTS.pool.first_byte_timeout_ms).toBe(180_000)
     expect(DEFAULT_GOOGLE_AI_PLAN_CONFIG.header_timeout_ms).toBe(180_000)
     expect(
@@ -378,7 +643,7 @@ describe('settings Gemini entry & scheduling config pane', () => {
     expect(customRoutingHtml).toContain('aria-valuemax="604800"')
     expect(customRoutingHtml).not.toContain('id="gemini-account-cooldown"')
     expect(customRoutingHtml).toMatch(
-      /data-slot="slider"[^>]*id="gemini-quota-cooldown"/
+      /data-slot="slider-thumb"[^>]*id="gemini-quota-cooldown"/
     )
     expect(customRoutingHtml).toContain('aria-valuemax="3600000"')
     const customIdleSlice = customRoutingHtml.slice(
@@ -666,6 +931,686 @@ describe('GeminiConfigPane native side-request controls', () => {
         })
       )
       value = next
+    }
+  })
+
+  it('requires typing ID before deleting a standalone Google AI Plan account, clears input on cancel/target change/success, and locks confirm while isLoading', () => {
+    const apiSpy = vi
+      .spyOn(apiModule, 'api')
+      .mockResolvedValue({ ok: true } as never)
+    const makeEnv = (id: string, name: string) => ({
+      id,
+      name,
+      proxy_configured: false,
+      schedulable: true,
+      schedule_level: 0,
+      weight: 10,
+      standalone: true as const,
+      transport_mode: 'google_ai_plan' as const,
+      effective_transport: 'google_ai_plan' as const,
+      credential: {
+        bound: true,
+        ready: true,
+        email: `${id}@example.com`,
+        reauth_required: false,
+        has_dpop_key: true,
+      },
+    })
+    slotFixture.googleAiPlanStatus = {
+      ok: true,
+      runtime: 'rust',
+      config: DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+      endpoints: {
+        base: '/v1/google-ai-plan',
+        anthropic_messages: '/v1/google-ai-plan/v1/messages',
+        openai_chat: '/v1/google-ai-plan/v1/chat/completions',
+        openai_responses: '/v1/google-ai-plan/v1/responses',
+        gemini_v1beta:
+          '/v1/google-ai-plan/v1beta/models/{model}:streamGenerateContent',
+        interactions:
+          '/v1/google-ai-plan/v1beta/interactions:createPerUserQuota',
+        interactions_root: '/v1beta/interactions:createPerUserQuota',
+        models: '/v1/google-ai-plan/v1/models',
+      },
+      ready_account_count: 2,
+      accounts: {},
+      standalone_environments: [
+        makeEnv('gap-standalone-1', 'Ultra-01'),
+        makeEnv('gap-standalone-2', 'Ultra-02'),
+      ],
+    }
+    slotFixture.hookHarness = { values: [], cursor: 0 }
+
+    const renderSection = () => {
+      slotFixture.hookHarness!.cursor = 0
+      slotFixture.confirmDialogs.length = 0
+      slotFixture.buttonClicks.length = 0
+      slotFixture.inputs.length = 0
+      slotFixture.mutations.length = 0
+      return renderToStaticMarkup(<GoogleAiPlanConfigSection />)
+    }
+
+    const enterEvent = () => ({
+      key: 'Enter',
+      preventDefault: vi.fn(),
+      nativeEvent: { isComposing: false },
+      keyCode: 13,
+    })
+
+    try {
+      renderSection()
+      const deleteTriggers = slotFixture.buttonClicks.filter(
+        (b) => b.label === '删除账号'
+      )
+      expect(deleteTriggers).toHaveLength(2)
+      deleteTriggers[0]?.onClick?.()
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      // Empty value -> disabled & Enter/handleConfirm blocked
+      const openHtml = renderSection()
+      const emptyDialog =
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]
+      expect(emptyDialog?.open).toBe(true)
+      expect(emptyDialog?.title).toBe('删除独立账号 gap-standalone-1')
+      expect(emptyDialog?.disabled).toBe(true)
+      expect(openHtml).toContain('输入独立账号 ID')
+      emptyDialog?.handleConfirm?.()
+      slotFixture.inputs
+        .find((i) => i.ariaLabel === '确认 ID')
+        ?.onKeyDown?.(enterEvent())
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      // Wrong ID -> stays disabled & blocked
+      slotFixture.inputs
+        .find((i) => i.ariaLabel === '确认 ID')
+        ?.onChange?.({ target: { value: 'wrong-id' } })
+      renderSection()
+      const wrongDialog =
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]
+      expect(wrongDialog?.disabled).toBe(true)
+      wrongDialog?.handleConfirm?.()
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      // Cancel clears input
+      wrongDialog?.onOpenChange(false)
+      renderSection()
+      expect(
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]?.open
+      ).toBe(false)
+
+      // Switching target opens with clean empty input
+      slotFixture.buttonClicks
+        .filter((b) => b.label === '删除账号')[1]
+        ?.onClick?.()
+      renderSection()
+      expect(
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]?.title
+      ).toBe('删除独立账号 gap-standalone-2')
+      expect(
+        slotFixture.inputs.find((i) => i.ariaLabel === '确认 ID')?.value
+      ).toBe('')
+
+      // Matching ID (with whitespace) enables confirm & triggers DELETE via Enter and handleConfirm
+      slotFixture.inputs
+        .find((i) => i.ariaLabel === '确认 ID')
+        ?.onChange?.({ target: { value: ' gap-standalone-2 ' } })
+      renderSection()
+      const matchedDialog =
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]
+      expect(matchedDialog?.disabled).toBe(false)
+      slotFixture.inputs
+        .find((i) => i.ariaLabel === '确认 ID')
+        ?.onKeyDown?.(enterEvent())
+      expect(apiSpy).toHaveBeenCalledWith(
+        '/api/panel/gemini/google-ai-plan/environments/gap-standalone-2',
+        { method: 'DELETE' }
+      )
+
+      // During isLoading, confirm button inside dialog is disabled and Enter/confirm ignored
+      slotFixture.pendingPredicate = (opts) =>
+        String(opts.mutationFn).includes('DELETE')
+      apiSpy.mockClear()
+      const pendingHtml = renderSection()
+      const pendingDialog =
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]
+      expect(pendingDialog?.isLoading).toBe(true)
+      const dialogBtns =
+        (pendingHtml.split('data-slot="alert-dialog-content"')[1] || '').match(
+          /<button\b[^>]*>[\s\S]*?<\/button>/g
+        ) || []
+      expect(dialogBtns.find((b) => b.includes('>删除账号<'))).toContain(
+        'disabled=""'
+      )
+      pendingDialog?.handleConfirm?.()
+      slotFixture.inputs
+        .find((i) => i.ariaLabel === '确认 ID')
+        ?.onKeyDown?.(enterEvent())
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      // Success callback closes dialog and clears input
+      slotFixture.pendingPredicate = null
+      const delMut = slotFixture.mutations.find((m) =>
+        String(m.options.mutationFn).includes('DELETE')
+      )
+      delMut?.options.onSuccess?.(
+        { ok: true },
+        'gap-standalone-2',
+        undefined,
+        {} as never
+      )
+      renderSection()
+      expect(
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]?.open
+      ).toBe(false)
+    } finally {
+      slotFixture.googleAiPlanStatus = null
+      slotFixture.hookHarness = null
+      slotFixture.pendingPredicate = null
+      apiSpy.mockRestore()
+    }
+  })
+})
+
+describe('GoogleAiPlanConfigSection loading, error, and single-observer guard', () => {
+  it('uses one query observer and shows skeleton on loading and alert on error', () => {
+    slotFixture.googleAiPlanState.calls = 0
+    slotFixture.googleAiPlanState.isLoading = true
+    slotFixture.googleAiPlanState.isError = false
+    slotFixture.googleAiPlanState.error = null
+    try {
+      const loadingHtml = renderToStaticMarkup(<GoogleAiPlanConfigSection />)
+      expect(slotFixture.googleAiPlanState.calls).toBe(1)
+      expect(loadingHtml).toContain('role="status"')
+      expect(loadingHtml).toContain('aria-busy="true"')
+      expect(loadingHtml).toContain('data-slot="skeleton"')
+      expect(loadingHtml).toContain('官方转发链路（Google AI Plan / pi 协议）')
+      expect(loadingHtml).not.toContain('启用全局官方转发')
+      expect(loadingHtml).not.toContain('<input')
+      expect(loadingHtml).not.toContain('role="switch"')
+      expect(loadingHtml).not.toContain('<textarea')
+
+      slotFixture.googleAiPlanState.calls = 0
+      slotFixture.googleAiPlanState.isLoading = false
+      slotFixture.googleAiPlanState.isError = true
+      slotFixture.googleAiPlanState.error = new Error('gateway 502')
+      const errorHtml = renderToStaticMarkup(<GoogleAiPlanConfigSection />)
+      expect(slotFixture.googleAiPlanState.calls).toBe(1)
+      expect(errorHtml).toContain('role="alert"')
+      expect(errorHtml).toContain('gateway 502')
+      expect(errorHtml).not.toContain('启用全局官方转发')
+
+      slotFixture.googleAiPlanState.calls = 0
+      slotFixture.googleAiPlanState.isError = false
+      slotFixture.googleAiPlanState.error = null
+      const okHtml = renderToStaticMarkup(<GoogleAiPlanConfigSection />)
+      expect(slotFixture.googleAiPlanState.calls).toBe(1)
+      expect(okHtml).toContain('启用全局官方转发')
+
+      // Background refresh failure with cached data keeps form mounted and displays retry prompt.
+      slotFixture.googleAiPlanState.calls = 0
+      slotFixture.googleAiPlanState.isLoading = false
+      slotFixture.googleAiPlanState.isError = true
+      slotFixture.googleAiPlanState.error = new Error('gateway 503')
+      slotFixture.googleAiPlanState.data = {
+        ok: true,
+        runtime: 'rust',
+        config: { user_agent: 'cached-pi/2.0' },
+      }
+      const staleErrorHtml = renderToStaticMarkup(<GoogleAiPlanConfigSection />)
+      expect(slotFixture.googleAiPlanState.calls).toBe(1)
+      expect(staleErrorHtml).toContain('role="alert"')
+      expect(staleErrorHtml).toContain('刷新官方转发链路状态失败')
+      expect(staleErrorHtml).toContain('gateway 503')
+      expect(staleErrorHtml).toContain('重试')
+      expect(staleErrorHtml).toContain('启用全局官方转发')
+      expect(staleErrorHtml).toContain('cached-pi/2.0')
+
+      // Dirty draft fields are preserved when a background retry/refresh succeeds.
+      const prevServer = {
+        ...DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+        user_agent: 'pi/0.68.0',
+        enabled: false,
+      }
+      const dirtyDraft = {
+        ...prevServer,
+        user_agent: 'my-edited-ua/3.0',
+      }
+      const nextServer = {
+        ...prevServer,
+        user_agent: 'pi/0.68.0',
+        enabled: true,
+      }
+      expect(
+        mergeGoogleAiPlanDraft(dirtyDraft, prevServer, nextServer)
+      ).toEqual({
+        ...nextServer,
+        user_agent: 'my-edited-ua/3.0',
+      })
+      expect(
+        mergeGoogleAiPlanDraft(dirtyDraft, prevServer, nextServer, true)
+      ).toEqual(nextServer)
+      expect(formatGoogleAiPlanHeadersJson({ 'X-Test': '1' })).toBe(
+        '{\n  "X-Test": "1"\n}'
+      )
+      expect(formatGoogleAiPlanHeadersJson({})).toBe('{}')
+    } finally {
+      slotFixture.googleAiPlanState.isLoading = false
+      slotFixture.googleAiPlanState.isError = false
+      slotFixture.googleAiPlanState.error = null
+      slotFixture.googleAiPlanState.data = undefined
+      slotFixture.googleAiPlanState.dataUpdatedAt = 1
+    }
+  })
+
+  it('preserves edits made while PUT is pending even when PUT returns old config and status GET fails 503', () => {
+    const apiSpy = vi
+      .spyOn(apiModule, 'api')
+      .mockResolvedValue({ ok: true } as never)
+    slotFixture.googleAiPlanState.calls = 0
+    slotFixture.googleAiPlanState.isLoading = false
+    slotFixture.googleAiPlanState.isError = false
+    slotFixture.googleAiPlanState.error = null
+    slotFixture.googleAiPlanState.dataUpdatedAt = 1
+    slotFixture.googleAiPlanState.data = {
+      ok: true,
+      runtime: 'rust',
+      config: DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+    }
+    slotFixture.hookHarness = {
+      values: [],
+      cursor: 0,
+      refs: [],
+      refCursor: 0,
+      effects: [],
+    }
+
+    const renderSection = (runEffects = false) => {
+      slotFixture.hookHarness!.cursor = 0
+      slotFixture.hookHarness!.refCursor = 0
+      slotFixture.hookHarness!.effects = []
+      slotFixture.confirmDialogs.length = 0
+      slotFixture.buttonClicks.length = 0
+      slotFixture.inputs.length = 0
+      slotFixture.textareas.length = 0
+      slotFixture.mutations.length = 0
+      const html = renderToStaticMarkup(<GoogleAiPlanConfigSection />)
+      if (runEffects) {
+        for (const eff of slotFixture.hookHarness!.effects) {
+          eff()
+        }
+      }
+      return html
+    }
+
+    try {
+      renderSection(true)
+
+      // Edit User-Agent to "first" and custom headers to {"X-A":"a"}, then click Save
+      slotFixture.inputs
+        .find((i) => i.id === 'gap-user-agent')
+        ?.onChange?.({ target: { value: 'first' } })
+      slotFixture.textareas
+        .find((t) => t.id === 'gap-custom-headers')
+        ?.onChange?.({ target: { value: '{"X-A":"a"}' } })
+      renderSection()
+
+      const saveBtn = slotFixture.buttonClicks.find(
+        (b) => b.label === '保存官方转发配置'
+      )
+      expect(saveBtn).toBeDefined()
+      saveBtn?.onClick?.()
+
+      const saveMut = slotFixture.mutations.find((m) =>
+        String(m.options.mutationFn).includes('/google-ai-plan/config')
+      )
+      expect(saveMut).toBeDefined()
+      expect(saveMut?.mutateSpy).toHaveBeenCalledTimes(1)
+      const submittedVars = saveMut?.mutateSpy.mock.calls[0]?.[0] as {
+        payload: Record<string, unknown>
+      }
+      expect(submittedVars.payload).toMatchObject({
+        user_agent: 'first',
+        custom_headers: { 'X-A': 'a' },
+      })
+      expect(submittedVars.payload).not.toHaveProperty('header_timeout_ms')
+
+      // While PUT is pending, user edits form to "second" and {"X-B":"b"}
+      slotFixture.inputs
+        .find((i) => i.id === 'gap-user-agent')
+        ?.onChange?.({ target: { value: 'second' } })
+      slotFixture.textareas
+        .find((t) => t.id === 'gap-custom-headers')
+        ?.onChange?.({ target: { value: '{"X-B":"b"}' } })
+      renderSection()
+
+      // PUT succeeds returning the first submitted config
+      const returnedConfig = {
+        ...DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+        user_agent: 'first',
+        custom_headers: { 'X-A': 'a' },
+      }
+      saveMut?.options.onSuccess?.(
+        { ok: true, config: returnedConfig },
+        submittedVars,
+        undefined,
+        {} as never
+      )
+
+      // Subsequent status GET fails with 503
+      slotFixture.googleAiPlanState.isError = true
+      slotFixture.googleAiPlanState.error = new Error('gateway 503')
+      const after503Html = renderSection(true)
+
+      expect(after503Html).toContain('刷新官方转发链路状态失败')
+      expect(after503Html).toContain('gateway 503')
+      expect(
+        slotFixture.inputs.find((i) => i.id === 'gap-user-agent')?.value
+      ).toBe('second')
+      expect(
+        slotFixture.textareas.find((t) => t.id === 'gap-custom-headers')?.value
+      ).toBe('{"X-B":"b"}')
+
+      // Even if a later status GET retry succeeds with the saved "first" config, newer inputs stay intact
+      slotFixture.googleAiPlanState.isError = false
+      slotFixture.googleAiPlanState.error = null
+      slotFixture.googleAiPlanState.dataUpdatedAt = 2
+      slotFixture.googleAiPlanState.data = {
+        ok: true,
+        runtime: 'rust',
+        config: returnedConfig,
+      }
+      renderSection(true)
+      renderSection()
+      expect(
+        slotFixture.inputs.find((i) => i.id === 'gap-user-agent')?.value
+      ).toBe('second')
+      expect(
+        slotFixture.textareas.find((t) => t.id === 'gap-custom-headers')?.value
+      ).toBe('{"X-B":"b"}')
+
+      // Second save after 503 preserves dirty header_timeout_ms reverted while PUT #1 was pending.
+      slotFixture.inputs
+        .find((i) => i.id === 'gap-hdr-timeout')
+        ?.onChange?.({ target: { value: '90000' } })
+      renderSection()
+
+      const saveBtn2 = slotFixture.buttonClicks.find(
+        (b) => b.label === '保存官方转发配置'
+      )
+      saveBtn2?.onClick?.()
+      const saveMut2 = slotFixture.mutations.find((m) =>
+        String(m.options.mutationFn).includes('/google-ai-plan/config')
+      )
+      const firstTimeoutVars = saveMut2?.mutateSpy.mock.calls[0]?.[0] as {
+        payload: Record<string, unknown>
+      }
+      expect(firstTimeoutVars.payload.header_timeout_ms).toBe(90_000)
+
+      // Revert back to 180000 while PUT is in flight
+      slotFixture.inputs
+        .find((i) => i.id === 'gap-hdr-timeout')
+        ?.onChange?.({ target: { value: '180000' } })
+      renderSection()
+
+      const returned90kConfig = {
+        ...returnedConfig,
+        header_timeout_ms: 90_000,
+      }
+      saveMut2?.options.onSuccess?.(
+        { ok: true, config: returned90kConfig },
+        firstTimeoutVars,
+        undefined,
+        {} as never
+      )
+
+      // Status GET still fails 503 (query data stays at 180000, prevServerCfgRef holds 90000)
+      slotFixture.googleAiPlanState.isError = true
+      slotFixture.googleAiPlanState.error = new Error('gateway 503')
+      renderSection()
+      expect(
+        slotFixture.inputs.find((i) => i.id === 'gap-hdr-timeout')?.value
+      ).toBe('180000')
+
+      // Second save must compare against confirmed server snapshot (90000) and send 180000
+      const saveBtn3 = slotFixture.buttonClicks.find(
+        (b) => b.label === '保存官方转发配置'
+      )
+      saveBtn3?.onClick?.()
+      const saveMut3 = slotFixture.mutations.find((m) =>
+        String(m.options.mutationFn).includes('/google-ai-plan/config')
+      )
+      const secondTimeoutVars = saveMut3?.mutateSpy.mock.calls[0]?.[0] as {
+        payload: Record<string, unknown>
+      }
+      expect(secondTimeoutVars.payload.header_timeout_ms).toBe(180_000)
+
+      // Once confirmed at 180000, subsequent save without timeout edits omits header_timeout_ms
+      saveMut3?.options.onSuccess?.(
+        { ok: true, config: returnedConfig },
+        secondTimeoutVars,
+        undefined,
+        {} as never
+      )
+      slotFixture.googleAiPlanState.isError = false
+      slotFixture.googleAiPlanState.error = null
+      slotFixture.googleAiPlanState.dataUpdatedAt = 3
+      slotFixture.googleAiPlanState.data = {
+        ok: true,
+        runtime: 'rust',
+        config: returnedConfig,
+      }
+      renderSection(true)
+      renderSection()
+      const saveBtn4 = slotFixture.buttonClicks.find(
+        (b) => b.label === '保存官方转发配置'
+      )
+      saveBtn4?.onClick?.()
+      const saveMut4 = slotFixture.mutations.find((m) =>
+        String(m.options.mutationFn).includes('/google-ai-plan/config')
+      )
+      const unchangedTimeoutVars = saveMut4?.mutateSpy.mock.calls[0]?.[0] as {
+        payload: Record<string, unknown>
+      }
+      expect(unchangedTimeoutVars.payload).not.toHaveProperty(
+        'header_timeout_ms'
+      )
+    } finally {
+      slotFixture.hookHarness = null
+      slotFixture.googleAiPlanState.isLoading = false
+      slotFixture.googleAiPlanState.isError = false
+      slotFixture.googleAiPlanState.error = null
+      slotFixture.googleAiPlanState.data = undefined
+      slotFixture.googleAiPlanState.dataUpdatedAt = 1
+      apiSpy.mockRestore()
+    }
+  })
+})
+
+describe('GeminiConfigPane scheduling strategy inherit (null) support', () => {
+  it('defaults to 跟随全局 (inherit) when strategy is null/empty/omitted, highlights explicit overrides, and emits null on 跟随全局 click', async () => {
+    const selectedTitleFor = (strategy: unknown, pending = false) => {
+      const html = renderToStaticMarkup(
+        <GeminiConfigPane
+          value={{
+            enabled: true,
+            pool: strategy === undefined ? {} : { strategy },
+          }}
+          pendingCards={pending ? { strategy: true } : undefined}
+          onChange={vi.fn()}
+        />
+      )
+      const groupStart = html.indexOf('aria-label="Gemini 调度策略"')
+      const groupEnd = html.indexOf('aria-label="单 CRAGGemini', groupStart)
+      const groupSlice = html.slice(
+        groupStart,
+        groupEnd > groupStart ? groupEnd : undefined
+      )
+      const selected = [
+        ...groupSlice.matchAll(
+          /role="radio" aria-checked="true"[\s\S]*?<span class="text-sm font-semibold">([^<]+)<\/span>/g
+        ),
+      ].map((m) => m[1])
+      return { selected, html }
+    }
+
+    for (const inheritVal of [undefined, null, '', 'inherit']) {
+      expect(selectedTitleFor(inheritVal).selected).toEqual(['跟随全局'])
+    }
+    expect(selectedTitleFor('balanced').selected).toEqual(['平衡'])
+    expect(selectedTitleFor('round_robin').selected).toEqual(['平衡'])
+    expect(selectedTitleFor('fill').selected).toEqual(['填充'])
+    expect(selectedTitleFor('cache_first').selected).toEqual(['缓存优先'])
+
+    const pendingRes = selectedTitleFor('cache_first', true)
+    expect(pendingRes.html).toContain('待保存')
+
+    const { isValidElement } = await import('react')
+    const sectionSpy = vi.spyOn(schedulerControls, 'PaneSection')
+    const onChange = vi.fn()
+    renderToStaticMarkup(
+      <GeminiConfigPane
+        value={{
+          enabled: true,
+          pool: { strategy: 'cache_first', accounts_per_daemon: 50 },
+        }}
+        onChange={onChange}
+      />
+    )
+    const strategySection = sectionSpy.mock.calls.find(
+      ([props]) => props.title === '调度策略与粘性会话'
+    )?.[0]
+    expect(strategySection).toBeDefined()
+
+    const findRadioByTitle = (
+      node: React.ReactNode,
+      title: string
+    ): (() => void) | undefined => {
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findRadioByTitle(item, title)
+          if (hit) return hit
+        }
+        return undefined
+      }
+      if (
+        isValidElement<{
+          role?: string
+          onClick?: () => void
+          children?: React.ReactNode
+        }>(node)
+      ) {
+        if (
+          node.props.role === 'radio' &&
+          renderToStaticMarkup(<>{node.props.children}</>).includes(title)
+        ) {
+          return node.props.onClick
+        }
+        return findRadioByTitle(node.props.children, title)
+      }
+      return undefined
+    }
+
+    const clickInherit = findRadioByTitle(strategySection?.children, '跟随全局')
+    const clickFill = findRadioByTitle(strategySection?.children, '填充')
+    expect(clickInherit).toBeTypeOf('function')
+    expect(clickFill).toBeTypeOf('function')
+
+    clickInherit?.()
+    expect(onChange).toHaveBeenLastCalledWith({
+      enabled: true,
+      pool: { strategy: null, accounts_per_daemon: 50 },
+    })
+
+    clickFill?.()
+    expect(onChange).toHaveBeenLastCalledWith({
+      enabled: true,
+      pool: { strategy: 'fill', accounts_per_daemon: 50 },
+    })
+  })
+
+  it('gates unbindOAuth behind shared ConfirmDialog and uses destructive-outline buttons', () => {
+    const apiSpy = vi
+      .spyOn(apiModule, 'api')
+      .mockResolvedValue({ ok: true } as never)
+    const standaloneEnv = {
+      id: 'gap-standalone-1',
+      name: 'Ultra-01',
+      proxy_configured: false,
+      schedulable: true,
+      schedule_level: 0,
+      weight: 10,
+      standalone: true as const,
+      transport_mode: 'google_ai_plan' as const,
+      effective_transport: 'google_ai_plan' as const,
+      credential: {
+        bound: true,
+        ready: true,
+        email: 'gap-1@example.com',
+        reauth_required: false,
+        has_dpop_key: true,
+      },
+    }
+    slotFixture.googleAiPlanStatus = {
+      ok: true,
+      runtime: 'rust',
+      config: DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+      endpoints: {
+        base: '/v1/google-ai-plan',
+        anthropic_messages: '/v1/google-ai-plan/v1/messages',
+        openai_chat: '/v1/google-ai-plan/v1/chat/completions',
+        openai_responses: '/v1/google-ai-plan/v1/responses',
+        gemini_v1beta:
+          '/v1/google-ai-plan/v1beta/models/{model}:streamGenerateContent',
+        interactions:
+          '/v1/google-ai-plan/v1beta/interactions:createPerUserQuota',
+        interactions_root: '/v1beta/interactions:createPerUserQuota',
+        models: '/v1/google-ai-plan/v1/models',
+      },
+      ready_account_count: 1,
+      accounts: {
+        'gap-standalone-1': standaloneEnv,
+      },
+      standalone_environments: [standaloneEnv],
+    }
+    slotFixture.hookHarness = { values: [], cursor: 0 }
+
+    const renderSection = () => {
+      slotFixture.hookHarness!.cursor = 0
+      slotFixture.confirmDialogs.length = 0
+      slotFixture.buttonClicks.length = 0
+      slotFixture.inputs.length = 0
+      slotFixture.mutations.length = 0
+      return renderToStaticMarkup(<GoogleAiPlanConfigSection />)
+    }
+
+    try {
+      const html = renderSection()
+      expect(html).toContain('解绑 OAuth')
+      expect(html).toContain('删除账号')
+      expect(slotFixture.confirmDialogs).toHaveLength(1)
+
+      const unbindBtn = slotFixture.buttonClicks.find(
+        (b) => b.label === '解绑 OAuth'
+      )
+      expect(unbindBtn).toBeDefined()
+      unbindBtn?.onClick?.()
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      renderSection()
+      const dialog = slotFixture.confirmDialogs[0]
+      expect(dialog?.open).toBe(true)
+      expect(String(dialog?.title)).toContain('解绑 Google AI Plan OAuth')
+      expect(String(dialog?.desc)).toContain('gap-standalone-1')
+
+      dialog?.handleConfirm?.()
+      expect(apiSpy).toHaveBeenCalledWith(
+        '/api/panel/gemini/google-ai-plan/environments/gap-standalone-1/oauth',
+        { method: 'DELETE' }
+      )
+    } finally {
+      slotFixture.hookHarness = null
+      slotFixture.googleAiPlanStatus = null
+      apiSpy.mockRestore()
     }
   })
 })

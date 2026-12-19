@@ -1,4 +1,5 @@
 import {
+  keepPreviousData,
   queryOptions,
   useIsMutating,
   useMutation,
@@ -7,12 +8,60 @@ import {
   type UseMutationOptions,
 } from '@tanstack/react-query'
 import { api, isApiError } from '@/lib/api'
+import { PROXIES_QUERY_KEY } from '@/features/proxies/queries'
 import type { GeminiOAuthImportPayload } from './gemini-account-import'
 import type { GeminiEnvironment, GeminiInventory } from './gemini-environments'
 
 export const GEMINI_ROOT = '/api/panel/gemini'
 export const GEMINI_INVENTORY_KEY = ['panel', 'gemini-environments'] as const
 const mutationFilter = { mutationKey: ['panel', 'gemini-operation'] }
+
+const TRANSIENT_GEMINI_INVENTORY_ERRORS = new Set([
+  'gemini_host_timeout',
+  'gemini_host_socket_refused',
+  'gemini_host_socket_missing',
+])
+
+/** 常规推理态不再降到 1.5s；仅短时交互授权态保持 1.5s，>50 账号时退避到 10s（实时在途由 SSE 推送）。 */
+export const GEMINI_AUTH_POLL_MS = 1500
+export const GEMINI_NORMAL_POLL_MS = 5000
+export const GEMINI_LARGE_POOL_POLL_MS = 10_000
+export const GEMINI_LARGE_POOL_THRESHOLD = 50
+
+export function geminiInventoryRefetchInterval(
+  status: string,
+  inventory?: GeminiInventory
+): number | false {
+  if (status === 'error') return GEMINI_NORMAL_POLL_MS
+  if (!inventory?.available) {
+    return inventory?.host_error &&
+      TRANSIENT_GEMINI_INVENTORY_ERRORS.has(inventory.host_error)
+      ? GEMINI_NORMAL_POLL_MS
+      : false
+  }
+  if (
+    inventory.environments.some(
+      (environment) => environment.auth_state === 'authorizing'
+    )
+  ) {
+    return GEMINI_AUTH_POLL_MS
+  }
+  return inventory.environments.length > GEMINI_LARGE_POOL_THRESHOLD
+    ? GEMINI_LARGE_POOL_POLL_MS
+    : GEMINI_NORMAL_POLL_MS
+}
+
+export function geminiInventoryOptions() {
+  return queryOptions({
+    queryKey: GEMINI_INVENTORY_KEY,
+    queryFn: ({ signal }) => api<GeminiInventory>(GEMINI_ROOT, { signal }),
+    placeholderData: keepPreviousData,
+    refetchOnWindowFocus: false,
+    retry: false,
+    refetchInterval: (query) =>
+      geminiInventoryRefetchInterval(query.state.status, query.state.data),
+  })
+}
 
 export function geminiResource(id: string) {
   return `${GEMINI_ROOT}/environments/${encodeURIComponent(id)}`
@@ -38,7 +87,7 @@ export type GeminiProxy = {
 }
 
 export const geminiProxyOptions = queryOptions({
-  queryKey: ['panel', 'gemini-egress-options'],
+  queryKey: PROXIES_QUERY_KEY,
   queryFn: ({ signal }) =>
     api<{
       proxies: GeminiProxy[]
@@ -523,11 +572,11 @@ export async function importGeminiProxyText({
     const resolved = pool.find((p) => p.id === addedItem.id) ?? addedItem
     if (!pool.some((p) => p.id === resolved.id)) {
       client.setQueryData<{
-        proxies: GeminiProxy[]
+        proxies?: GeminiProxy[]
         config?: { bind_limit_gemini?: number | null }
       }>(geminiProxyOptions.queryKey, (current) =>
         current
-          ? { ...current, proxies: [...current.proxies, resolved] }
+          ? { ...current, proxies: [...(current.proxies ?? []), resolved] }
           : { proxies: [resolved] }
       )
     }

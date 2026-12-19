@@ -26,6 +26,7 @@ import {
   vmCost,
   weeklySplitInfo,
 } from '@/lib/fable-status'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { isCodexVm, slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
 import {
   accountStatus,
@@ -89,6 +90,7 @@ import { VmDetailSkeleton } from '@/features/vm/detail-skeleton'
 import { VmTestTab } from '@/features/vm/detail-test-tab'
 import { bootOutcome, vmTodayCounts } from '@/features/vm/detail-today'
 import { NodeChip } from '@/features/vm/node-chip'
+import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
 import { probeOutcome, type ProbeCheck } from '@/features/vm/probe-status'
 import {
   vmQueryOptions,
@@ -115,8 +117,6 @@ import {
 } from '@/features/vm/vm-perms'
 import { VmTestSchedule } from '@/features/vm/vm-test-schedule'
 import { resetNotice } from './reset-start-copy'
-
-const EMPTY_DASH = { data: undefined }
 
 function postVm<T = unknown>(id: string, path: string, body?: unknown) {
   return api<T>(`/api/panel/vms/${encodeURIComponent(id)}${path}`, {
@@ -193,6 +193,7 @@ export function VmDetailBody({
 
   const [bindId, setBindId] = useState('')
   const [confirmDel, setConfirmDel] = useState(false)
+  const [deleteInput, setDeleteInput] = useState('')
   const [forceDel, setForceDel] = useState(false)
   const [confirmReset, setConfirmReset] = useState(false)
   const [resetMode, setResetMode] = useState<'keep' | 'traits'>('keep')
@@ -234,7 +235,7 @@ export function VmDetailBody({
       locale,
     }
   }, [vm.timezone, vm.timezone_source, vm.locale])
-  const test = useVmTestChat(vm)
+  const test = useVmTestChat(vm, tab === 'test')
   const refreshAll = async () => {
     await Promise.all([
       qc.invalidateQueries({ queryKey: vmQueryOptions(id).queryKey }),
@@ -259,8 +260,12 @@ export function VmDetailBody({
     select: (m) => (m.state.variables as VmJob | undefined)?.key ?? '',
   })
   const busy = (key: string) => pendingKeys.includes(key)
-  const runJob = (j: VmJob) => {
-    if (!busy(j.key)) job.mutate(j)
+  const runJob = (j: VmJob): Promise<boolean> => {
+    if (busy(j.key)) return Promise.resolve(false)
+    return job.mutateAsync(j).then(
+      () => true,
+      () => false
+    )
   }
   const act = (path: string, body?: unknown) =>
     runJob({
@@ -316,19 +321,6 @@ export function VmDetailBody({
     },
     onError: (error: Error) => toast.error(error.message),
   })
-  const saveId = useMutation({
-    mutationFn: (nextId: string) =>
-      api(`/api/panel/vms/${encodeURIComponent(id)}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ id: nextId }),
-      }),
-    onSuccess: async (_saved, nextId) => {
-      toast.success(`编号已改为 ${nextId}`)
-      await refreshAll()
-      await navigate({ to: '/vm/$id', params: { id: nextId } })
-    },
-    onError: (error: Error) => toast.error(error.message),
-  })
 
   const saveSeed = useMutation({
     mutationFn: (body: Record<string, unknown>) =>
@@ -379,6 +371,9 @@ export function VmDetailBody({
       })
     },
     onSuccess: async (data) => {
+      setConfirmDel(false)
+      setDeleteInput('')
+      setForceDel(false)
       await completeVmDeletion(
         qc,
         data,
@@ -441,6 +436,14 @@ export function VmDetailBody({
         ? '官方 Setup Token（无 refresh）不能刷新'
         : ''
 
+  const submitDelete = () =>
+    !remove.isPending &&
+    deletePlan.kind !== 'blocked' &&
+    deleteInput.trim() === id &&
+    remove.mutate(forceDel && !!nodeGone)
+  const submitReset = () =>
+    !resetVm.isPending && resetInput.trim() === id && resetVm.mutate(resetMode)
+
   return (
     <PageHeader title={slotDisplayTitle(vm)} fluid>
       <QueryGate
@@ -485,6 +488,7 @@ export function VmDetailBody({
           <NodeChip nodeId={vm.node_id} className='text-[11px]' />
           <NodePoolBadges pools={vm.pools} maxVisible={4} />
           <StatusMark tone={accountStatus(vm)} variant='pill' />
+          {isCodexVm(vm) ? <OpenAiDegradationBadge vm={vm} /> : null}
           {claudeTier(vm).key !== 'none' ? (
             <StatusMark tone={claudeTier(vm)} variant='pill' />
           ) : null}
@@ -505,10 +509,10 @@ export function VmDetailBody({
           </div>
           {perms.power ? (
             <div className='flex flex-wrap gap-2 sm:ms-auto'>
-              {vmRunning(vm) ? (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span>
+                    {vmRunning(vm) ? (
                       <Button
                         size='sm'
                         variant='outline'
@@ -518,14 +522,7 @@ export function VmDetailBody({
                       >
                         关机
                       </Button>
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent>关机会同时关闭调度</TooltipContent>
-                </Tooltip>
-              ) : (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <span>
+                    ) : (
                       <Button
                         size='sm'
                         loading={busy('/start')}
@@ -534,11 +531,15 @@ export function VmDetailBody({
                       >
                         开机
                       </Button>
-                    </span>
-                  </TooltipTrigger>
-                  <TooltipContent>有凭证时开机会重新开启调度</TooltipContent>
-                </Tooltip>
-              )}
+                    )}
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent>
+                  {vmRunning(vm)
+                    ? '关机会同时关闭调度'
+                    : '有凭证时开机会重新开启调度'}
+                </TooltipContent>
+              </Tooltip>
               <Button
                 size='sm'
                 variant='outline'
@@ -564,9 +565,7 @@ export function VmDetailBody({
           vm={vm}
           canEdit={perms.admin}
           saving={saveName.isPending}
-          savingId={saveId.isPending}
           onSave={(name) => saveName.mutate(name)}
-          onSaveId={(nextId) => saveId.mutate(nextId)}
         />
         <Tabs value={tab} onValueChange={onTabChange} className='min-w-0'>
           <TabsList className='w-full justify-start sm:w-fit'>
@@ -592,7 +591,6 @@ export function VmDetailBody({
             lifecycle={data.credential_lifecycle ?? vm.credential_lifecycle}
             acc={acc}
             proxy={proxy}
-            dash={EMPTY_DASH}
             now={now}
             cost={cost}
             split={split}
@@ -606,7 +604,7 @@ export function VmDetailBody({
             id={id}
             vm={vm}
             acc={acc}
-            dash={EMPTY_DASH}
+            active={tab === 'account'}
             credType={credType}
             officialCc={officialCc}
             tierKey={tierKey}
@@ -709,10 +707,6 @@ export function VmDetailBody({
                 vm={vm}
                 kernel={kernel}
                 proxy={proxy}
-                officialCc={officialCc}
-                credType={credType}
-                canRefresh={canRefresh}
-                refreshBlocked={refreshBlocked}
                 savingTimezone={saveTimezone.isPending}
                 onAction={act}
                 busy={busy}
@@ -770,36 +764,53 @@ export function VmDetailBody({
         <ConfirmDialog
           open={confirmDel}
           onOpenChange={(open) => {
+            if (!open && remove.isPending) return
             setConfirmDel(open)
-            if (!open) setForceDel(false)
+            if (!open) {
+              setDeleteInput('')
+              setForceDel(false)
+            }
           }}
-          title={`删除 ${id}`}
+          title={confirmDel ? `删除 ${id}` : ''}
           desc={
-            <>
-              <p>删除槽位不可恢复。</p>
+            confirmDel ? (
               <DeleteActiveVmHint
                 target={vm}
                 vms={slotList}
                 force={forceDel && !!nodeGone}
               />
-            </>
+            ) : (
+              ''
+            )
           }
-          confirmText={deletePlan.kind === 'switch' ? '切换活跃并删除' : '删除'}
-          cancelBtnText='取消'
+          confirmText={
+            deletePlan.kind === 'switch' ? '切换活跃并删除' : '删除槽位'
+          }
           destructive
-          disabled={deletePlan.kind === 'blocked'}
+          disabled={deletePlan.kind === 'blocked' || deleteInput.trim() !== id}
           isLoading={remove.isPending}
-          handleConfirm={() => {
-            if (!remove.isPending && deletePlan.kind !== 'blocked') {
-              remove.mutate(forceDel && !!nodeGone)
-            }
-          }}
+          handleConfirm={submitDelete}
         >
-          <NodeGoneDeleteOption
-            gone={nodeGone}
-            checked={forceDel}
-            onCheckedChange={setForceDel}
-          />
+          {confirmDel ? (
+            <>
+              <NodeGoneDeleteOption
+                gone={nodeGone}
+                checked={forceDel}
+                onCheckedChange={setForceDel}
+              />
+              <Input
+                autoComplete='off'
+                spellCheck={false}
+                placeholder={id}
+                aria-label='确认 ID'
+                value={deleteInput}
+                onChange={(e) => setDeleteInput(e.target.value)}
+                onKeyDown={(event) => {
+                  if (consumeSubmitEnter(event)) submitDelete()
+                }}
+              />
+            </>
+          ) : null}
         </ConfirmDialog>
         <ConfirmDialog
           open={confirmReset}
@@ -814,17 +825,14 @@ export function VmDetailBody({
                 {vm.name && vm.name !== id ? `${vm.name} · ` : ''}
                 {id}
               </p>
-              <p className='mt-2'>
-                本地槽和集群槽都换当前 kernel、cli-node 与 Go 遥测后的容器。
-              </p>
+              <p className='mt-2'>换用当前 kernel、cli-node 与 Go 遥测容器。</p>
             </>
           }
           confirmText={resetMode === 'keep' ? '保留原数据重建' : '重建新特征'}
-          cancelBtnText='取消'
           destructive={resetMode === 'traits'}
           disabled={resetInput.trim() !== id}
           isLoading={resetVm.isPending}
-          handleConfirm={() => resetVm.mutate(resetMode)}
+          handleConfirm={submitReset}
         >
           <ChoiceTiles
             label='重建方式'
@@ -845,21 +853,14 @@ export function VmDetailBody({
             ]}
           />
           <Input
-            autoFocus
             autoComplete='off'
             spellCheck={false}
             placeholder={id}
             aria-label='确认 ID'
             value={resetInput}
             onChange={(e) => setResetInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (
-                e.key === 'Enter' &&
-                resetInput.trim() === id &&
-                !resetVm.isPending
-              ) {
-                resetVm.mutate(resetMode)
-              }
+            onKeyDown={(event) => {
+              if (consumeSubmitEnter(event)) submitReset()
             }}
           />
         </ConfirmDialog>
