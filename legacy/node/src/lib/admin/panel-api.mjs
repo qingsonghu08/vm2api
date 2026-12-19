@@ -1372,7 +1372,7 @@ export async function buildVmDetail({
       return null
     }
   })()
-  const cost = lookupBilling(indexBillingAccounts(billing), acc || summary)
+  const cost = lookupBilling(indexBillingAccounts(billing), summary)
   const gpt = isCodexVm(vm)
   applyCostFields(summary, cost, { coveredSince: billing?.log_coverage_start })
   if (billing?.lifetime_accounts) {

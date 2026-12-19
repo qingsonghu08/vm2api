@@ -3,7 +3,13 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { buildUsage, buildVmList, indexBillingAccounts, lookupBilling } from '../../src/lib/admin/panel-api.mjs'
+import {
+  buildUsage,
+  buildVmDetail,
+  buildVmList,
+  indexBillingAccounts,
+  lookupBilling,
+} from '../../src/lib/admin/panel-api.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { resolveRetentionUsageCutoff, runRetentionCleanupAsync } from '../../src/lib/db/pg/pg-log-writer.mjs'
@@ -68,6 +74,74 @@ test('billing rows of an older account on a reused slot keep their own email', (
   assert.deepEqual(emails, ['old@example.com', 'new@example.com', 'three@example.com'])
 })
 
+test('VM detail uses the current VM billing row instead of an older vm-keyed account row', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-detail-billing-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-02.json'),
+    JSON.stringify({
+      id: 'vm-02',
+      name: 'vm-c-02',
+      platform: 'openai',
+      family: 'codex',
+      codex_kernel: true,
+      status: 'running',
+      codex: { has_access: true, email: 'kizzy@example.com' },
+    }),
+  )
+  const oldAccount = {
+    account_id: 'vm-02',
+    vm_id: 'vm-02',
+    email: 'kizzy@example.com',
+    requests: 100,
+    last_probe: { ok: true, at: '2026-12-18T00:00:00.000Z' },
+    unified: {},
+  }
+  const billing = {
+    accounts: [
+      {
+        account_id: 'vm-02',
+        vm_id: 'vm-02',
+        requests: 100,
+        total_cost: 1076,
+        today_cost: 0,
+        window_5h_cost: 0,
+        window_7d_cost: 0,
+      },
+      {
+        account_id: 'openai:org-02',
+        vm_id: 'vm-02',
+        requests: 1000,
+        total_cost: 3371,
+        today_cost: 157,
+        window_5h_cost: 148,
+        window_7d_cost: 1835,
+      },
+    ],
+  }
+  const cfg = { paths: { project: root, data: root }, rewrite: { enabled: false }, base_url: 'http://127.0.0.1' }
+  const accountQuota = { config: {}, snapshot: () => ({ accounts: [oldAccount] }) }
+  const listed = await buildVmList({
+    cfg,
+    accountQuota,
+    routingConfig: {},
+    requestLog: { billingStats: () => billing },
+  })
+  const detail = await buildVmDetail({
+    cfg,
+    accountQuota,
+    routingConfig: {},
+    id: 'vm-02',
+    requestLog: { billingStats: () => billing },
+    role: 'admin',
+  })
+  const listRow = listed.data.items.find((item) => item.id === 'vm-02')
+  assert.equal(detail.data.vm.window_7d_cost, listRow.window_7d_cost)
+  assert.equal(detail.data.vm.window_7d_cost, 1835)
+  assert.equal(detail.data.billing.window_7d_cost, 1835)
+  assert.equal(detail.data.account.today_cost, 157)
+})
 test('VM list separates current-account lifetime usage from older slot usage', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-billing-tokens-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
